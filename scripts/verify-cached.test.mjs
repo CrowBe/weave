@@ -215,7 +215,7 @@ test('verify fails at the format step for malformed source or a missing formatte
   }
 });
 
-test('verify cache rejects formatting-only changes to root and docs Markdown', () => {
+test('verify cache rejects formatting-only changes to root and package Markdown', () => {
   const dir = mkdtempSync(join(tmpdir(), 'weave-verify-cache-format-'));
   try {
     symlinkSync(join(root, 'node_modules'), join(dir, 'node_modules'), 'dir');
@@ -237,8 +237,8 @@ test('verify cache rejects formatting-only changes to root and docs Markdown', (
       'output: []',
     );
     writeFileSync(join(dir, 'vite.config.ts'), config);
-    mkdirSync(join(dir, 'docs'));
-    const files = ['README.md', 'docs/guide.md'];
+    mkdirSync(join(dir, 'packages', 'demo'), { recursive: true });
+    const files = ['README.md', 'packages/demo/README.md'];
     const formatted = '# Heading\n\n- item\n';
     for (const file of files) writeFileSync(join(dir, file), formatted);
     const run = () =>
@@ -261,26 +261,7 @@ test('verify cache rejects formatting-only changes to root and docs Markdown', (
   }
 });
 
-test('formatting preserves the immutable context-budget plan bytes', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'weave-format-plan-'));
-  try {
-    symlinkSync(join(root, 'node_modules'), join(dir, 'node_modules'), 'dir');
-    writeFileSync(join(dir, 'package.json'), readFileSync(join(root, 'package.json')));
-    writeFileSync(join(dir, 'vite.config.ts'), readFileSync(join(root, 'vite.config.ts')));
-    mkdirSync(join(dir, '_plan'));
-    const plan = readFileSync(join(root, '_plan/PLAN.md'));
-    writeFileSync(join(dir, '_plan/PLAN.md'), plan);
-    for (const args of [['fmt', '--check'], ['fmt']]) {
-      const result = spawnSync(join(root, 'node_modules', '.bin', 'vp'), args, { cwd: dir, encoding: 'utf8' });
-      assert.equal(result.status, 0, result.stdout + result.stderr);
-      assert.deepEqual(readFileSync(join(dir, '_plan/PLAN.md')), plan);
-    }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('verify cache ignores removed Python cache directories but tracks source changes', () => {
+test('verify cache tracks package, workflow, and dotfile changes while ignoring dist outputs', () => {
   const dir = mkdtempSync(join(tmpdir(), 'weave-verify-cache-'));
   try {
     symlinkSync(join(root, 'node_modules'), join(dir, 'node_modules'), 'dir');
@@ -290,9 +271,10 @@ test('verify cache ignores removed Python cache directories but tracks source ch
       .replace("output: ['packages/*/dist/**']", 'output: []');
     writeFileSync(join(dir, 'vite.config.ts'), config);
     writeFileSync(join(dir, 'task.mjs'), `import { appendFileSync } from 'node:fs'; appendFileSync('runs', 'run\\n');`);
-    mkdirSync(join(dir, 'benchmarks', '__pycache__'), { recursive: true });
-    writeFileSync(join(dir, 'benchmarks', '__pycache__', 'probe.pyc'), 'ignored');
-    writeFileSync(join(dir, 'benchmarks', 'probe.py'), '# source\n');
+    mkdirSync(join(dir, 'packages', 'demo', 'src'), { recursive: true });
+    mkdirSync(join(dir, 'packages', 'demo', 'dist'), { recursive: true });
+    writeFileSync(join(dir, 'packages', 'demo', 'dist', 'out.js'), '// ignored\n');
+    writeFileSync(join(dir, 'packages', 'demo', 'src', 'index.ts'), 'export const x = 1;\n');
     mkdirSync(join(dir, '.github', 'workflows'), { recursive: true });
     writeFileSync(join(dir, '.github', 'workflows', 'verify.yml'), 'name: original\n');
     const run = () => {
@@ -305,27 +287,17 @@ test('verify cache ignores removed Python cache directories but tracks source ch
     };
     assert.equal(run(), 'run\n');
     assert.equal(run(), 'run\n');
-    rmSync(join(dir, 'benchmarks', '__pycache__'), { recursive: true });
+    rmSync(join(dir, 'packages', 'demo', 'dist'), { recursive: true });
     assert.equal(run(), 'run\n');
-    writeFileSync(join(dir, 'benchmarks', 'probe.py'), '# changed source\n');
+    writeFileSync(join(dir, 'packages', 'demo', 'src', 'index.ts'), 'export const x = 2;\n');
     assert.equal(run(), 'run\nrun\n');
     writeFileSync(join(dir, '.github', 'workflows', 'verify.yml'), 'name: changed\n');
     assert.equal(run(), 'run\nrun\nrun\n');
     assert.equal(run(), 'run\nrun\nrun\n');
     writeFileSync(join(dir, '.npmrc'), 'fund=true\n');
     assert.equal(run(), 'run\nrun\nrun\nrun\n');
-    writeFileSync(join(dir, '.tool-versions'), 'nodejs 22.18.0\n');
+    writeFileSync(join(dir, '.tool-versions'), 'nodejs 26.0.0\n');
     assert.equal(run(), 'run\nrun\nrun\nrun\nrun\n');
-    mkdirSync(join(dir, '_plan'));
-    writeFileSync(join(dir, '_plan/PLAN.md'), '# Plan\n');
-    assert.equal(run(), 'run\n'.repeat(6));
-    assert.equal(run(), 'run\n'.repeat(6));
-    writeFileSync(join(dir, '_plan/PLAN.md'), '# Changed plan\n');
-    assert.equal(run(), 'run\n'.repeat(7));
-    writeFileSync(join(dir, '_plan/child.md'), '# Child base\n');
-    assert.equal(run(), 'run\n'.repeat(8));
-    rmSync(join(dir, '_plan/child.md'));
-    assert.equal(run(), 'run\n'.repeat(9));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -23,7 +23,6 @@ import {
   type ResourceRef,
   type ResolutionStatus,
 } from '@weave/agentsop';
-import { GENERATION_KINDS, type GenerationKind, type InferenceGateway } from '@weave/gateway';
 import { acceptCapabilityOutput } from './bounds.js';
 import { ResourceCoordinator } from './coordinator.js';
 import { FIXTURE_CONTRACTS, REPORT_ASSEMBLE, REPORT_PUBLISH, SOURCE_INSPECT } from './contracts.js';
@@ -59,6 +58,48 @@ import {
 import { FabricWeft, type WeftPort } from './weft.js';
 import { probeProcessGroup, type ProcessGroupState } from './process-group.js';
 import { workspaceSnapshot } from './workspace-state.js';
+
+const GENERATION_KINDS = ['classify', 'extract', 'transform', 'draft-contract', 'judge'] as const;
+type GenerationKind = (typeof GENERATION_KINDS)[number];
+
+/** Structural inference port accepted by AgentFabricHost for capability-scoped inference. */
+export interface FabricInferencePort {
+  generate(request: {
+    readonly request_id: string;
+    readonly site: string;
+    readonly role: string;
+    readonly kind: GenerationKind;
+    readonly input: { readonly instructions: string; readonly prompt: string };
+    readonly terms: {
+      readonly quality: 'baseline' | 'high';
+      readonly destinations: readonly string[];
+      readonly max_context_tokens: number;
+      readonly deadline: number;
+      readonly cost_ceiling: number;
+      readonly max_attempts: number;
+    };
+  }): Promise<
+    | {
+        readonly status: 'accepted';
+        readonly text: string;
+        readonly attempts: readonly unknown[];
+        readonly spent: number;
+      }
+    | {
+        readonly status: 'uncertain';
+        readonly invocation_id: string;
+        readonly reason: string;
+        readonly attempts: readonly unknown[];
+        readonly spent: number;
+      }
+    | {
+        readonly status: 'unaccepted' | 'blocked';
+        readonly reason: string;
+        readonly attempts: readonly unknown[];
+        readonly spent: number;
+      }
+  >;
+}
 
 export interface PublishInput {
   readonly report: {
@@ -198,7 +239,7 @@ export class AgentFabricHost implements CapabilityHost {
   private readonly reservedCliIds = new Set<string>();
   private readonly pendingCliCancel = new Set<string>();
   private readonly cliProcessGroupProbe: (pgid: number) => ProcessGroupState;
-  private readonly gateway: InferenceGateway | undefined;
+  private readonly gateway: FabricInferencePort | undefined;
   private readonly shellOptions: ShellHostOptions | undefined;
   private readonly repoCommands: RepoCommands | undefined;
   private readonly shellTraceLog: ShellTraceRecord[] = [];
@@ -226,7 +267,7 @@ export class AgentFabricHost implements CapabilityHost {
     store?: FabricStore;
     faults?: HostFaults;
     contracts?: readonly CapabilityContract[];
-    gateway?: InferenceGateway;
+    gateway?: FabricInferencePort;
     shell?: ShellHostOptions;
     /** Host process evidence port. Only gone permits automatic release. */
     cliProcessGroupProbe?: (pgid: number) => ProcessGroupState;

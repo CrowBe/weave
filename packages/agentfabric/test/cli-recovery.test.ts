@@ -24,8 +24,8 @@ import {
   REPO_TEST,
   SHELL_RUN,
   createGrantedCliSpawn,
+  type CliSpawnRequest,
 } from '@weave/agentfabric';
-import { codexExecAdapter, type CliSpawnRequest } from '@weave/gateway/cli-generate';
 
 const STUB = fileURLToPath(new URL('../../test/fixtures/stub-cli.mjs', import.meta.url));
 const ABSENT = {
@@ -91,17 +91,12 @@ function fixture(t: TestContext, repo = false) {
   const cancel = async (change?: () => void) => {
     const marker = join(dir, `started-${seq++}`);
     const abort = new AbortController();
-    const adapter = codexExecAdapter({
-      spawn: spawn(),
-      cwd_ref,
-      timeout_ms: 60_000,
+    const pending = spawn().run({
       argv: [process.execPath, STUB, '--sleep', marker],
-    });
-    const pending = adapter.execute({
-      model: 'stub',
-      instructions: '',
-      prompt: 'hello',
-      settings: { max_output_tokens: 16 },
+      cwd_ref,
+      env_allow: [],
+      timeout_ms: 60_000,
+      stdin: 'hello',
       signal: abort.signal,
     });
     for (let i = 0; !existsSync(marker); i++) {
@@ -522,7 +517,7 @@ describe('CLI generation uncertainty recovery', () => {
     f.setProbe('gone');
     const result = await f.cancel();
     assert.equal(result.status, 'failed');
-    if (result.status === 'failed') assert.equal(result.failure.code, 'cancelled');
+    if (result.status === 'failed') assert.equal(result.failure, 'cancelled');
     assert.equal(f.host.listUncertainCliGenerations().length, 0);
     assert.equal(f.host.coordinator.held().length, 0);
     assert.equal(f.store.invocationRecords()[0]?.reconciliation?.resolution, 'not_committed');
