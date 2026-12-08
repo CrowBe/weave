@@ -2,6 +2,7 @@ export {
   AgentFabricHost,
   selectAdmittedImplementation,
   type CapabilityImplementation,
+  type FabricInferencePort,
   type HostFaults,
   type ImplementationProfile,
   type PublishGate,
@@ -23,7 +24,13 @@ export {
   collapseWhitespace,
 } from './contracts.js';
 export { REPO_BUILD, REPO_LINT, REPO_TEST, SHELL_RUN } from './shell-contracts.js';
-export { createGrantedCliSpawn } from './cli-spawn.js';
+export {
+  createGrantedCliSpawn,
+  type CliSpawn,
+  type CliSpawnFailure,
+  type CliSpawnRequest,
+  type CliSpawnResult,
+} from './cli-spawn.js';
 export type { EnvPort, RepoCommands, ShellHostOptions, ShellTraceRecord } from './shell.js';
 export {
   FabricStore,

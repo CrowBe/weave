@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -77,13 +77,15 @@ test('core builds, passes its tests and imports with the OTel and SQLite adapter
   }
 });
 
-test('benchmark routes have no ambient OTel opt-in', () => {
+test('consumer entrypoints have no ambient OTel opt-in', () => {
   const walk = (directory: string): string[] =>
-    readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-      const path = join(directory, entry.name);
-      return entry.isDirectory() ? walk(path) : /\.(?:ts|mts|js|mjs)$/.test(entry.name) ? [path] : [];
-    });
-  const sources = walk(join(root, 'benchmarks'));
+    existsSync(directory)
+      ? readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+          const path = join(directory, entry.name);
+          return entry.isDirectory() ? walk(path) : /\.(?:ts|mts|js|mjs)$/.test(entry.name) ? [path] : [];
+        })
+      : [];
+  const sources = [...walk(join(root, 'examples')), ...walk(join(root, 'benchmarks'))];
   assert.ok(sources.length > 0);
   for (const path of sources) {
     assert.doesNotMatch(readFileSync(path, 'utf8'), /@weave\/weft\/otel|@opentelemetry\//, path);

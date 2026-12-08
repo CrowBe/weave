@@ -1,13 +1,63 @@
 /**
- * Composition-root bridge from a gateway generate adapter to shell.run@1.
+ * Composition-root bridge from a grant-enforced CLI spawn caller to shell.run@1.
  * Each call is one issued grant and one host.invoke. A decision answer is not
  * a grant and cannot be passed here: only GrantAuthority.issue produces one.
  */
 import type { GrantAuthority, InvocationOutcome } from '@weave/agentsop';
-import type { CliSpawn, CliSpawnFailure, CliSpawnRequest, CliSpawnResult } from '@weave/gateway/cli-generate';
 import type { AgentFabricHost } from './host.js';
 import { SHELL_RUN } from './shell-contracts.js';
 import type { ShellTraceRecord } from './shell.js';
+
+export type CliSpawnFailure =
+  | 'timeout'
+  | 'denied'
+  | 'spawn_failed'
+  | 'cancelled'
+  | 'killed'
+  | 'execution_fault'
+  | 'workspace_held'
+  | 'effect_conflict';
+
+export interface CliSpawnRequest {
+  readonly argv: readonly string[];
+  readonly cwd_ref: string;
+  readonly env_allow: readonly string[];
+  readonly timeout_ms: number;
+  readonly stdin: string;
+  readonly signal?: AbortSignal;
+}
+
+export type CliSpawnResult =
+  | {
+      readonly status: 'uncertain';
+      readonly invocation_id: string;
+      readonly reason: string;
+      readonly failure: CliSpawnFailure;
+      readonly stdout_tail: string;
+      readonly stderr_tail: string;
+      readonly duration_ms: number;
+    }
+  | {
+      readonly status: 'completed';
+      readonly exit: number;
+      readonly stdout_truncated: boolean;
+      readonly stdout_tail: string;
+      readonly stderr_tail: string;
+      readonly duration_ms: number;
+    }
+  | {
+      readonly status: 'failed';
+      readonly failure: CliSpawnFailure;
+      readonly held_by?: string;
+      readonly hint?: string;
+      readonly stdout_tail: string;
+      readonly stderr_tail: string;
+      readonly duration_ms: number;
+    };
+
+export interface CliSpawn {
+  run(request: CliSpawnRequest): Promise<CliSpawnResult>;
+}
 
 export function createGrantedCliSpawn(options: {
   readonly host: AgentFabricHost;

@@ -40,21 +40,13 @@ const packagesDir = join(root, 'packages');
 const ALLOWED = {
   agentsop: new Set(),
   'auth-chatgpt': new Set(),
-  gateway: new Set(),
   weft: new Set(),
   gauge: new Set(['weft']),
-  agentfabric: new Set(['agentsop', 'gateway']),
-  weave: new Set(['agentsop', 'agentfabric', 'gateway']),
-  tapestry: new Set(),
-  'tapestry-web': new Set(['tapestry']),
-  'loom-binding': new Set(['tapestry', 'weave']),
+  agentfabric: new Set(['agentsop']),
 };
 
 /** Test-only edges. Production source stays on ALLOWED. */
-const TEST_EXTRA = {
-  'loom-binding': new Set(['agentfabric', 'agentsop']),
-  weave: new Set(['weft']),
-};
+const TEST_EXTRA = {};
 
 const TAPESTRY_TOOLKIT =
   /^(react|react-dom|react\/jsx-runtime|vite|@radix-ui\/|class-variance-authority|tailwindcss|lucide-react|shadcn|@weave\/weave|@weave\/agentfabric|@weave\/gateway)(?:\/|$)/;
@@ -62,7 +54,7 @@ const TAPESTRY_TOOLKIT =
 const FAKE_HOST_ALLOWED = new Set(['agentsop']);
 
 /** Leaf directories that consume packages and are consumed by nothing. */
-const CONSUMERS = ['benchmarks', 'examples'];
+const CONSUMERS = ['examples'];
 
 const IMPORT_RE =
   /(?:import|export)\s+(?:[^'";]*?\s+from\s+)?['"]([^'"]+)['"]|(?:import|require)\(\s*['"]([^'"]+)['"]\s*\)/g;
