@@ -5,6 +5,10 @@
     { "path": "packages/weft" },
     { "path": "packages/gauge" },
     { "path": "packages/agentfabric" },
-    { "path": "packages/auth-chatgpt" }
+    { "path": "packages/auth-chatgpt" },
+    { "path": "packages/gateway" },
+    { "path": "packages/weave" },
+    { "path": "packages/tapestry" },
+    { "path": "packages/loom-binding" }
   ]
 }

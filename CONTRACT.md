@@ -4,10 +4,9 @@ Weave's contracts live beside their owning subsystem. The root vision and
 architecture documents explain how subsystems compose; they do not authorize
 execution or replace deterministic evidence.
 
-Loom (`packages/weave`), Gateway (`packages/gateway`), and Tapestry
-(`packages/loom-binding`, `packages/tapestry`, `packages/tapestry-web`) are
-starting fresh under [ARCHITECTURE.md](./ARCHITECTURE.md) and will add their
-subsystem contracts as vertical slices land.
+The [document inspection contract](packages/weave/CONTRACT.md) covers the first
+vertical slice across Loom, the inference gateway, the runtime binding and Tapestry.
+[ARCHITECTURE.md](./ARCHITECTURE.md) describes the wider target.
 
 Preserved foundation contracts:
 

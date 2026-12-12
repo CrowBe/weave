@@ -9,14 +9,11 @@
  *                it through a port, and it never reaches back into them
  *   gauge        imports weft only: Agent University consumes it without Loom,
  *                Fabric, AgentSOP or the gateway
- *   agentfabric  imports agentsop and gateway only
- *   weave        imports agentsop, agentfabric and gateway only
+ *   agentfabric  imports agentsop only
+ *   weave        imports agentsop and gateway only
  *   tapestry     imports nothing in-repo and no renderer toolkit
  *   tapestry-web imports tapestry only
- *   loom-binding imports tapestry and weave only; its tests may compose the
- *                reference host to exercise the read port
- *   weave tests  may import weft to validate what the reference stack emits;
- *                weave source never does (W5)
+ *   loom-binding imports tapestry and weave only
  *   the fake host (weave test code) depends only on the host interface (agentsop)
  *
  * Consumers (benchmarks/, examples/) are leaves. They may import any package —
@@ -43,6 +40,11 @@ const ALLOWED = {
   weft: new Set(),
   gauge: new Set(['weft']),
   agentfabric: new Set(['agentsop']),
+  gateway: new Set(),
+  weave: new Set(['agentsop', 'gateway']),
+  tapestry: new Set(),
+  'tapestry-web': new Set(['tapestry']),
+  'loom-binding': new Set(['weave', 'tapestry']),
 };
 
 /** Test-only edges. Production source stays on ALLOWED. */

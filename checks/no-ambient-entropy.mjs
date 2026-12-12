@@ -20,7 +20,13 @@ import { join, relative, resolve } from 'node:path';
 import { blankComments, walkTs } from './source-scan.mjs';
 
 const root = resolve(process.argv[2] ?? new URL('..', import.meta.url).pathname);
-const SCANNED = ['packages/weave/src', 'packages/weft/src'];
+const SCANNED = [
+  'packages/gateway/src',
+  'packages/loom-binding/src',
+  'packages/tapestry/src',
+  'packages/weave/src',
+  'packages/weft/src',
+];
 
 const FORBIDDEN = [
   [/\brandomUUID\b/, 'randomUUID'],

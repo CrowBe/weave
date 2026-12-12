@@ -1666,3 +1666,25 @@ describe('Fabric store indexes', () => {
     assert.equal(store.cachedResult('missing'), undefined);
   });
 });
+
+for (const stop of ['cancel', 'revoke'] as const) {
+  it('does not access or cache a held source after ' + stop, async () => {
+    const authority = createGrantAuthority();
+    const host = new AgentFabricHost({ authority });
+    const source = host.registerSource('mem:held', 'example');
+    const grant = inspectGrant(authority, source, 'held');
+    const handle = host.invoke(grant, SOURCE_INSPECT.id, { source });
+    assert.equal(handle.kind, 'handle');
+    if (stop === 'cancel') handle.requestCancel();
+    else authority.revoke(grant);
+    host.release('held');
+    assert.deepEqual(await handle.result, { outcome: 'failed', failure: stop === 'cancel' ? 'cancelled' : 'denied' });
+    assert.equal(host.resourceAccesses.length, 0);
+    const retry = host.invoke(inspectGrant(authority, source, 'fresh'), SOURCE_INSPECT.id, { source });
+    assert.equal(retry.kind, 'handle');
+    assert.deepEqual(host.openActionIds(), ['fresh']);
+    host.release('fresh');
+    assert.equal((await retry.result).outcome, 'succeeded');
+    assert.equal(host.resourceAccesses.length, 1);
+  });
+}

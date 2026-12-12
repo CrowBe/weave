@@ -1435,13 +1435,34 @@ export class AgentFabricHost implements CapabilityHost {
     }
     const selectedId = selectAdmittedImplementation(this.implementationRecords(open.operation));
     const implementation = (this.admitted.get(open.operation) ?? []).find((record) => record.id === selectedId);
-    if (implementation) {
+    if (implementation || open.operation === SOURCE_INSPECT.id || open.operation === REPORT_ASSEMBLE.id) {
       if (open.phase !== 'held') {
         return;
       }
       const contract = this.live.get(open.operation);
       if (!contract) {
         this.finish(open, { outcome: 'failed', failure: 'UNKNOWN_CAPABILITY' });
+        return;
+      }
+      // Acceptance reserves work. A held implementation has not started yet, so cancellation
+      // and revocation can still stop it without turning a later fault into a stopped outcome.
+      if (open.cancel_requested) {
+        this.finish(open, { outcome: 'failed', failure: 'cancelled' }, 'stopped');
+        return;
+      }
+      if (
+        this.invalidGrantReason(open.grant) ||
+        open.grant.contract_rev !== contract.revision ||
+        (selectedId ?? 'builtin') !== open.implementation_id
+      ) {
+        this.finish(open, { outcome: 'failed', failure: 'denied' }, 'stopped');
+        return;
+      }
+      if (!implementation) {
+        this.finish(
+          open,
+          open.operation === SOURCE_INSPECT.id ? this.performInspect(open) : this.performAssemble(open),
+        );
         return;
       }
       // Consume the release before run can reenter the host. The executor also
@@ -1466,14 +1487,6 @@ export class AgentFabricHost implements CapabilityHost {
           );
         },
       );
-      return;
-    }
-    if (open.operation === SOURCE_INSPECT.id) {
-      this.finish(open, this.performInspect(open));
-      return;
-    }
-    if (open.operation === REPORT_ASSEMBLE.id) {
-      this.finish(open, this.performAssemble(open));
       return;
     }
     if (open.operation !== REPORT_PUBLISH.id) {

@@ -1,0 +1,16 @@
+{
+  "name": "@weave/weave",
+  "version": "0.0.0",
+  "private": true,
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "exports": {
+    ".": "./dist/src/index.js"
+  },
+  "dependencies": {
+    "@weave/agentsop": "*",
+    "@weave/gateway": "*"
+  }
+}

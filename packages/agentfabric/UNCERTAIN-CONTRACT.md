@@ -7,6 +7,11 @@ journalled uncertain mutation. If that append fails, the settled in-memory entry
 remains authoritative for this host; recovery treats the interrupted start as
 uncertain. Neither case permits repeating the invocation id.
 
+Before starting a held inspection, assembly or admitted implementation, the host checks cancellation,
+grant validity, the contract revision and the selected implementation. Cancellation
+or lost authority at this point settles stopped without running the implementation.
+A cancellation after execution starts cannot establish that no effect occurred.
+
 When an admitted implementation or shell operation throws synchronously, rejects
 asynchronously, or returns a malformed outcome, declared writes mean the outcome
 is uncertain: execution may already have produced effects. The host attempts the

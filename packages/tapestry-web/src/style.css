@@ -1,0 +1,284 @@
+:root {
+  font:
+    16px/1.5 system-ui,
+    sans-serif;
+  color: #212922;
+  background: #f8f8f4;
+  --green: #13634d;
+  --line: #dedfd6;
+  --muted: #566359;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+}
+header,
+main {
+  width: min(1180px, 94%);
+  margin: auto;
+}
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 18px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 14px;
+}
+strong {
+  font-size: 21px;
+  letter-spacing: -0.7px;
+}
+strong span {
+  color: var(--green);
+  font-size: 24px;
+}
+main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(300px, 34%);
+  gap: 5%;
+  padding: 42px 0;
+}
+section {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+h1,
+h2,
+p {
+  margin: 0;
+}
+h1 {
+  font:
+    clamp(32px, 4vw, 52px)/1.15 Georgia,
+    serif;
+  letter-spacing: -0.04em;
+  margin: 8px 0 12px;
+}
+h2 {
+  font-size: 19px;
+  letter-spacing: -0.04em;
+  margin-bottom: 20px;
+}
+#count,
+.eyebrow,
+small,
+#mode {
+  color: var(--muted);
+  font:
+    12px/1.6 ui-monospace,
+    monospace;
+}
+.eyebrow {
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+}
+.intro,
+#notice {
+  color: var(--muted);
+  font-size: 14px;
+}
+#chat {
+  margin: 22px 0;
+  overflow: auto;
+  min-height: 26vh;
+  max-height: 46vh;
+  scrollbar-width: thin;
+}
+.message {
+  padding: 12px 15px;
+  border-radius: 14px;
+  max-width: 90%;
+  width: fit-content;
+  margin-bottom: 12px;
+  background: white;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.user {
+  margin-left: auto;
+  background: #e0eee7;
+}
+small {
+  display: block;
+  margin-bottom: 4px;
+}
+.prompts,
+.actions,
+.compose {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+button,
+input {
+  font: inherit;
+  color: inherit;
+}
+button {
+  font-size: 13px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: transparent;
+  padding: 7px 12px;
+  cursor: pointer;
+}
+button:hover {
+  border-color: var(--green);
+}
+button:disabled {
+  opacity: 0.5;
+}
+.primary {
+  color: white;
+  background: var(--green);
+  border: none;
+  padding: 9px 17px;
+}
+.compose {
+  margin: 12px 0;
+  border: 1px solid #bbcabf;
+  background: white;
+  padding: 8px;
+  border-radius: 26px;
+  box-shadow: 0 3px 12px #363b2e08;
+}
+input {
+  flex: 1;
+  padding: 0 10px;
+  border: 0;
+  min-width: 0;
+  border-radius: 20px;
+}
+aside {
+  border-left: 1px solid var(--line);
+  padding-left: 8%;
+}
+article {
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: white;
+  margin-bottom: 14px;
+}
+h3 {
+  font-size: 18px;
+  margin: 4px 0;
+}
+article p,
+details,
+#cards {
+  font-size: 14px;
+  color: var(--muted);
+}
+article .actions:not(:empty),
+details {
+  margin-top: 14px;
+}
+summary {
+  cursor: pointer;
+}
+@media (max-width: 800px) {
+  main {
+    display: block;
+    padding: 22px 0;
+  }
+  aside {
+    border: 0;
+    padding: 24px 0;
+  }
+  #chat {
+    min-height: 60px;
+  }
+  header,
+  main {
+    width: 92%;
+  }
+  #mode {
+    max-width: 60%;
+  }
+}
+
+.branches {
+  list-style: none;
+  padding: 0;
+  margin: 10px 0;
+}
+.branches li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+}
+.branches small {
+  margin: 0;
+}
+
+.downloads a {
+  display: inline-block;
+  margin: 8px 18px 0 0;
+  color: var(--green);
+}
+.downloads p {
+  margin-top: 8px;
+}
+
+#attention-mode[aria-pressed='true'] {
+  background: #e0eee7;
+  border-color: var(--green);
+}
+#quiet-help {
+  font-size: 13px;
+  color: var(--muted);
+  margin: 8px 0 18px;
+}
+article.blocker {
+  border-left: 4px solid #a04412;
+}
+article.blocker strong {
+  font-size: 14px;
+  color: #85370c;
+}
+
+.packet {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+.packet p:first-child {
+  color: #212922;
+  font-weight: 600;
+}
+.packet small {
+  margin-top: 4px;
+}
+
+.changes {
+  padding: 10px 12px;
+  background: #f3f6f1;
+  border-radius: 10px;
+  margin-top: 12px;
+}
+.changes p {
+  color: #273d31;
+}
+
+.message a {
+  color: var(--green);
+}
+.message.superseded {
+  border-left: 4px solid #a04412;
+}
+.message.superseded a {
+  color: #85370c;
+  font-weight: 600;
+}
+.message:target {
+  outline: 2px solid var(--green);
+  outline-offset: -2px;
+}

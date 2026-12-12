@@ -14,7 +14,16 @@ import { join, relative, resolve } from 'node:path';
 import { walkTs } from './source-scan.mjs';
 
 const root = resolve(new URL('..', import.meta.url).pathname);
-const SCANNED = ['packages/agentsop/src', 'packages/agentfabric/src', 'packages/auth-chatgpt/src', 'packages/weft/src'];
+const SCANNED = [
+  'packages/gateway/src',
+  'packages/weave/src',
+  'packages/loom-binding/src',
+  'packages/tapestry/src',
+  'packages/agentsop/src',
+  'packages/agentfabric/src',
+  'packages/auth-chatgpt/src',
+  'packages/weft/src',
+];
 
 const FORBIDDEN = [
   [/\bDate\b/, 'Date'],

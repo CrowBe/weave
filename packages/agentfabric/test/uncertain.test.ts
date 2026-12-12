@@ -1065,3 +1065,25 @@ describe('uncertain invocation contract', () => {
     assert.equal(f.host.coordinator.held().length, 0);
   });
 });
+
+for (const stop of ['cancel', 'revoke'] as const) {
+  it('stops an admitted write before execution on ' + stop + ' while held', async (t) => {
+    const f = fixture(t, write, () => succeeded);
+    if (stop === 'cancel') f.handle.requestCancel();
+    else f.host.authority.revoke(f.originalGrant);
+    f.host.release('action');
+    const outcome = await f.handle.result;
+    assert.equal(f.runs(), 0);
+    assert.deepEqual(outcome, { outcome: 'failed', failure: stop === 'cancel' ? 'cancelled' : 'denied' });
+    assert.equal(f.store.getInvocation('inv')?.status, 'stopped');
+    assert.equal(lookupStatus(f.host, 'inv', f.grant()), 'stopped');
+    const recovered = f.reopen();
+    assert.equal(lookupStatus(recovered, 'inv', f.grant()), 'stopped');
+    assert.equal(f.runs(), 0);
+    const next = f.invoke('next', f.grant('after'));
+    assert.equal(next.kind, 'handle');
+    recovered.release('after');
+    assert.deepEqual(await next.result, succeeded);
+    assert.equal(f.runs(), 1);
+  });
+}

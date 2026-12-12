@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Weave · Document inspection</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/client.js"></script>
+  </head>
+  <body>
+    <header>
+      <strong><span aria-hidden="true">✳</span> Weave</strong><span id="mode">Connecting…</span>
+    </header>
+    <main>
+      <section>
+        <p class="eyebrow">Workspace / 01</p>
+        <h1>Document inspection</h1>
+        <p class="intro">
+          Inspect Vision, Architecture or Glossary, or compare three package manifests in one repository report.
+        </p>
+        <div id="chat" role="log" aria-label="Conversation"></div>
+        <form>
+          <div class="prompts">
+            <button type="button">Inspect Vision and Architecture</button>
+            <button type="button">Use Glossary for #2 instead</button>
+            <button type="button">Which has the most lines?</button>
+            <button type="button">Inspect repository</button>
+            <button type="button">Which packages depend on Weft?</button>
+            <button type="button">Status</button>
+          </div>
+          <div class="compose">
+            <input
+              aria-label="Message"
+              placeholder="Ask about a document…"
+              maxlength="500"
+              required
+              autocomplete="off"
+            /><button class="primary">Send ↑</button>
+          </div>
+          <div id="notice" role="status"></div>
+        </form>
+        <details class="downloads">
+          <summary>Decision records</summary>
+          <p>Download local records without chat text or document contents.</p>
+          <a href="/decisions.json">Decision snapshots (JSON)</a>
+          <a href="/decisions.jsonl">Weft trace (JSONL)</a>
+        </details>
+      </section>
+      <aside>
+        <h2>Attention Deck <span id="count"></span></h2>
+        <button type="button" id="attention-mode" aria-pressed="false" aria-describedby="quiet-help">
+          Quiet mode off
+        </button>
+        <p id="quiet-help">
+          Quiet mode keeps routine results and questions in the deck. Direct answers and corrections still appear in
+          chat.
+        </p>
+        <div id="cards"></div>
+      </aside>
+    </main>
+  </body>
+</html>
