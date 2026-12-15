@@ -9,7 +9,8 @@ const question: Question = {
   options: { inspect: 'Inspect', ask: 'Clarify' },
 };
 const signal = () => new AbortController().signal;
-test('Snap and Savant use separate endpoints, bounded structured choices and usage', async () => {
+
+test('Snap and Savant use separate endpoints for structured choices and read-inference answers', async () => {
   const gateway = subq(
     'test',
     async (url, init) => {
@@ -26,6 +27,13 @@ test('Snap and Savant use separate endpoints, bounded structured choices and usa
       }
       assert.equal(url, 'https://api.subq.ai/v1/chat/completions');
       assert.equal('max_tokens' in body, false);
+      if (body.response_format.json_schema.name === 'answer') {
+        assert.deepEqual(body.response_format.json_schema.schema.required, ['answer']);
+        return Response.json({
+          choices: [{ finish_reason: 'stop', message: { content: '{"answer":"Architecture has 181 lines."}' } }],
+          usage: { prompt_tokens: 80, completion_tokens: 12 },
+        });
+      }
       assert.deepEqual(body.response_format.json_schema.schema.properties.choice.enum, ['inspect', 'ask']);
       return Response.json({
         choices: [{ finish_reason: 'stop', message: { content: '{"choice":"ask"}' } }],
@@ -36,8 +44,12 @@ test('Snap and Savant use separate endpoints, bounded structured choices and usa
   );
   assert.equal((await gateway(question)).choice, 'inspect');
   assert.equal((await gateway({ ...question, role: 'orchestrator' })).outputTokens, 10);
+  const answer = await gateway({ role: 'orchestrator', state: { text: 'Which is longest?' }, instructions: 'Answer' });
+  assert.equal(answer.answer, 'Architecture has 181 lines.');
+  assert.equal(answer.outputTokens, 12);
 });
-test('refuses unconfigured roles, unknown options and errors without disclosing response bodies, and allows large request contexts', async () => {
+
+test('refuses unconfigured roles, optionless fast decisions, unknown options and errors without disclosing response bodies, and allows large request contexts', async () => {
   let calls = 0;
   const gateway = subq(
     'test',
@@ -55,6 +67,7 @@ test('refuses unconfigured roles, unknown options and errors without disclosing 
     signal,
   );
   await assert.rejects(gateway({ ...question, role: 'action' }), /disabled/);
+  await assert.rejects(gateway({ role: 'fast_decision', instructions: 'Route', state: {} }), /options/);
   assert.equal((await gateway({ ...question, state: 'a'.repeat(20000) })).choice, 'inspect');
   await assert.rejects(gateway(question), /Unknown choice/);
   await assert.rejects(gateway(question), { message: 'SubQ HTTP 403' });
@@ -129,7 +142,7 @@ test('pre-cancelled requests never reach transport and a cancelled stalled body 
   assert.ok(cancelled);
 });
 
-test('malformed UTF-8, JSON and unexpected structured fields fail without echoing provider text', async () => {
+test('malformed UTF-8, JSON, blank answers and unexpected structured fields fail without echoing provider text', async () => {
   const responses = [
     new Response(new Uint8Array([0xff])),
     new Response('sensitive error response'),
@@ -144,6 +157,18 @@ test('malformed UTF-8, JSON and unexpected structured fields fail without echoin
     const gateway = subq('test', async () => response, signal);
     await assert.rejects(gateway({ ...question, role: 'orchestrator' }), { message: 'Invalid SubQ response' });
   }
+  const blankAnswer = subq(
+    'test',
+    async () =>
+      Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: '{"answer":"   "}' } }],
+        usage: { prompt_tokens: 3, completion_tokens: 2 },
+      }),
+    signal,
+  );
+  await assert.rejects(blankAnswer({ role: 'orchestrator', instructions: 'Answer', state: {} }), {
+    message: 'Invalid SubQ response',
+  });
 });
 
 test('accepts a valid multi-byte response split in the middle of a code point', async () => {

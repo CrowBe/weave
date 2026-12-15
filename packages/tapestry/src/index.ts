@@ -17,8 +17,6 @@ export interface Card {
       origin: 'chat' | 'card';
       role?: string;
       resolves?: number;
-      restores?: number;
-      rebinds?: number;
       span?: [number, number];
       reads: string[];
       authority: 'read';
@@ -62,7 +60,6 @@ export interface Workspace {
     corrects?: number;
     correctsReply?: number;
     supersededBy?: number;
-    movedTo?: number;
   }[];
   cards: Card[];
   pending: number;

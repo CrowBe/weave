@@ -1,11 +1,3 @@
-import { packetsFor, recordBasis, sourceControl } from './packets.js';
-import { changeTarget } from './changes.js';
-import { project, reportNumbers } from './context.js';
-import { assessAttention } from './attention.js';
-export { attentionLevel, type AttentionFacts } from './attention.js';
-export type { DecisionLedger } from './ledger.js';
-import { decisionLedger, type DecisionLedger } from './ledger.js';
-import { dependencies, dependencyQuestion } from './manifest.js';
 import { DatabaseSync } from 'node:sqlite';
 import {
   grantCovers,
@@ -15,37 +7,48 @@ import {
   type InvocationHandle,
 } from '@weave/agentsop';
 import type { Decision, Gateway, Question } from '@weave/gateway';
+import { assessAttention } from './attention.js';
+import { decisionLedger, type DecisionLedger } from './ledger.js';
+import { dependencies } from './manifest.js';
 import {
   State,
   cardActions,
+  objectiveStatus,
+  packetsFor,
   planArchive,
-  comparable,
-  statusQuestion,
-  type Settlement,
-  type ArchiveCheck,
+  recordBasis,
+  reportNumbers,
   scope,
   sources,
+  statusQuestion,
+  type ArchiveCheck,
   type Command,
-  type Evidence,
   type Event,
+  type Evidence,
   type Input,
-  type Receipt,
-  type Scope,
-  type ReadSource,
+  type Objective,
   type ReadProblem,
   type ReadScope,
+  type ReadSource,
+  type Receipt,
+  type Scope,
+  type Settlement,
   type Task,
 } from './state.js';
+
+export { attentionLevel, type AttentionFacts } from './attention.js';
+export type { DecisionLedger } from './ledger.js';
 export {
-  nextMove,
   branchMove,
   cardActions,
   documents,
   manifests,
+  nextMove,
+  objectiveStatus,
   sources,
   type Command,
-  type Source,
   type Receipt,
+  type Source,
 } from './state.js';
 
 export interface ArchivePort {
@@ -53,6 +56,7 @@ export interface ArchivePort {
   confirmedStop?(key: string, body: string): boolean;
   check(key: string, body: string, stoppedBeforeWrite?: boolean): ArchiveCheck;
 }
+
 export interface Ports {
   traceId?: string;
   maxCalls?: number;
@@ -70,33 +74,48 @@ export interface Ports {
 const routing = {
   inspect: 'Start one report per named document or a combined package manifest report for Repository',
   redirect: 'Change the source for one or more explicitly named reports',
-  compare: 'Compare line counts of finished inspections',
-  clarify: 'Unsupported, ambiguous or unrelated request',
+  read_inference: 'Answer a read-only question about reports, line counts, comparisons, dependencies, or changes',
+  clarify: 'Unsupported, ambiguous, or unrelated request',
 };
 
-function dependencyScope(state: State, text: string): Scope | null {
-  const query = dependencyQuestion(text);
-  if (!query) return null;
-  for (let i = state.deliveredEvidence.length - 1; i >= 0; i--) {
-    const { report } = state.deliveredEvidence[i]!;
-    if (query.report !== undefined && query.report !== report) continue;
-    const o = state.objectives[report - 1]!;
-    if (o.source === 'Repository' && comparable(o)) return scope(o);
-  }
-  return null;
-}
+const simpleCardActions = {
+  retry: 'canRetry',
+  save: 'canSave',
+  cancel: 'canCancel',
+  seen: 'canMarkSeen',
+  defer: 'canDefer',
+  reopen: 'canReopen',
+} as const;
 
-function comparisonFor(state: State, text: string) {
-  const targets = [...new Set(reportNumbers(text))];
-  if (!targets.length)
-    return { selection: 'finished' as const, ids: state.objectives.filter(comparable).map((o) => o.id) };
-  const valid =
-    targets.length >= 2 &&
-    targets.every((id) => {
-      const o = state.objectives[id - 1];
-      return o && comparable(o);
-    });
-  return { selection: 'numbered' as const, ids: valid ? targets : [] };
+function project(reports: readonly Objective[], text: string, task: Task) {
+  const selected = task.kind === 'read_inference' ? new Set(task.scope.map((s) => s.id)) : undefined;
+  return {
+    text,
+    total: reports.length,
+    objectives: reports.map((o) => {
+      const status = objectiveStatus(o);
+      const disclosed = status !== 'queued' && status !== 'cancelled';
+      return {
+        ...scope(o),
+        source: o.source,
+        status,
+        ...(selected ? { selected: selected.has(o.id) } : {}),
+        ...(disclosed && o.evidence ? { lines: o.evidence.lines, digest: o.evidence.digest } : {}),
+        ...(disclosed && o.changes ? { changes: o.changes } : {}),
+        ...(task.kind === 'read_inference' && disclosed
+          ? {
+              branches: o.branches.map((b) => ({
+                source: b.source,
+                status: b.status,
+                ...(b.evidence
+                  ? { lines: b.evidence.lines, digest: b.evidence.digest, dependencies: b.evidence.dependencies }
+                  : {}),
+              })),
+            }
+          : {}),
+      };
+    }),
+  };
 }
 
 function interaction(s: State, text: string): Input['interaction'] {
@@ -111,24 +130,11 @@ function interaction(s: State, text: string): Input['interaction'] {
       text,
     )
   )
-    return { kind: 'stop', approvals: s.objectives.filter((o) => o.phase === 'authorized').map(scope) };
+    return { kind: 'stop', approvals: s.objectives.filter((o) => o.effect?.state === 'authorized').map(scope) };
   if (s.fenced && statusQuestion(text)) {
     const first = s.outbox[s.classifiedThrough]!;
     return { kind: 'waiting', seq: first.seq, stalled: !!first.stalled };
   }
-}
-
-function canonical(command: Command): Command {
-  if (!valid(command)) throw new Error('Invalid command');
-  const { key } = command;
-  if (command.kind === 'attention') return { kind: 'attention', key, mode: command.mode, rev: command.rev };
-  if (command.kind === 'chat') return { kind: 'chat', key, text: command.text };
-  if (command.kind === 'withdraw') return { kind: 'withdraw', key, seq: command.seq };
-  const card = { key, ...scope(command) };
-  if (command.kind === 'resolve') return { kind: 'resolve', ...card, source: command.source, seq: command.seq };
-  return command.kind === 'redirect'
-    ? { kind: command.kind, ...card, source: command.source }
-    : { kind: command.kind, ...card };
 }
 
 function valid(command: Command) {
@@ -147,6 +153,18 @@ function valid(command: Command) {
         command.seq > 0)) &&
     [command.id, command.rev, command.watermark].every((v) => Number.isSafeInteger(v) && v > 0)
   );
+}
+
+function canonical(command: Command): Command {
+  if (!valid(command)) throw new Error('Invalid command');
+  const { key } = command;
+  if (command.kind === 'attention') return { kind: 'attention', key, mode: command.mode, rev: command.rev };
+  if (command.kind === 'chat') return { kind: 'chat', key, text: command.text };
+  if (command.kind === 'withdraw') return { kind: 'withdraw', key, seq: command.seq };
+  const card = { key, ...scope(command) };
+  if (command.kind === 'resolve') return { kind: 'resolve', ...card, source: command.source, seq: command.seq };
+  if (command.kind === 'redirect') return { kind: 'redirect', ...card, source: command.source };
+  return { kind: command.kind, ...card };
 }
 
 function issueGrant(
@@ -181,18 +199,10 @@ function issueGrant(
   return undefined;
 }
 
-const simpleCardActions = {
-  retry: 'canRetry',
-  save: 'canSave',
-  cancel: 'canCancel',
-  seen: 'canMarkSeen',
-  defer: 'canDefer',
-  reopen: 'canReopen',
-} as const;
-
 class RuntimeCommitter {
   private readonly db: DatabaseSync;
   readonly state = new State();
+
   constructor(
     path: string,
     private readonly archive: ArchivePort | undefined,
@@ -211,11 +221,11 @@ class RuntimeCommitter {
         this.state.apply(JSON.parse(String(row.body)));
       if (traceId && !this.state.traceId) this.commit({ kind: 'trace', id: traceId });
       for (const o of this.state.objectives) {
-        if (o.phase === 'authorized' || o.phase === 'dispatched')
+        if (o.effect?.state === 'authorized' || o.effect?.state === 'dispatched')
           this.commit({
             kind: 'settled',
             scope: scope(o),
-            outcome: o.phase === 'authorized' ? 'cancelled_before_effect' : 'uncertain_effect',
+            outcome: o.effect.state === 'authorized' ? 'cancelled_before_effect' : 'uncertain_effect',
           });
       }
     } catch (error) {
@@ -227,6 +237,7 @@ class RuntimeCommitter {
   close() {
     this.db.close();
   }
+
   private get budget() {
     if (this.maxCalls === undefined) return;
     const reserved = this.state.requests.length;
@@ -246,7 +257,7 @@ class RuntimeCommitter {
       task,
       question,
       at,
-      policy: 'inspection-v2',
+      policy: 'inspection-v3',
       attempt: this.state.attempts(task) + 1,
       ...(budget ? { remaining: budget.remaining - 1 } : {}),
     });
@@ -254,14 +265,14 @@ class RuntimeCommitter {
   }
 
   snapshot() {
-    const { outbox, objectives, messages, packets, classifiedThrough } = this.state;
+    const { outbox, objectives, messages, packets, deliveredEvidence, classifiedThrough, attention } = this.state;
     return structuredClone({
-      attention: this.state.attention,
+      attention,
       budget: this.budget,
       outbox,
       objectives,
       messages,
-      deliveredEvidence: this.state.deliveredEvidence,
+      deliveredEvidence,
       packets,
       classifiedThrough,
     });
@@ -288,16 +299,18 @@ class RuntimeCommitter {
       const chat =
         route && input.command.kind === 'chat' ? { text: input.command.text, role: route.question.role } : undefined;
       const cancel = input.interaction?.kind === 'cancel' ? s.objectives[input.interaction.id - 1] : undefined;
+      let queryScope: { ids: number[]; targeted: boolean } | undefined;
+      if (input.route === 'read_inference' && input.command.kind === 'chat') {
+        const mentioned = [...new Set(reportNumbers(input.command.text))].filter((id) => !!s.objectives[id - 1]);
+        queryScope = mentioned.length
+          ? { ids: mentioned, targeted: true }
+          : { ids: s.objectives.map((o) => o.id), targeted: false };
+      }
       this.commit({
         kind: 'bound',
         seq: input.seq,
         route: input.route,
-        ...(input.route === 'dependencies' && input.command.kind === 'chat'
-          ? { dependency: dependencyScope(s, input.command.text) }
-          : {}),
-        ...(input.route === 'compare' && input.command.kind === 'chat'
-          ? { comparison: comparisonFor(s, input.command.text) }
-          : {}),
+        ...(queryScope ? { queryScope } : {}),
         packets: chat ? packets.map((p) => recordBasis(p, chat)) : packets,
         ...(cancel ? { expected: scope(cancel) } : {}),
       });
@@ -308,26 +321,16 @@ class RuntimeCommitter {
     const s = this.state;
     if (s.fenced) return;
     for (const [index, m] of s.messages.entries()) {
-      if (m.query || m.state !== 'queued' || !m.scope.every((v) => s.current(v))) continue;
+      if (m.state !== 'queued' || !m.scope.every((v) => s.current(v))) continue;
       const attention = assessAttention(s, m, this.now());
       this.commit({ kind: 'delivered', index, ...(attention ? { attention } : {}) });
-    }
-    for (const [index, m] of s.messages.entries()) {
-      if (!m.query || m.state === 'delivered' || m.recomputed) continue;
-      if (m.state === 'queued' && m.scope.every((v) => s.current(v))) {
-        this.commit({ kind: 'delivered', index });
-        continue;
-      }
-      const targets = m.scope.map((v) => s.objectives[v.id - 1]!);
-      if (targets.some((o) => o.phase === 'reading' || o.phase === 'planning' || o.phase === 'queued')) continue;
-      this.commit({ kind: 'recomputed', index, scope: targets.map(scope) });
     }
   }
 
   dispatch(expected: Scope, authority: GrantAuthority, signal: AbortSignal) {
     const o = this.state.current(expected);
-    if (this.state.fenced || o?.phase !== 'authorized' || !o.archive || !this.archive) return;
-    const { key, body } = o.archive;
+    if (this.state.fenced || o?.effect?.state !== 'authorized' || !this.archive) return;
+    const { key, body } = o.effect;
     const destination = this.archive.destination;
     const grant = issueGrant(authority, 'report.archive', key, o.watermark, destination);
     if (!grant) {
@@ -361,18 +364,13 @@ class RuntimeCommitter {
     }
     const seq = s.outbox.length + 1;
     let accepted = true;
-    const detail: Pick<Input, 'route' | 'archive' | 'check' | 'interaction' | 'packet' | 'stoppedBeforeWrite'> = {};
+    const detail: Pick<Input, 'effect' | 'check' | 'interaction' | 'packet' | 'stoppedBeforeWrite'> = {};
     if (command.kind === 'withdraw') accepted = s.outbox[command.seq - 1]?.stalled === true;
     else if (command.kind === 'attention')
       accepted = command.rev === s.attention.rev && command.mode !== s.attention.mode;
     else if (command.kind === 'chat') {
       const direct = interaction(s, command.text.trim());
       if (direct) detail.interaction = direct;
-      else if (changeTarget(command.text)) detail.route = 'changes';
-      else {
-        const control = sourceControl(command.text);
-        if (control) detail.route = control.kind;
-      }
     } else {
       const o = s.current(command);
       if (!o) accepted = false;
@@ -382,13 +380,13 @@ class RuntimeCommitter {
           accepted = policy[simpleCardActions[command.kind as keyof typeof simpleCardActions]];
         } else if (command.kind === 'archive') {
           accepted = policy.canArchive;
-          if (accepted) detail.archive = planArchive(o, seq);
+          if (accepted) detail.effect = planArchive(o, seq);
         } else if (command.kind === 'reconcile') {
           accepted = policy.canReconcile;
           if (accepted) {
             try {
-              const { key, body } = o.archive!;
-              const stopped = o.stoppedBeforeWrite || this.archive!.confirmedStop?.(key, body) === true;
+              const { key, body, stoppedBeforeWrite } = o.effect!;
+              const stopped = stoppedBeforeWrite || this.archive!.confirmedStop?.(key, body) === true;
               if (stopped) detail.stoppedBeforeWrite = true;
               const check = this.archive!.check(key, body, stopped);
               detail.check =
@@ -412,8 +410,7 @@ class RuntimeCommitter {
               watermark: seq,
               previous: s.latestPacket(o.id).watermark,
             });
-            if (command.kind === 'refresh' && packet.basis)
-              packet.basis.interpretation = o.phase === 'failed' ? 'inspect' : 'refresh';
+            if (command.kind === 'refresh' && packet.basis) packet.basis.interpretation = 'refresh';
             if (command.kind === 'resolve' && packet.basis) packet.basis.resolves = command.seq;
             detail.packet = packet;
           }
@@ -477,7 +474,8 @@ async function invokeBounded(
   }
 }
 
-const concurrency = { route: 4, plan: 4, compare: 2, action: 6 } as const;
+const concurrency = { route: 4, read_inference: 2, action: 6 } as const;
+
 export class Loom {
   private readonly writer: RuntimeCommitter;
   private readonly tasks = new Map<
@@ -486,6 +484,7 @@ export class Loom {
   >();
   private closed = false;
   private recovering = true;
+
   constructor(
     path: string,
     private readonly ports: Ports,
@@ -493,6 +492,7 @@ export class Loom {
     this.writer = new RuntimeCommitter(path, ports.archive, ports.traceId, ports.now, ports.maxCalls);
     this.ports = { ...ports, reads: { ...ports.reads } };
   }
+
   private get state() {
     return this.writer.state;
   }
@@ -507,6 +507,9 @@ export class Loom {
   snapshot() {
     return { ...this.writer.snapshot(), archiveEnabled: !!this.ports.archive };
   }
+  deliver() {
+    this.writer.deliver();
+  }
   close() {
     this.closed = true;
     this.abortObsolete();
@@ -515,41 +518,28 @@ export class Loom {
 
   private question(task: Task): Question {
     const s = this.state;
-    const seq = task.kind === 'plan' ? task.scope.watermark : task.seq;
-    const command = s.outbox[seq - 1]!.command;
+    const command = s.outbox[task.seq - 1]!.command;
     if (command.kind !== 'chat') throw new Error('Expected chat');
-    const fast = task.kind === 'route' && s.attempts(task) < 2;
     const state = project(s.objectives, command.text, task);
-    if (task.kind === 'route')
+    if (task.kind === 'route') {
+      const fast = s.attempts(task) < 2;
       return {
         role: fast ? 'fast_decision' : 'orchestrator',
         options: routing,
         instructions:
-          'Classify this chat message. A correction names one or more existing reports. Never authorize an effect.',
+          'Classify this chat message. A redirect names one or more existing reports. Never authorize an effect.',
         state,
       };
-    if (task.kind === 'compare')
-      return {
-        role: 'orchestrator',
-        state,
-        instructions: 'Select the comparison requested by the user. Loom computes it over all selected reports.',
-        options: { most: 'Longest by line count', fewest: 'Shortest by line count', clarify: 'Other or ambiguous' },
-      };
+    }
     return {
       role: 'orchestrator',
-      state: { ...state, assignment: s.current(task.scope)!.source },
       instructions:
-        'Choose the next step for this one assigned document. A redirect requests a fresh inspection. Do not infer write authority.',
-      options: {
-        inspect: 'Inspect the assigned document or repository package manifests for line counts and digests',
-        clarify: 'The request cannot be satisfied by this inspection',
-      },
+        'Answer the user question concisely using only the disclosed objective state, evidence, branch dependencies, and recorded changes. Do not invent facts or authorize actions.',
+      state,
     };
   }
 
   private async decide(task: Task, signal: AbortSignal) {
-    const s = this.state;
-    if (task.kind === 'plan' && !s.current(task.scope)) return;
     const question = this.question(task);
     const reservation = this.writer.reserve(task, question);
     if (!reservation) return;
@@ -557,14 +547,24 @@ export class Loom {
     let decision: Decision | null = null;
     try {
       const result = await bounded(signal, () => this.ports.gateway(structuredClone(question), signal));
-      if (
-        typeof result.choice === 'string' &&
-        Object.hasOwn(question.options, result.choice) &&
-        typeof result.model === 'string' &&
-        [result.inputTokens, result.outputTokens].every((n) => Number.isSafeInteger(n) && n >= 0)
-      ) {
-        const { choice, model, inputTokens, outputTokens } = result;
-        decision = { choice, model, inputTokens, outputTokens };
+      const validTokens = [result.inputTokens, result.outputTokens].every((n) => Number.isSafeInteger(n) && n >= 0);
+      if (typeof result.model === 'string' && validTokens) {
+        if (question.options) {
+          if (typeof result.choice === 'string' && Object.hasOwn(question.options, result.choice))
+            decision = {
+              choice: result.choice,
+              model: result.model,
+              inputTokens: result.inputTokens,
+              outputTokens: result.outputTokens,
+            };
+        } else if (typeof result.answer === 'string' && result.answer.trim()) {
+          decision = {
+            answer: result.answer.trim(),
+            model: result.model,
+            inputTokens: result.inputTokens,
+            outputTokens: result.outputTokens,
+          };
+        }
       }
     } catch {}
     if (!this.closed)
@@ -575,7 +575,7 @@ export class Loom {
     const o = this.state.current(expected);
     if (
       !o ||
-      o.phase !== 'reading' ||
+      objectiveStatus(o) !== 'reading' ||
       !o.branches.some(
         (b) => b.source === expected.source && b.branch_rev === expected.branch_rev && b.status === 'pending',
       )
@@ -654,14 +654,12 @@ export class Loom {
       );
       if ('code' in result) {
         if (result.code !== 'DENIED') outcome = 'failed';
-      } else {
-        if (
-          result.outcome === 'succeeded' &&
-          (result.output as { receipt: string })?.receipt === inputs.key &&
-          archive!.check(inputs.key, inputs.body) === 'completed'
-        )
-          outcome = 'completed';
-      }
+      } else if (
+        result.outcome === 'succeeded' &&
+        (result.output as { receipt: string })?.receipt === inputs.key &&
+        archive!.check(inputs.key, inputs.body) === 'completed'
+      )
+        outcome = 'completed';
     } catch {}
     if (this.closed) return;
     if (outcome === 'uncertain_effect') {
@@ -715,12 +713,10 @@ export class Loom {
     for (const o of s.objectives) {
       const expected = scope(o);
       const key = o.id + '-' + o.rev;
-      if (o.phase === 'authorized' && !s.fenced) {
+      const status = objectiveStatus(o);
+      if (status === 'authorized' && !s.fenced) {
         this.launch('archive' + key, 'action', [], (signal) => this.archive(expected, signal));
-      } else if (o.phase === 'planning') {
-        const task = { kind: 'plan', scope: expected } as const;
-        this.launch('plan' + key, task.kind, [expected], (signal) => this.decide(task, signal));
-      } else if (o.phase === 'reading') {
+      } else if (status === 'reading') {
         for (const branch of o.branches) {
           if (branch.status !== 'pending') continue;
           const assignment = { ...expected, source: branch.source, branch_rev: branch.branch_rev };
@@ -730,22 +726,14 @@ export class Loom {
         }
       }
     }
-    if (!s.fenced)
-      for (const [seq, { wait, comparison }] of s.pendingComparisons) {
-        if (wait.some((id) => ['planning', 'reading', 'queued'].includes(s.objectives[id - 1]!.phase))) continue;
-        const reports = comparison ? comparison.ids.map((id) => s.objectives[id - 1]!) : s.objectives;
-        const task = {
-          kind: 'compare',
-          seq,
-          scope: reports.map(scope),
-          ...(comparison ? { selection: comparison.selection } : {}),
-        } as const;
-        this.launch('compare' + seq, task.kind, task.scope, (signal) => this.decide(task, signal));
+    if (!s.fenced) {
+      for (const [seq, query] of s.pendingQueries) {
+        if (query.wait.some((id) => ['reading', 'queued'].includes(objectiveStatus(s.objectives[id - 1]!)))) continue;
+        const reports = query.targeted ? query.ids.map((id) => s.objectives[id - 1]!) : s.objectives;
+        const task = { kind: 'read_inference', seq, scope: reports.map(scope), targeted: query.targeted } as const;
+        this.launch('query' + seq, task.kind, task.scope, (signal) => this.decide(task, signal));
       }
-  }
-
-  deliver() {
-    this.writer.deliver();
+    }
   }
 
   async run(deliver = true) {

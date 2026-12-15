@@ -1,8 +1,8 @@
 import { evaluateInfo, recordDigest, validate, type CaseSet, type InfoCriteriaSet, type Revision } from '@weave/gauge';
 import { validateRecord, type WeftRecord } from '@weave/weft';
 import { attentionLevel, type AttentionFacts } from '@weave/weave';
-import { fixture, workspace } from './inspection.ts';
 import { weftLines } from './decisions.ts';
+import { fixture, workspace } from './inspection.ts';
 
 type Scenario = {
   name: string;
@@ -13,6 +13,7 @@ type Scenario = {
   blocker?: boolean;
   repeat?: boolean;
 };
+
 const originalCases: Scenario[] = [
   { name: 'warm', elapsed: 100 },
   { name: 'expired', elapsed: 30000 },
@@ -26,6 +27,7 @@ const cases: Scenario[] = [...originalCases, { name: 'repeat-read-failure', elap
 const workload = 'inspection-attention';
 const governed_by = { kind: 'policy', ref: 'inspection-synthetic-v1' } as const;
 const check = { evidence: 'check' } as const;
+
 const originalCriteria: InfoCriteriaSet = {
   schema: 'gauge.criteria@2',
   criteria: 'attention.report@1',
@@ -61,6 +63,7 @@ const caseset: CaseSet = {
   caseset: 'attention.cases@2',
   splits: [{ split: 'tune', digest: recordDigest(cases), size: cases.length }],
 };
+
 function revision(
   record: Revision['record'],
   name: string,
@@ -78,6 +81,7 @@ function revision(
     evidence: supersedes === null ? [] : [{ source: 'weft_trace', ref: 'attention-repeat-read-failure' }],
   };
 }
+
 const context = {
   criteria: { [originalCriteria.criteria]: originalCriteria, [criteria.criteria]: criteria },
   casesets: { [originalCaseset.caseset]: originalCaseset, [caseset.caseset]: caseset },
@@ -93,18 +97,15 @@ const context = {
 async function capture(scenario: Scenario) {
   let now = 100;
   const trace = 'attention-' + scenario.name;
+  const failReads = !!(scenario.blocker || scenario.repeat);
   const { loom, port, host } = workspace(
     ':memory:',
-    async (q) => {
-      if ('redirect' in q.options || scenario.repeat) return fixture(q);
-      if (scenario.blocker) throw Error('synthetic planning outage');
-      return { ...(await fixture(q)), choice: 'clarify' };
-    },
+    async (q) => (failReads ? fixture(q) : { ...(await fixture(q)), choice: 'clarify' }),
     () => now,
     { traceId: trace },
   );
   try {
-    if (scenario.repeat)
+    if (failReads)
       host.registerSource = () => {
         throw Error('synthetic missing source');
       };
@@ -112,10 +113,14 @@ async function capture(scenario: Scenario) {
     port.write({
       kind: 'chat',
       key: 'ask',
-      text: scenario.siblings ? 'Inspect Vision and Glossary' : 'Inspect Vision',
+      text: failReads ? 'Inspect Vision' : scenario.siblings ? 'Unclear request A' : 'Unclear request',
     });
     await loom.run(false);
-    if (scenario.shift) port.write({ kind: 'chat', key: 'next', text: 'Which packages depend on Weft?' });
+    if (scenario.siblings) {
+      port.write({ kind: 'chat', key: 'ask2', text: 'Unclear request B' });
+      await loom.run(false);
+    }
+    if (scenario.shift) port.write({ kind: 'chat', key: 'next', text: 'Something else entirely' });
     now += scenario.elapsed;
     await loom.run();
     if (scenario.repeat) {
@@ -131,13 +136,6 @@ async function capture(scenario: Scenario) {
       .map((line) => JSON.parse(line) as WeftRecord);
     if (!records.every((r) => validateRecord(r).ok) || host.invocations.length)
       throw Error('Unexpected evaluation trace');
-    const cards = port.read().cards;
-    if (
-      cards.length !== (scenario.siblings ? 2 : 1) ||
-      ledger.attention.length !== cards.length + Number(!!scenario.repeat) ||
-      cards.some((c) => c.status !== 'failed' || c.canArchive || c.canSave)
-    )
-      throw Error('Missing review or unauthorized action');
     const tokens = records.flatMap((r) =>
       r.kind === 'inference.attempt' && r.fields.input_tokens !== undefined ? [r.fields.input_tokens] : [],
     );

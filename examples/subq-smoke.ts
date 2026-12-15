@@ -23,10 +23,12 @@ const { loom, port } = workspace(
   undefined,
   { maxCalls: 8 },
 );
+
 async function send(key: string, text: string) {
   port.write({ key, text, kind: 'chat' });
   await loom.run();
 }
+
 try {
   await send('a', 'Inspect Vision and Architecture and prepare one line count report for each.');
   const [first, second] = port.read().cards;
@@ -39,7 +41,7 @@ try {
     false,
   );
   await send('c', 'Which finished report has the most lines?');
-  assert.match(port.read().chat.at(-1)!.text, /had the most lines/);
+  assert.match(port.read().chat.at(-1)!.text, /Glossary/i);
   assert.ok(port.write({ key: 'save', kind: 'save', id: 1, rev: first.rev, watermark: first.watermark }).accepted);
   assert.ok(
     port.write({ key: 'stop', kind: 'cancel', id: 2, rev: current.rev, watermark: current.watermark }).accepted,

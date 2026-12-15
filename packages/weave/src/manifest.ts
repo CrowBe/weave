@@ -26,13 +26,3 @@ export function dependencies(source: string, body: string, digest: string): Pack
     throw new Error('Invalid dependencies');
   return labels.filter((label) => Object.hasOwn(deps, names[label]));
 }
-
-export function dependencyQuestion(text: string) {
-  const match =
-    /^(?:(?:which packages|who) depend(?:s)? on (fabric|agentsop|weft|gauge)|what does (fabric|weft|gauge) depend on)(?: in (?:report )?#([1-9]\d{0,14}))?\??$/i.exec(
-      text.trim(),
-    );
-  if (!match) return;
-  const name = labels.find((label) => label.toLowerCase() === (match[1] ?? match[2])!.toLowerCase())!;
-  return { name, reverse: !!match[1], report: match[3] ? Number(match[3]) : undefined };
-}

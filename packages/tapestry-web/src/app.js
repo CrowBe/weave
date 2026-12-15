@@ -40,7 +40,6 @@ export function start(newKey, schedule) {
         'small',
         [line.from === 'user' ? 'You · message ' + line.seq : 'Loom', ...line.reports.map((n) => '#' + n)].join(' · '),
       );
-      if (line.movedTo) header.append(' → moved to #' + line.movedTo);
       if (line.supersededBy || line.correctsReply) {
         const link = element('a', line.supersededBy ? 'Superseded · view correction' : 'View earlier reply');
         link.href = '#message-' + (line.supersededBy ?? line.correctsReply);
@@ -148,13 +147,9 @@ export function start(newKey, schedule) {
               ? p.basis.interpretation === 'refresh'
                 ? 'Rechecked on request'
                 : 'Chosen on the card'
-              : p.basis.restores
-                ? 'Restored the source from entry ' + p.basis.restores
-                : p.basis.rebinds
-                  ? 'Reassigned from message ' + p.basis.rebinds
-                  : p.basis.role === 'orchestrator'
-                    ? 'Routed by the Orchestrator'
-                    : 'Routed by Fast Decision';
+              : p.basis.role === 'orchestrator'
+                ? 'Routed by the Orchestrator'
+                : 'Routed by Fast Decision';
           row.append(element('p', route + ' · Read only · ' + p.basis.reads.join(', ')));
           row.append(
             element(

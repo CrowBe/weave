@@ -19,7 +19,7 @@ export function weftLines(ledger: DecisionLedger) {
       schema: 'weft.record@1',
       trace_id,
       emitter: { kind: 'loom', id: 'inspection' },
-      thread_id: snapshot.task.kind === 'plan' ? 'report-' + snapshot.task.scope.id : null,
+      thread_id: null,
       evidence: [
         { source: 'observation', ref: 'result-' + result.request },
         { source: 'inference_request', ref: request_ref },

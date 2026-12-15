@@ -1,4 +1,13 @@
-import { nextMove, branchMove, cardActions, sources, type Loom, type Command, type DecisionLedger } from '@weave/weave';
+import {
+  branchMove,
+  cardActions,
+  nextMove,
+  objectiveStatus,
+  sources,
+  type Command,
+  type DecisionLedger,
+  type Loom,
+} from '@weave/weave';
 import type { Workspace } from '@weave/tapestry';
 
 export function bind(loom: Loom) {
@@ -19,8 +28,6 @@ export function bind(loom: Loom) {
       } = loom.snapshot();
       const pending = outbox.filter((i) => !i.bound).length;
       const visible = (m: (typeof messages)[number]) => m.state === 'delivered' && m.attention?.level !== 'surface';
-      const moves = new Map<number, number>();
-      for (const p of packets) if (p.basis?.rebinds) moves.set(p.basis.rebinds, p.id);
       const corrections = new Map<number, number>();
       for (const [index, m] of messages.entries()) {
         if (m.corrects !== undefined && visible(m) && visible(messages[m.corrects]!))
@@ -37,7 +44,6 @@ export function bind(loom: Loom) {
             : [
                 {
                   id: index + 1,
-                  ...(m.from === 'user' && moves.has(m.seq) ? { movedTo: moves.get(m.seq)! } : {}),
                   from: m.from,
                   text: m.text,
                   seq: m.seq,
@@ -52,6 +58,7 @@ export function bind(loom: Loom) {
               ],
         ),
         cards: objectives.map((o): Workspace['cards'][number] => {
+          const status = objectiveStatus(o);
           const { responsible_party, reason } = nextMove(o);
           const actions = cardActions(o, classifiedThrough < outbox.length, archiveEnabled, outbox[classifiedThrough]);
           const history = packets
@@ -70,25 +77,25 @@ export function bind(loom: Loom) {
             .filter((m) => m.attention && m.seq === o.watermark && m.scope.some((s) => s.id === o.id))
             .at(-1);
           return {
-            attention: notice?.attention?.level ?? (o.phase === 'uncertain_effect' ? 'surface' : 'ambient'),
+            attention: notice?.attention?.level ?? (status === 'uncertain_effect' ? 'surface' : 'ambient'),
             id: o.id,
             rev: o.rev,
             watermark: o.watermark,
             source: o.source,
             branches: o.branches.map((b) => ({
               source: b.source,
-              status: o.phase === 'cancelled' && b.status === 'pending' ? 'cancelled' : b.status,
+              status: status === 'cancelled' && b.status === 'pending' ? 'cancelled' : b.status,
               ...branchMove(o, b),
-              ...(b.evidence && (o.evidence || o.phase === 'failed') && o.phase !== 'queued' && o.phase !== 'cancelled'
+              ...(b.evidence && (o.evidence || status === 'failed') && status !== 'queued' && status !== 'cancelled'
                 ? { evidence: b.evidence }
                 : {}),
             })),
-            status: o.phase,
+            status,
             responsible_party,
             reason: o.failure ?? reason,
-            ...(o.evidence && o.phase !== 'queued' && o.phase !== 'cancelled' ? { evidence: o.evidence } : {}),
+            ...(o.evidence && status !== 'queued' && status !== 'cancelled' ? { evidence: o.evidence } : {}),
             history,
-            ...(o.changes && o.phase !== 'cancelled' ? { changes: o.changes } : {}),
+            ...(o.changes && status !== 'cancelled' ? { changes: o.changes } : {}),
             ...actions,
             seen: !!o.seen,
             deferred: !!o.deferred,

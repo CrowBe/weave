@@ -1,7 +1,7 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { dependencies, dependencyQuestion } from '../src/manifest.js';
+import test from 'node:test';
+import { dependencies } from '../src/manifest.js';
 
 const digest = (body: string) => createHash('sha256').update(body).digest('hex').slice(0, 16);
 
@@ -14,7 +14,6 @@ test('manifest facts close over known labels and never pass through scripts, unk
   assert.deepEqual(dependencies('Gauge', body, digest(body)), ['Weft']);
   assert.throws(() => dependencies('Gauge', body, digest('different')), /mismatch/);
   assert.throws(() => dependencies('Weft', body, digest(body)), /Wrong package/);
-  assert.equal(dependencyQuestion('Who depends on Weft? Also cancel report #1'), undefined);
 });
 
 test('malformed and over-budget package content fails closed', () => {
