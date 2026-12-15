@@ -1,9 +1,3 @@
-/**
- * Process isolation for generated tests and implementations.
- *
- * A probe has to succeed before any generated source runs. An unsupported
- * mode never falls back to in-process evaluation.
- */
 import { spawn, type Serializable } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import type { IsolationReport } from '@weave/agentsop';
@@ -33,7 +27,6 @@ export class IsolateRunner {
   probeRuns = 0;
   executeRuns = 0;
   private report: IsolationReport | null = null;
-  /** Keys placed on each case that crossed into the child. Expectations must not appear. */
   dispatchedCaseKeys: string[] = [];
 
   currentReport(): IsolationReport | null {
@@ -114,7 +107,6 @@ export class IsolateRunner {
     return response.results ?? [];
   }
 
-  /** A dependency that exits before it sends an outcome. The promise settles as failure. */
   async endedWithoutResult(): Promise<{ readonly ok: false; readonly failure: string }> {
     try {
       await this.spawnWorker({ type: 'silent-exit' });

@@ -1,4 +1,3 @@
-/** Trusted local operator command. Close the generation host before opening its store here. */
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createGrantAuthority } from '@weave/agentsop';
@@ -61,7 +60,6 @@ export async function cliGenerations(
         `requested resolution ${resolution.resolution} conflicts with recorded resolution ${existing.reconciliation.resolution}`,
       );
     }
-    // Opening performs the safe startup check through the same durable gate.
     if (
       !previouslyReconciled &&
       existing?.reconciliation?.resolution === 'not_committed' &&

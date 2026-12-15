@@ -8,7 +8,7 @@
   "scripts": {
     "build": "tsc -b",
     "test": "npm run build && node --test \"packages/*/dist/test/**/*.test.js\"",
-    "check": "node --test scripts/verify-cached.test.mjs && node checks/import-direction.mjs && node checks/gauge-attribution-contract.mjs && node checks/no-ambient-clock.mjs && node checks/no-ambient-entropy.mjs && node checks/no-ambient-env.mjs && node checks/no-swallowed-failures.mjs",
+    "check": "node --test scripts/verify-cached.test.mjs && node checks/import-direction.mjs && node checks/gauge-attribution-contract.mjs && node checks/no-ambient-clock.mjs && node checks/no-ambient-entropy.mjs && node checks/no-ambient-env.mjs && node checks/no-swallowed-failures.mjs && node checks/no-code-comments.mjs && node checks/root-docs-only.mjs",
     "typecheck:examples": "tsc -p tsconfig.examples.json",
     "test:checks": "node --test \"checks/test/*.test.mjs\"",
     "test:examples": "npm run build && node --experimental-strip-types --test examples/chatgpt-local.test.ts examples/cli-generations.test.ts examples/workspace.test.ts",
@@ -21,10 +21,10 @@
     "verify:cached": "node scripts/verify-cached.mjs",
     "test:weft-contract": "npm run build && node --test \"packages/weft/dist/test/*.test.js\"",
     "test:gauge-contract": "npm run build && node --test \"packages/gauge/dist/test/*.test.js\"",
-    "workspace": "npm run build && node examples/workspace.ts",
+    "workspace": "npm run build && node --env-file-if-exists=.env.local examples/workspace.ts",
     "test:slice": "npm run build && node --test packages/gateway/dist/test/*.test.js packages/weave/dist/test/*.test.js examples/workspace.test.ts",
     "eval:attention": "npm run build && node examples/attention-eval.ts",
-    "test:slice:live": "npm run build && node examples/subq-smoke.ts"
+    "test:slice:live": "npm run build && node --env-file-if-exists=.env.local examples/subq-smoke.ts"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

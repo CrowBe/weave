@@ -5,11 +5,6 @@ import type { ProcessEffectSelector } from './process-effects.js';
 export const INFERENCE_ROLES = ['framing', 'working', 'extension'] as const;
 export type InferenceRole = (typeof INFERENCE_ROLES)[number];
 
-/**
- * Declared inference dependency and its enforceable limits. Types for the
- * actual request live in `@weave/gateway`; this object is the contract's
- * ceiling, not a generate-anything capability.
- */
 export interface InferenceLimits {
   readonly kind: string;
   readonly role: InferenceRole;
@@ -18,12 +13,6 @@ export interface InferenceLimits {
   readonly max_attempts: number;
 }
 
-/**
- * The capability document. The contract is durable; implementations are
- * disposable. It is named for the operation, never for an implementation.
- * Input and output are closed field -> type-name maps; unexpected keys are
- * rejected at the host, not here.
- */
 export interface CapabilityContract {
   readonly id: string;
   readonly revision: string;
@@ -33,14 +22,8 @@ export interface CapabilityContract {
   readonly effects: readonly EffectSelector[];
   readonly permissions: readonly EffectSelector[];
   readonly failures: readonly string[];
-  /**
-   * Process shell-out effects. Absent on capabilities that do not spawn.
-   * The bound tokens must equal the grant's `process_effects`.
-   */
   readonly process_effects?: readonly ProcessEffectSelector[];
-  /** Allow-list of capability ids this implementation may invoke. Empty is none. */
   readonly depends_on: readonly string[];
-  /** When present, the resolver context must supply a bounded `infer` port. */
   readonly inference?: InferenceLimits;
 }
 
@@ -48,12 +31,6 @@ export type BindResult =
   | { readonly ok: true; readonly bound: ResourceEffect[] }
   | { readonly ok: false; readonly code: FailureCode; readonly reason: string };
 
-/**
- * Bind a contract's selectors against concrete inputs. A selector whose input
- * field is a string names one reference; an array names several. Fails closed:
- * missing or mistyped fields are INVALID_INPUT; present but malformed refs are
- * INVALID_REF. Existence is not checked here.
- */
 export function bindSelectors(selectors: readonly EffectSelector[], inputs: unknown): BindResult {
   if (typeof inputs !== 'object' || inputs === null) {
     return { ok: false, code: 'INVALID_INPUT', reason: 'inputs must be a record' };

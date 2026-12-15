@@ -11,7 +11,6 @@ interface Projection {
   comparison?: { selected: number; finished: number; min: number | null; max: number | null };
 }
 
-// Never enrich a replay input from the current objective. Each projection is the one recorded at request time.
 export function decisionLedger(state: State, models: readonly string[]) {
   const attempts = new Map<string, { request: number; number: number }>();
   const snapshots = state.requests.map(({ question, task, at, policy, attempt, remaining }, request) => {

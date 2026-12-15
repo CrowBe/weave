@@ -1,8 +1,3 @@
-/**
- * The redaction boundary for `weft.record@1` (WEFT-CONTRACT.md, Disclosure).
- * The composition root supplies the redactor; Weft validates what it returns
- * and writes nothing it rejects.
- */
 import type { InlinePolicy, Redactor, WeftRecord } from './types.js';
 import {
   EMITTER_KEYS,
@@ -16,15 +11,12 @@ import {
 
 type Obj = Readonly<Record<string, unknown>>;
 
-/** The keys of `o` in the given order. Validation has already ruled out any other key. */
 const pick = (o: unknown, keys: readonly string[]): Obj =>
   Object.fromEntries(keys.filter((k) => Object.hasOwn(o as Obj, k)).map((k) => [k, (o as Obj)[k]]));
 
-/** One JSONL line: the record redacted, validated under `inline`, with every key in contract order. */
 export function serializeRecord(record: WeftRecord, redact: Redactor, inline?: InlinePolicy): string {
   if (typeof redact !== 'function') throw new TypeError('A Weft redactor is required before serialization');
   if (inline !== undefined) assertInlinePolicy(inline);
-  // Snapshot the redactor's output so what is written is exactly what was validated.
   const clean: unknown = structuredClone(redact(record));
   const verdict = validateRecord(clean, inline);
   if (!verdict.ok) throw new Error(`Invalid Weft record: ${verdict.reason}`);

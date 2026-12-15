@@ -1,7 +1,3 @@
-/**
- * AgentFabric host checks independent of Weave scheduling (M1-T04, T15, aliases,
- * failure precedence, catalogue rules).
- */
 import assert from 'node:assert/strict';
 import * as nodeFs from 'node:fs';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -195,13 +191,11 @@ describe('admitted implementation single-use release', () => {
         assert.deepEqual(await f.result, uncertain);
         const holds = structuredClone(f.host.coordinator.held());
         const releases = f.counts.reservationReleases;
-        // A retained terminal entry is still excluded from the public release API.
         assert.throws(() => f.host.release('single-action'), /no open invocation/);
         assert.deepEqual(f.host.releaseAll(), []);
         f.store.persistResult = true;
         if (completion === 'resolves') late.resolve(succeeded);
         else {
-          // On the fixed host this promise was never returned by run.
           void late.result.catch(() => undefined);
           late.reject(new Error('late implementation failure'));
         }
@@ -229,7 +223,6 @@ describe('admitted implementation single-use release', () => {
       const pending = deferred();
       let f: ReturnType<typeof fixture>;
       f = fixture(t, () => {
-        // Bound recursion on the broken host, so red is a count failure rather than a stack overflow.
         if (f.counts.runs === 1) f.host.releaseAll();
         if (completion === 'throws synchronously') throw new Error('implementation failed');
         return pending.result;
@@ -258,7 +251,6 @@ describe('admitted implementation single-use release', () => {
     assert.deepEqual(await f.result, { outcome: 'failed', failure: 'cancelled' });
     assert.deepEqual(f.counts, { runs: 1, finishes: 1, settlements: 1, reservationReleases: 1 });
     assert.equal(f.store.getInvocation(f.handle.invocation_id)?.cancel_requested, true);
-    // Cancellation writes a running record; settlement adds one terminal record.
     assert.deepEqual(
       f.records().map((entry) => entry.record?.status),
       ['running', 'stopped'],
@@ -299,7 +291,6 @@ describe('AgentFabric host authority', () => {
     'cache error',
   ]) {
     it(`settles an admitted implementation after ${fault} without an unhandled rejection`, () => {
-      // Observe unhandled rejections in a child, independently of node:test's hook.
       const child = spawnSync(
         process.execPath,
         [
@@ -396,7 +387,6 @@ describe('AgentFabric host authority', () => {
     'invalid serialized outcome',
   ]) {
     it(`settles an admitted implementation's ${malformed} without an unhandled rejection`, () => {
-      // Isolate rejection observation from node:test's own unhandled-rejection hook.
       const child = spawnSync(
         process.execPath,
         [
@@ -1344,7 +1334,6 @@ describe('Fabric store indexes', () => {
       rmSync(dir, { recursive: true, force: true });
     });
     const mark = store.persistInvocationUncertain.bind(store);
-    // Keep the durable orphan start intact to exercise prepare's running path.
     if (status === 'running')
       store.persistInvocationUncertain = () => {
         throw new Error('marker append refused');

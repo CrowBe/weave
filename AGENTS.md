@@ -24,9 +24,11 @@
 
 - Make the smallest coherent change that advances the requested outcome; build in tested vertical slices.
 - Do not add speculative abstractions, compatibility layers, or unnecessary dependencies.
-- Use deterministic fixtures and controllable clocks/IDs in tests (respect `checks/` invariants: no ambient clock, entropy, or env in package source).
+- **No code comments:** Do not write comments in code files (`//`, `/* ... */`, `<!-- ... -->`), enforced by `checks/no-code-comments.mjs`. Only explicitly allowlisted compiler directives required for negative type tests are permitted.
+- **Root docs only:** Keep all repository documentation at the repository root (`README.md`, `VISION.md`, `ARCHITECTURE.md`, `GLOSSARY.md`, `CONTRACT.md`, `AGENTS.md`), enforced by `checks/root-docs-only.mjs`, and keep them mutually consistent.
+- Use deterministic fixtures and controllable clocks/IDs in tests (respect all `checks/` invariants: import direction, no ambient clock, no ambient entropy, no ambient env, no swallowed failures, no code comments, root docs only, and the Gauge attribution contract).
 - Add or update tests with behavioral changes, covering failure paths, races, permissions, cancellation, and recovery.
-- Update `GLOSSARY.md` when introducing or changing a domain term; update `VISION.md` only when an acceptance boundary changes.
+- Update `GLOSSARY.md` when introducing or changing a domain term, `CONTRACT.md` when subsystem contracts change, and `VISION.md` only when an acceptance boundary changes.
 - Do not weaken permissions, validation, revision checks, or held-out evaluations to make a test pass.
 
 ## Benchmark & evaluation evidence

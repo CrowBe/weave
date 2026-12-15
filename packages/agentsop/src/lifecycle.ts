@@ -1,7 +1,3 @@
-/**
- * Lifecycle port shared by AgentFabric and Weave. The implementation lives in
- * AgentFabric; Weave schedules the steps and does not own their evidence.
- */
 import type { CapabilityContract } from './contracts.js';
 import type { TestCase, TestSplit } from './corpus.js';
 
@@ -69,13 +65,8 @@ export interface AdmissionDecision {
   readonly authority_revision: number;
 }
 
-/**
- * Construction evidence for one contract. Admission does not issue an
- * execution grant. Held-out cases are not returned from `implementerView`.
- */
 export interface CapabilityLifecycle {
   search(desired: DesiredOperation, retained: string | null): LifecycleStep;
-  /** Purpose, closed shapes, and an empty effect set. A shared output type is not a composition. */
   searchExact(desired: DesiredOperation, retained: string | null): LifecycleStep;
   proposeContract(contract: CapabilityContract): LifecycleStep;
   submitCases(split: TestSplit, cases: readonly TestCase[]): LifecycleStep;
@@ -85,7 +76,6 @@ export interface CapabilityLifecycle {
   implementerView(): ImplementerView | null;
   attachImplementation(id: string, source: string): LifecycleStep;
   proveGreen(id: string): Promise<LifecycleStep>;
-  /** Counts and failure codes only. A second request for the same pair spends the split. */
   heldOutReport(id: string): LifecycleStep;
   requestAdmission(id: string): LifecycleStep;
   admit(decision: AdmissionDecision): LifecycleStep;

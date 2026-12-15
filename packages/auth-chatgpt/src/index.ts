@@ -178,7 +178,6 @@ export async function validateIdToken(
       )
         fail('invalid ID token audience');
     } else if (claims.aud !== options.clientId) fail('invalid ID token audience');
-    // A present azp must name this client, whatever the audience shape.
     if (claims.azp !== undefined && claims.azp !== options.clientId) fail('invalid ID token audience');
     if (typeof claims.exp !== 'number' || !Number.isFinite(claims.exp) || claims.exp <= options.clock.now() / 1000)
       fail('expired ID token');
@@ -282,7 +281,6 @@ export async function exchangeCode(
   if (attempt.subject && identity.subject !== attempt.subject) fail('account identity mismatch');
   return credentialRecord(body, identity, callback.clientId, attempt.hostId, body.id_token, dependencies.clock);
 }
-/** Caller serializes refresh and saves the complete replacement atomically. */
 export async function refreshCredentials(
   credentials: Credentials,
   dependencies: AuthDependencies,

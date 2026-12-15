@@ -1,4 +1,3 @@
-/** Canonical JSON for binding digests. AgentFabric must not import Weave. */
 export function stableStringify(value: unknown): string {
   return JSON.stringify(canonicalize(value));
 }

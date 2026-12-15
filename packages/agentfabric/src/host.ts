@@ -62,7 +62,6 @@ import { workspaceSnapshot } from './workspace-state.js';
 const GENERATION_KINDS = ['classify', 'extract', 'transform', 'draft-contract', 'judge'] as const;
 type GenerationKind = (typeof GENERATION_KINDS)[number];
 
-/** Structural inference port accepted by AgentFabricHost for capability-scoped inference. */
 export interface FabricInferencePort {
   generate(request: {
     readonly request_id: string;
@@ -146,7 +145,6 @@ interface OpenInvocation {
   readonly binding_digest: string;
   phase: 'held' | 'running' | 'before_commit' | 'after_commit' | 'done';
   cancel_requested: boolean;
-  /** Aborted by requestCancel. Shell runs observe it and kill the child. */
   readonly abort: AbortController;
   shellArgv: readonly string[];
   shellStdin: string;
@@ -158,7 +156,6 @@ interface OpenInvocation {
   resolve: (outcome: InvocationOutcome) => void;
   committed: PublicationRecord | null;
   outcome: InvocationOutcome | null;
-  /** The store's attempt number; absent for the first attempt. */
   readonly attempt?: number;
 }
 
@@ -180,7 +177,6 @@ type CliGenerationRejection = InvocationRejected & {
   readonly workspace_conflict?: { readonly invocation_id: string; readonly uncertain: boolean };
 };
 
-/** Cancelled before preparation: no invocation or effect reservation was created. */
 type CliGenerationCancelled = { readonly kind: 'cancelled'; readonly invocation_id: string };
 
 export interface UncertainCliGeneration {
@@ -208,10 +204,6 @@ interface AdmittedImplementation {
   cost_micros: number | null;
 }
 
-/**
- * Admission order only. Reliability and cost are not inputs, so a second
- * implementation is not selected because an earlier one measured well.
- */
 export function selectAdmittedImplementation(records: readonly { readonly id: string }[]): string | null {
   return records[0]?.id ?? null;
 }
@@ -227,7 +219,6 @@ export class AgentFabricHost implements CapabilityHost {
     implementation_id: string;
     inputs: unknown;
   }[] = [];
-  /** Registry copies of conclusions. Presence here is not cross-goal authority. */
   readonly retainedConclusions: unknown[] = [];
   readonly rejections: InvocationRejected[] = [];
   readonly resourceAccesses: AccessRecord[] = [];
@@ -244,12 +235,10 @@ export class AgentFabricHost implements CapabilityHost {
   private readonly repoCommands: RepoCommands | undefined;
   private readonly shellTraceLog: ShellTraceRecord[] = [];
   private readonly shellSpawns: { argv: string[]; env_names: string[] }[] = [];
-  /** Cost ceilings already admitted against each contract's max_cost. */
   private readonly inferenceCharged = new Map<string, number>();
   private inferenceSeq = 0;
   private cliGenerationSeq = 0;
   private readonly cliStartupChecks = new Map<string, UncertainCliGeneration['startup_check']>();
-  /** Written only by admission. A function passed to registerImplementation is not stored here. */
   private readonly admitted = new Map<string, AdmittedImplementation[]>();
   private readonly restored = new IsolateRunner('enforcing');
 
@@ -258,7 +247,6 @@ export class AgentFabricHost implements CapabilityHost {
   private readonly status = new Map<string, ResolutionStatus>();
   private readonly open = new Map<string, OpenInvocation>();
   private readonly reconciling = new Set<string>();
-  /** Legacy invocations whose resource scopes cannot be reconstructed. */
   private readonly unscopedRecovery = new Map<string, string>();
   private readonly weft: FabricWeft | null;
 
@@ -269,9 +257,7 @@ export class AgentFabricHost implements CapabilityHost {
     contracts?: readonly CapabilityContract[];
     gateway?: FabricInferencePort;
     shell?: ShellHostOptions;
-    /** Host process evidence port. Only gone permits automatic release. */
     cliProcessGroupProbe?: (pgid: number) => ProcessGroupState;
-    /** Weft emission port (WEFT-CONTRACT.md, Emission). Absent: nothing is emitted. */
     weft?: WeftPort;
   }) {
     this.cliProcessGroupProbe = options.cliProcessGroupProbe ?? probeProcessGroup;
@@ -296,14 +282,12 @@ export class AgentFabricHost implements CapabilityHost {
     }
     this.restoreAdmissions();
     this.restoreReservations();
-    // Restored admissions were reported when they happened; emission starts here.
     this.weft = options.weft ? new FabricWeft(options.weft) : null;
     this.cliRecoveryReady = this.checkUncertainCliGenerations().then(() => {
       this.cliRecoveryComplete = true;
     });
   }
 
-  /** Host-owned identity allocation works across bridge instances and restarts. */
   nextCliGenerationId(): string {
     let id: string;
     do {
@@ -318,14 +302,12 @@ export class AgentFabricHost implements CapabilityHost {
     return id;
   }
 
-  /** Composition entry point; the supplied grant still determines all authority. */
   async invokeCliGeneration(
     grant: Grant,
     inputs: unknown,
   ): Promise<InvocationHandle | CliGenerationRejection | CliGenerationCancelled> {
     const invocation_id = grant.action_id;
     if (this.preparingCli.has(invocation_id)) return this.reject('DENIED', 'invocation is already active');
-    // Caller-supplied identities also need protection before recovery can yield.
     this.preparingCli.set(invocation_id, undefined);
     this.reservedCliIds.add(invocation_id);
     let preparedOpen = false;
@@ -338,11 +320,9 @@ export class AgentFabricHost implements CapabilityHost {
         if ((conflict?.uncertain || legacy) && !this.reconciling.size) await this.checkUncertainCliGenerations(cwd_ref);
       }
       const existing = this.store.getInvocation(invocation_id);
-      // A re-run of a stopped generation is cancelled before reconciling or superseding it.
       if (this.pendingCliCancel.has(invocation_id) && (existing === undefined || existing.status === 'stopped')) {
         const checked = this.validateInvocation(grant, SHELL_RUN.id, inputs);
         if (checked.kind === 'rejected') return checked;
-        // Mirror preparation's order: pre-consumption gates, consumption, then resource checks.
         if (existing && existing.action_id !== grant.action_id) {
           return this.reject('DENIED', 'grant does not name this invocation');
         }
@@ -353,7 +333,6 @@ export class AgentFabricHost implements CapabilityHost {
         if (unresolved) return unresolved;
         const preparedShell = this.prepareShell(SHELL_RUN.id, checked.boundInputs);
         if (!preparedShell.ok) return this.reject(preparedShell.code, preparedShell.reason);
-        // Consume through the ordinary authority gate before releasing the identity.
         if (!this.authority.markInvoked(grant)) {
           return this.reject(
             'DENIED',
@@ -371,14 +350,11 @@ export class AgentFabricHost implements CapabilityHost {
           typeof inputs['cwd_ref'] === 'string'
             ? this.workspaceConflict(inputs['cwd_ref'])
             : undefined;
-        // Capture the owner before yielding; reconciliation may release it meanwhile.
         return { ...prepared, ...(conflict ? { workspace_conflict: conflict } : {}) };
       }
       if (prepared.kind === 'replay') return prepared.handle;
-      // Keep the identity reserved and cancellation addressable while inspection yields.
       preparedOpen = true;
       this.preparingCli.set(grant.action_id, prepared.open);
-      // A synchronous host callback during prepare may have cancelled the placeholder.
       if (this.pendingCliCancel.has(invocation_id)) {
         prepared.open.cancel_requested = true;
         prepared.open.abort.abort();
@@ -395,7 +371,6 @@ export class AgentFabricHost implements CapabilityHost {
           const failed = this.reconcileStoppedRun(stopped);
           if (failed) return failed;
         }
-        // Read after reconciliation: cancellation during it applies to the fresh attempt.
         prepared.record.cancel_requested = prepared.open.cancel_requested;
         return this.startPrepared(prepared, SHELL_RUN.id);
       });
@@ -422,7 +397,6 @@ export class AgentFabricHost implements CapabilityHost {
     };
   }
 
-  /** Trusted operator listing: no prompts, argv, environment, or locators. */
   listUncertainCliGenerations(): readonly UncertainCliGeneration[] {
     return this.store.invocationRecords().flatMap((record) => {
       if (!this.blocksCliWorkspace(record)) return [];
@@ -445,7 +419,6 @@ export class AgentFabricHost implements CapabilityHost {
     });
   }
 
-  /** The operator path shares reconciliation's durable append-before-release gate. */
   reconcileCliGeneration(invocation_id: string, resolution: ReconciliationResolution): ReconciliationResult {
     const record = this.store.getInvocation(invocation_id);
     if (!record || !this.blocksCliWorkspace(record)) throw new Error('unknown CLI workspace hold for reconciliation');
@@ -458,8 +431,6 @@ export class AgentFabricHost implements CapabilityHost {
         throw new Error('no CLI process evidence exists; explicit evidence and force_with_evidence required');
       if (this.cliGroupState(record) !== 'gone')
         throw new Error('CLI process group is alive or unknown; explicit evidence and force_with_evidence required');
-      // Safe defaults settle via the asynchronous snapshot check. A synchronous
-      // operator call cannot establish fresh evidence of an unchanged workspace.
       throw new Error(
         'workspace snapshot is changed or unavailable; explicit evidence and force_with_evidence required',
       );
@@ -543,7 +514,6 @@ export class AgentFabricHost implements CapabilityHost {
         this.cliStartupChecks.set(invocation_id, 'workspace_changed');
         return;
       }
-      // Reconciliation rechecks process evidence after the asynchronous scan.
       if (this.store.getInvocation(invocation_id)?.reconciliation) return;
       this.reconcile(invocation_id, {
         resolution: 'not_committed',
@@ -551,7 +521,6 @@ export class AgentFabricHost implements CapabilityHost {
       });
       this.cliStartupChecks.delete(invocation_id);
     } catch {
-      // Inspection or a failed durable gate never releases protection.
       this.cliStartupChecks.set(invocation_id, 'check_failed');
     }
   }
@@ -584,7 +553,6 @@ export class AgentFabricHost implements CapabilityHost {
     return new AgentFabricHost(options);
   }
 
-  /** A workspace directory the host may spawn in. The locator stays in the store. */
   registerWorkspace(locator: string): ResourceRef {
     if (!isAbsolute(locator) || !isDirectory(locator)) {
       throw new Error('workspace locator must be an absolute directory');
@@ -601,7 +569,6 @@ export class AgentFabricHost implements CapabilityHost {
     return this.store.issue(canonical_id, 'workspace');
   }
 
-  /** Shell-out traces in id/parentId order. Environment values are not fields. */
   shellTraces(): readonly ShellTraceRecord[] {
     return this.shellTraceLog.map((record) => ({
       ...traceInOrder(record),
@@ -618,7 +585,6 @@ export class AgentFabricHost implements CapabilityHost {
     return this.shellTraceLog.map((record) => JSON.stringify(traceInOrder(record))).join('\n') + '\n';
   }
 
-  /** Argv and environment names of spawn attempts. Values are not recorded. */
   spawnRecords(): readonly { argv: readonly string[]; env_names: readonly string[] }[] {
     return this.shellSpawns.map((record) => ({ argv: [...record.argv], env_names: [...record.env_names] }));
   }
@@ -680,8 +646,6 @@ export class AgentFabricHost implements CapabilityHost {
     return this.resourceFor(handle)?.content;
   }
 
-  /** Fixture source writer: subject to the same coordinator as publication. */
-  /** Hold read locks for a runtime action. A write to one of these resources waits. */
   holdReads(invocation_id: string, resources: readonly string[]): void {
     this.coordinator.acquire(
       invocation_id,
@@ -694,7 +658,6 @@ export class AgentFabricHost implements CapabilityHost {
     this.coordinator.release(invocation_id);
   }
 
-  /** Journal a fixture source edit; an expected revision rejects stale writers. */
   tryWriteSource(
     handle: ResourceRef,
     content: string,
@@ -719,12 +682,6 @@ export class AgentFabricHost implements CapabilityHost {
     return { ok: true, revision };
   }
 
-  /**
-   * Record that an implementation was offered. The function is not retained
-   * and cannot run: untrusted code stays unresolved until isolation exists
-   * and admission evidence is recorded. Trusted fixture operations are not
-   * replaceable by this call.
-   */
   registerImplementation(
     operation: string,
     implementation: CapabilityImplementation,
@@ -856,10 +813,6 @@ export class AgentFabricHost implements CapabilityHost {
     return [...this.live.values()];
   }
 
-  /**
-   * The host store records the admitted source. A later process restores the
-   * implementation from that record and does not consult a second in-memory copy.
-   */
   noteAdmission(contract: CapabilityContract, implementationId: string, source: string): void {
     this.store.recordAdmission({
       operation: contract.id,
@@ -870,7 +823,6 @@ export class AgentFabricHost implements CapabilityHost {
     this.installAdmitted(contract, this.storedImplementation(contract, source), implementationId);
   }
 
-  /** Registry installation after admission, or for a capability that is already established. */
   installAdmitted(
     contract: CapabilityContract,
     implementation: CapabilityImplementation,
@@ -909,7 +861,6 @@ export class AgentFabricHost implements CapabilityHost {
     }));
   }
 
-  /** The implementation invoke will run. Measurements are not consulted. */
   selectedImplementation(operation: string): string | null {
     return selectAdmittedImplementation(this.implementationRecords(operation));
   }
@@ -918,10 +869,6 @@ export class AgentFabricHost implements CapabilityHost {
     return (this.admitted.get(operation) ?? []).some((record) => record.id === implementationId);
   }
 
-  /**
-   * Record reliability and cost for one implementation. A later admission does
-   * not read this when choosing which implementation runs.
-   */
   recordMeasurement(
     operation: string,
     implementationId: string,
@@ -936,7 +883,6 @@ export class AgentFabricHost implements CapabilityHost {
     record.cost_micros = cost_micros;
   }
 
-  /** Store a conclusion in the registry. This does not widen its authority scope. */
   retainConclusion(conclusion: unknown): void {
     const accepted = this.store.retainConclusion(conclusion);
     this.retainedConclusions.push(accepted);
@@ -947,7 +893,6 @@ export class AgentFabricHost implements CapabilityHost {
   }
 
   conclusionsSince(cursor: number): readonly unknown[] {
-    // slice() would read a negative cursor from the end and truncate a fraction.
     if (!Number.isInteger(cursor) || cursor < 0 || cursor > this.retainedConclusions.length) return [];
     return this.retainedConclusions.slice(cursor).map((conclusion) => structuredClone(conclusion));
   }
@@ -967,8 +912,6 @@ export class AgentFabricHost implements CapabilityHost {
   private restoreAdmissions(): void {
     for (const admission of this.store.admitted()) {
       const builtin = trustedBuiltin(admission.contract.id) ? this.live.get(admission.contract.id) : undefined;
-      // A stored revision remains evidence for old invocations, not authority
-      // to replace the trusted builtin shipped by this host.
       if (builtin && builtin.revision !== admission.contract.revision) continue;
       this.installAdmitted(
         admission.contract,
@@ -1167,7 +1110,6 @@ export class AgentFabricHost implements CapabilityHost {
       return { status: 'committed', outcome };
     }
     if (status === 'stopped' && outcome) {
-      // A re-run being prepared holds this id's reservation for its fresh attempt.
       if (!this.preparingCli.has(invocation_id)) this.coordinator.release(invocation_id);
       return { status: 'stopped', outcome };
     }
@@ -1185,22 +1127,17 @@ export class AgentFabricHost implements CapabilityHost {
     if (!published?.publication) return undefined;
     const output = this.receiptFrom(published.publication);
     const committed: ReconciliationResult = { status: 'committed', outcome: { outcome: 'succeeded', output } };
-    // Legacy stopped records are outside the uncertainty-only transition.
-    // Repair them when possible; the durable receipt already proves commit.
     if (status === 'stopped') {
       const record = this.store.getInvocation(invocation_id);
       if (record) {
         try {
           this.store.persistInvocationResult({ ...record, status: 'committed', outcome: committed.outcome });
-        } catch {
-          /* The receipt remains authoritative if result persistence fails. */
-        }
+        } catch {}
       }
       return committed;
     }
     const open = this.open.get(invocation_id);
     try {
-      // Persist receipt-based reconciliation before releasing an uncertain hold.
       if (!open || open.phase === 'done') {
         return this.reconcile(invocation_id, {
           resolution: 'committed',
@@ -1214,7 +1151,6 @@ export class AgentFabricHost implements CapabilityHost {
     }
   }
 
-  /** Trusted host-owner API; resolver contexts cannot reconcile external effects. */
   reconcile(invocation_id: string, resolution: ReconciliationResolution): ReconciliationResult {
     if (
       !isRecord(resolution) ||
@@ -1278,7 +1214,6 @@ export class AgentFabricHost implements CapabilityHost {
     return { status, outcome };
   }
 
-  /** The durable gate: a validated append, guarded against reentrant cancellation, precedes any release. */
   private appendReconciliation(record: InvocationRecord): void {
     this.reconciling.add(record.invocation_id);
     try {
@@ -1288,11 +1223,6 @@ export class AgentFabricHost implements CapabilityHost {
     }
   }
 
-  /**
-   * Before a re-run supersedes a stopped CLI generation, record that the stopped
-   * run did not commit. It retains no reservation: the id's current hold belongs
-   * to the fresh attempt, which the caller releases if this append fails.
-   */
   private reconcileStoppedRun(record: InvocationRecord): InvocationRejected | undefined {
     const failure = record.outcome?.outcome === 'failed' ? record.outcome.failure : 'no outcome';
     try {
@@ -1312,12 +1242,7 @@ export class AgentFabricHost implements CapabilityHost {
   requestCancel(invocation_id: string): { readonly acknowledged: true } {
     const record = this.store.getInvocation(invocation_id);
     const preparing = this.preparingCli.get(invocation_id);
-    // A re-run superseding a stopped generation owns its id's cancellation; the
-    // earlier attempt's terminal record is not marked.
     const rerun = record?.status === 'stopped' && this.preparingCli.has(invocation_id);
-    // Resolution records facts, not new execution. A reentrant cancellation
-    // cannot append an obsolete running record over a reconciliation write,
-    // but a fresh attempt prepared behind that reconciliation observes it.
     if (this.reconciling.has(invocation_id)) {
       if (rerun && preparing) {
         preparing.cancel_requested = true;
@@ -1353,7 +1278,6 @@ export class AgentFabricHost implements CapabilityHost {
     return [...this.open.values()].filter((o) => o.phase !== 'done').map((o) => o.invocation_id);
   }
 
-  /** Advance a held invocation. Inspect/assemble complete; publish honours gates. */
   release(action_id: string): void {
     const open = this.findOpen(action_id);
     if (!open) {
@@ -1377,7 +1301,6 @@ export class AgentFabricHost implements CapabilityHost {
     }
   }
 
-  /** Continue a publish paused at a gate. */
   proceed(action_id: string): void {
     const open = this.findOpen(action_id);
     if (!open) {
@@ -1402,7 +1325,6 @@ export class AgentFabricHost implements CapabilityHost {
       if (this.store.getInvocation(open.invocation_id)?.cli_generation) {
         const resolve = open.resolve;
         open.resolve = (outcome) => {
-          // Record uncertainty first, then compare while the reservation is held.
           void this.checkUncertainCliGeneration(open.invocation_id, true).then(() => {
             const record = this.store.getInvocation(open.invocation_id);
             resolve(
@@ -1444,8 +1366,6 @@ export class AgentFabricHost implements CapabilityHost {
         this.finish(open, { outcome: 'failed', failure: 'UNKNOWN_CAPABILITY' });
         return;
       }
-      // Acceptance reserves work. A held implementation has not started yet, so cancellation
-      // and revocation can still stop it without turning a later fault into a stopped outcome.
       if (open.cancel_requested) {
         this.finish(open, { outcome: 'failed', failure: 'cancelled' }, 'stopped');
         return;
@@ -1465,8 +1385,6 @@ export class AgentFabricHost implements CapabilityHost {
         );
         return;
       }
-      // Consume the release before run can reenter the host. The executor also
-      // turns synchronous throws into the same settlement as rejected promises.
       open.phase = 'running';
       void new Promise<InvocationOutcome>((resolve) => {
         resolve(implementation.run(open.inputs, this.resolverContext(contract)));
@@ -1564,7 +1482,6 @@ export class AgentFabricHost implements CapabilityHost {
   }
 
   private implementationFault(open: OpenInvocation, reason: string): InvocationOutcome {
-    // A fault does not establish whether execution already produced effects.
     return hasDeclaredWrites(open.effects) ? { outcome: 'uncertain', reason } : { outcome: 'failed', failure: reason };
   }
 
@@ -1602,13 +1519,9 @@ export class AgentFabricHost implements CapabilityHost {
     } catch {
       const durable = this.store.getInvocation(open.invocation_id);
       if (durable?.status === 'committed' && durable.outcome) {
-        // noteCommitted may already have recorded the result. A later failed
-        // write cannot downgrade durable evidence or retain an uncertain hold.
         outcome = durable.outcome;
         persisted = true;
       } else {
-        // Store guards and validation can fail as well as append. A completed
-        // implementation must still settle; publications await reconciliation.
         outcome = {
           outcome: 'uncertain',
           reason: open.committed
@@ -1619,8 +1532,6 @@ export class AgentFabricHost implements CapabilityHost {
           this.store.persistInvocationUncertain({ ...record, status: 'uncertain', outcome });
           persisted = true;
         } catch {
-          // A closed/poisoned store or lost lock cannot record the marker. Keep
-          // the settled entry; its durable start also recovers as uncertain.
           outcome = { ...outcome, reason: `${outcome.reason}; uncertain marker was not persisted` };
         }
       }
@@ -1637,8 +1548,6 @@ export class AgentFabricHost implements CapabilityHost {
       open.cancel_requested && outcome.outcome !== 'succeeded' ? 'cancelled' : outcome.outcome,
       open.attempt,
     );
-    // A failed marker write leaves a running durable record. Retain the
-    // settled uncertainty until durable reconciliation removes it.
     if (persisted) this.open.delete(open.invocation_id);
     if (outcome.outcome === 'succeeded') {
       try {
@@ -1651,9 +1560,7 @@ export class AgentFabricHost implements CapabilityHost {
             outcome,
           });
         }
-      } catch {
-        // The invocation result is durable; cache maintenance is optional.
-      }
+      } catch {}
     }
     open.resolve(outcome);
   }
@@ -1670,7 +1577,6 @@ export class AgentFabricHost implements CapabilityHost {
     return this.store.cachedResult(key) ?? null;
   }
 
-  /** Inspect and assemble only. `text.normalize` is reused through a conclusion, not this cache. */
   private builtinCacheKey(operation: string, inputs: unknown): string | null {
     if (operation === SOURCE_INSPECT.id) {
       const source = (inputs as { source?: string }).source;
@@ -1700,7 +1606,6 @@ export class AgentFabricHost implements CapabilityHost {
     return undefined;
   }
 
-  /** Shared input, issuance, validity and coverage checks; never consumes a grant. */
   private validateInvocation(
     grant: Grant | null,
     operation: string,
@@ -1768,7 +1673,6 @@ export class AgentFabricHost implements CapabilityHost {
     return { kind: 'validated', boundInputs, effects: declared.bound, existing };
   }
 
-  /** Shared reconciliation and resolution gates; run before grant consumption. */
   private resolutionRejection(operation: string): InvocationRejected | undefined {
     if ([...this.unscopedRecovery.values()].includes(operation)) {
       return this.reject('RESOLVER_ERROR', 'operation requires reconciliation of recovered effect scopes');
@@ -1779,7 +1683,6 @@ export class AgentFabricHost implements CapabilityHost {
     return undefined;
   }
 
-  /** Shared resource existence and kind checks; run after grant consumption. */
   private resourceRejection(operation: string, effects: readonly ResourceEffect[]): InvocationRejected | undefined {
     for (const effect of effects) {
       const issued = this.store.lookupRef(effect.resource);
@@ -1833,7 +1736,6 @@ export class AgentFabricHost implements CapabilityHost {
     if (existing && existing.binding_digest !== binding_digest) {
       return this.reject('DENIED', 'invocation identity is bound to a different input');
     }
-    // A CLI generation re-run supersedes a stopped attempt instead of replaying it (WV-040).
     const rerun = existing?.status === 'stopped' && reservedCliId === invocation_id;
     if (existing && (existing.status === 'committed' || (existing.reconciliation && !rerun)) && existing.outcome) {
       this.authority.markInvoked(grant as Grant);
@@ -1966,9 +1868,6 @@ export class AgentFabricHost implements CapabilityHost {
       if (record.status !== 'running' && record.status !== 'uncertain') continue;
       let effects = record.reservation;
       if (effects === undefined) {
-        // Legacy journals did not retain scopes or a contract revision. Only
-        // the admission of the implementation that ran identifies that revision;
-        // the current contract may have narrowed its effects since execution.
         const admissions =
           record.implementation_id === undefined
             ? []
@@ -1981,9 +1880,6 @@ export class AgentFabricHost implements CapabilityHost {
                     admission.implementation_id === record.implementation_id,
                 );
         const first = admissions[0]?.contract;
-        // An implementation id alone cannot identify a revision when a legacy
-        // snapshot contains conflicting admissions. Retain an operation block
-        // instead of guessing the first admission's effect scopes.
         const contract =
           first &&
           admissions.every(
@@ -2013,10 +1909,7 @@ export class AgentFabricHost implements CapabilityHost {
             status: 'uncertain',
             outcome: { outcome: 'uncertain', reason: RECOVERED_UNCERTAINTY },
           });
-        } catch {
-          // Interrupted starts already replay as uncertain. A failed marker
-          // cannot wedge construction or remove the recovered protection.
-        }
+        } catch {}
       }
     }
   }
@@ -2037,11 +1930,6 @@ export class AgentFabricHost implements CapabilityHost {
     return null;
   }
 
-  /**
-   * Resolve argv and environment before the grant is consumed.
-   * Repo commands take argv from host config. A value named by env_allow is
-   * injected later and must not already be on argv or stdin.
-   */
   private prepareShell(
     operation: string,
     inputs: Record<string, unknown>,
@@ -2178,9 +2066,7 @@ export class AgentFabricHost implements CapabilityHost {
         },
       };
     } catch {
-      // Trace recording cannot invalidate evidence that execution never began.
       if (failureBeforeStart !== undefined) return { outcome: 'failed', failure: failureBeforeStart };
-      // Snapshot and post-run bookkeeping faults do not prove absence of effects.
       return this.implementationFault(open, faultReason);
     } finally {
       open.shellEnv = {};
@@ -2384,10 +2270,6 @@ export class AgentFabricHost implements CapabilityHost {
     this.resourceAccesses.push({ handle, operation });
   }
 
-  /**
-   * Run one host step. Weft records it builds reach the port once the
-   * outermost step has completed, never mid-invocation or mid-settlement.
-   */
   private step<T>(run: () => T): T {
     return this.weft ? this.weft.step(run) : run();
   }

@@ -64,7 +64,6 @@ export interface Ports {
   host: Pick<CapabilityHost, 'invoke'>;
   authority: GrantAuthority;
   manifestText?: (ref: string) => string | undefined;
-  // The composition root explicitly grants read access only to these registered sources.
   reads: Readonly<Partial<Record<ReadSource, string | (() => string)>>>;
 }
 
@@ -78,7 +77,6 @@ const routing = {
 function dependencyScope(state: State, text: string): Scope | null {
   const query = dependencyQuestion(text);
   if (!query) return null;
-  // Delivery order can differ from report creation order after a recheck or a slow branch.
   for (let i = state.deliveredEvidence.length - 1; i >= 0; i--) {
     const { report } = state.deliveredEvidence[i]!;
     if (query.report !== undefined && query.report !== report) continue;
@@ -101,7 +99,6 @@ function comparisonFor(state: State, text: string) {
   return { selection: 'numbered' as const, ids: valid ? targets : [] };
 }
 
-// Exact controls are bound at receipt. They never authorize an effect or advance past an older fence.
 function interaction(s: State, text: string): Input['interaction'] {
   const stop = /^(?:please\s+)?(?:cancel|stop)\s+(?:report\s+)?#([1-9]\d{0,14})[.!]?$/i.exec(text);
   if (stop) {
@@ -152,8 +149,6 @@ function valid(command: Command) {
   );
 }
 
-// Keep the requested scope independent of the objects given to the authority.
-// A grant adapter can fail or reenter Loom, so the caller must still check its scope afterwards.
 function issueGrant(
   authority: GrantAuthority,
   operation: 'source.inspect' | 'report.archive',
@@ -181,12 +176,19 @@ function issueGrant(
       grantCovers(grant, operation, 'r1', required, required, []).ok
     )
       return grant;
-  } catch {
-    // No host call is permitted without a verified grant.
-  }
+  } catch {}
   if (grant) authority.revoke(grant);
   return undefined;
 }
+
+const simpleCardActions = {
+  retry: 'canRetry',
+  save: 'canSave',
+  cancel: 'canCancel',
+  seen: 'canMarkSeen',
+  defer: 'canDefer',
+  reopen: 'canReopen',
+} as const;
 
 class RuntimeCommitter {
   private readonly db: DatabaseSync;
@@ -208,7 +210,6 @@ class RuntimeCommitter {
       for (const row of this.db.prepare('SELECT body FROM events ORDER BY id').iterate())
         this.state.apply(JSON.parse(String(row.body)));
       if (traceId && !this.state.traceId) this.commit({ kind: 'trace', id: traceId });
-      // An old approval cannot be redispatched. An interrupted dispatch may already have written.
       for (const o of this.state.objectives) {
         if (o.phase === 'authorized' || o.phase === 'dispatched')
           this.commit({
@@ -306,8 +307,6 @@ class RuntimeCommitter {
   deliver() {
     const s = this.state;
     if (s.fenced) return;
-    // Publish inspection evidence first. A replacement answer can then use the new
-    // delivered revision in this same wake, even after recovery with no running calls.
     for (const [index, m] of s.messages.entries()) {
       if (m.query || m.state !== 'queued' || !m.scope.every((v) => s.current(v))) continue;
       const attention = assessAttention(s, m, this.now());
@@ -321,7 +320,6 @@ class RuntimeCommitter {
       }
       const targets = m.scope.map((v) => s.objectives[v.id - 1]!);
       if (targets.some((o) => o.phase === 'reading' || o.phase === 'planning' || o.phase === 'queued')) continue;
-      // Reuse the validated operation only. The previous answer and evidence are stale.
       this.commit({ kind: 'recomputed', index, scope: targets.map(scope) });
     }
   }
@@ -337,7 +335,6 @@ class RuntimeCommitter {
         this.commit({ kind: 'settled', scope: expected, outcome: 'cancelled_before_effect' });
       return;
     }
-    // Recheck the approved branch revisions and exact payload immediately before the single effect.
     let dispatched = false;
     try {
       if (this.state.fenced || !this.state.current(expected)) return;
@@ -381,71 +378,48 @@ class RuntimeCommitter {
       if (!o) accepted = false;
       else {
         const policy = cardActions(o, s.fenced, !!this.archive, s.outbox[s.classifiedThrough]);
-        switch (command.kind) {
-          case 'archive':
-            accepted = policy.canArchive;
-            if (accepted) detail.archive = planArchive(o, seq);
-            break;
-          case 'reconcile':
-            accepted = policy.canReconcile;
-            if (accepted) {
-              try {
-                const { key, body } = o.archive!;
-                // The host may only have stopped after the initial wait ended. Keep
-                // that evidence even when this file check is inconclusive.
-                const stopped = o.stoppedBeforeWrite || this.archive!.confirmedStop?.(key, body) === true;
-                if (stopped) detail.stoppedBeforeWrite = true;
-                const check = this.archive!.check(key, body, stopped);
-                detail.check =
-                  (stopped && check === 'completed') || (!stopped && check === 'not_committed') ? 'unknown' : check;
-              } catch {
-                detail.check = 'unknown';
-              }
+        if (command.kind in simpleCardActions) {
+          accepted = policy[simpleCardActions[command.kind as keyof typeof simpleCardActions]];
+        } else if (command.kind === 'archive') {
+          accepted = policy.canArchive;
+          if (accepted) detail.archive = planArchive(o, seq);
+        } else if (command.kind === 'reconcile') {
+          accepted = policy.canReconcile;
+          if (accepted) {
+            try {
+              const { key, body } = o.archive!;
+              const stopped = o.stoppedBeforeWrite || this.archive!.confirmedStop?.(key, body) === true;
+              if (stopped) detail.stoppedBeforeWrite = true;
+              const check = this.archive!.check(key, body, stopped);
+              detail.check =
+                (stopped && check === 'completed') || (!stopped && check === 'not_committed') ? 'unknown' : check;
+            } catch {
+              detail.check = 'unknown';
             }
-            break;
-          case 'retry':
-            accepted = policy.canRetry;
-            break;
-          case 'save':
-            accepted = policy.canSave;
-            break;
-          case 'cancel':
-            accepted = policy.canCancel;
-            break;
-          case 'seen':
-            accepted = policy.canMarkSeen;
-            break;
-          case 'defer':
-            accepted = policy.canDefer;
-            break;
-          case 'reopen':
-            accepted = policy.canReopen;
-            break;
-          case 'refresh':
-          case 'resolve':
-          case 'redirect':
-            accepted =
-              command.kind === 'refresh'
-                ? policy.canRefresh
-                : command.kind === 'resolve'
-                  ? policy.resolution?.seq === command.seq && policy.resolution.sources.includes(command.source)
-                  : policy.canRedirect && command.source !== o.source;
-            if (accepted)
-              detail.packet = recordBasis({
-                id: o.id,
-                source: command.kind === 'refresh' ? o.source : command.source,
-                rev: o.rev + 1,
-                watermark: seq,
-                previous: s.latestPacket(o.id).watermark,
-              });
-            if (command.kind === 'refresh' && detail.packet?.basis)
-              detail.packet.basis.interpretation = o.phase === 'failed' ? 'inspect' : 'refresh';
-            if (command.kind === 'resolve' && detail.packet?.basis) detail.packet.basis.resolves = command.seq;
-            break;
+          }
+        } else if (command.kind === 'refresh' || command.kind === 'resolve' || command.kind === 'redirect') {
+          accepted =
+            command.kind === 'refresh'
+              ? policy.canRefresh
+              : command.kind === 'resolve'
+                ? policy.resolution?.seq === command.seq && policy.resolution.sources.includes(command.source)
+                : policy.canRedirect && command.source !== o.source;
+          if (accepted) {
+            const packet = recordBasis({
+              id: o.id,
+              source: command.kind === 'refresh' ? o.source : command.source,
+              rev: o.rev + 1,
+              watermark: seq,
+              previous: s.latestPacket(o.id).watermark,
+            });
+            if (command.kind === 'refresh' && packet.basis)
+              packet.basis.interpretation = o.phase === 'failed' ? 'inspect' : 'refresh';
+            if (command.kind === 'resolve' && packet.basis) packet.basis.resolves = command.seq;
+            detail.packet = packet;
+          }
         }
       }
     }
-    // A pipelined request can name a report whose earlier message has not been bound yet.
     const awaitTarget = detail.interaction?.kind === 'cancel' && !detail.interaction.expected && s.fenced;
     const input = {
       ...detail,
@@ -460,8 +434,6 @@ class RuntimeCommitter {
   }
 }
 
-// A host or provider can ignore abort. Stop waiting anyway and keep the late result
-// outside the commit path. A lost write acknowledgement requires reconciliation.
 async function bounded<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
   signal.throwIfAborted();
   let stop!: () => void;
@@ -478,8 +450,6 @@ async function bounded<T>(signal: AbortSignal, work: () => Promise<T>): Promise<
   }
 }
 
-// A held Action can be released in the same turn as a stop. Revoke synchronously,
-// even if the host reenters Loom before returning its handle.
 async function invokeBounded(
   signal: AbortSignal,
   authority: GrantAuthority,
@@ -491,9 +461,7 @@ async function invokeBounded(
     authority.revoke(grant);
     try {
       handle?.requestCancel();
-    } catch {
-      // A host fault cannot restore the grant or prevent cancellation of the wait.
-    }
+    } catch {}
   };
   signal.addEventListener('abort', stop, { once: true });
   try {
@@ -509,14 +477,13 @@ async function invokeBounded(
   }
 }
 
-// Reserve before yielding. Separate limits keep steering and read-only answers responsive
-// when planning or Action work is waiting on a provider.
 const concurrency = { route: 4, plan: 4, compare: 2, action: 6 } as const;
 export class Loom {
-  private readonly inFlight = { route: 0, plan: 0, compare: 0, action: 0 };
   private readonly writer: RuntimeCommitter;
-  private readonly running = new Map<string, Promise<void>>();
-  private readonly operations = new Map<string, { controller: AbortController; scope: Scope[] }>();
+  private readonly tasks = new Map<
+    string,
+    { kind: Task['kind'] | 'action'; controller: AbortController; scope: Scope[]; promise: Promise<void> }
+  >();
   private closed = false;
   private recovering = true;
   constructor(
@@ -552,7 +519,7 @@ export class Loom {
     const command = s.outbox[seq - 1]!.command;
     if (command.kind !== 'chat') throw new Error('Expected chat');
     const fast = task.kind === 'route' && s.attempts(task) < 2;
-    const state = project(s.objectives, command.text, task, fast);
+    const state = project(s.objectives, command.text, task);
     if (task.kind === 'route')
       return {
         role: fast ? 'fast_decision' : 'orchestrator',
@@ -565,8 +532,7 @@ export class Loom {
       return {
         role: 'orchestrator',
         state,
-        instructions:
-          'Select the comparison requested by the user. Loom computes it over all selected reports, including omitted ones.',
+        instructions: 'Select the comparison requested by the user. Loom computes it over all selected reports.',
         options: { most: 'Longest by line count', fewest: 'Shortest by line count', clarify: 'Other or ambiguous' },
       };
     return {
@@ -600,9 +566,7 @@ export class Loom {
         const { choice, model, inputTokens, outputTokens } = result;
         decision = { choice, model, inputTokens, outputTokens };
       }
-    } catch {
-      /* An unavailable provider is recorded as an unsuccessful attempt. */
-    }
+    } catch {}
     if (!this.closed)
       this.writer.commit({ kind: 'decided', request, decision, elapsed: Math.max(0, this.ports.now() - at) });
   }
@@ -623,9 +587,7 @@ export class Loom {
     try {
       signal.throwIfAborted();
       ref = typeof read === 'function' ? read() : read;
-    } catch {
-      // A missing or rejected source is handled by the same failed-branch transition.
-    }
+    } catch {}
     let evidence: Evidence | null = null;
     let problem: ReadProblem = 'source';
     if (ref) {
@@ -668,9 +630,7 @@ export class Loom {
             } else evidence = facts;
           }
         }
-      } catch {
-        /* A host fault must settle the assignment visibly. */
-      }
+      } catch {}
     }
     if (!this.closed)
       this.writer.commit({
@@ -692,7 +652,6 @@ export class Loom {
       const result = await invokeBounded(signal, authority, grant, () =>
         host.invoke(grant, 'report.archive', inputs, { invocation_id: inputs.key, reject_existing: true }),
       );
-      // DENIED may also mean the invocation identity already exists.
       if ('code' in result) {
         if (result.code !== 'DENIED') outcome = 'failed';
       } else {
@@ -703,16 +662,12 @@ export class Loom {
         )
           outcome = 'completed';
       }
-    } catch {
-      // Dispatch is durable. A lost acknowledgement is never permission to retry.
-    }
+    } catch {}
     if (this.closed) return;
     if (outcome === 'uncertain_effect') {
       try {
         stoppedBeforeWrite = archive!.confirmedStop?.(inputs.key, inputs.body) === true;
-      } catch {
-        // Without a trusted record, the effect remains uncertain.
-      }
+      } catch {}
     }
     this.writer.commit({
       kind: 'settled',
@@ -722,9 +677,8 @@ export class Loom {
     });
   }
 
-  // Work runs outside the writer. Each result re-enters with only its own dependencies.
   private abortObsolete() {
-    for (const { scope, controller } of this.operations.values()) {
+    for (const { scope, controller } of this.tasks.values()) {
       if (this.closed || scope.some((expected) => !this.state.current(expected))) controller.abort();
     }
   }
@@ -735,18 +689,17 @@ export class Loom {
     expected: Scope[],
     work: (signal: AbortSignal) => Promise<void>,
   ) {
-    if (this.running.has(key) || this.inFlight[kind] >= concurrency[kind]) return;
-    this.inFlight[kind]++;
+    if (this.tasks.has(key)) return;
+    let activeCount = 0;
+    for (const task of this.tasks.values()) if (task.kind === kind) activeCount++;
+    if (activeCount >= concurrency[kind]) return;
     const controller = new AbortController();
-    this.operations.set(key, { controller, scope: expected });
     const promise = Promise.resolve()
       .then(() => (this.closed ? undefined : work(AbortSignal.any([controller.signal, this.ports.deadline(kind)]))))
       .finally(() => {
-        this.inFlight[kind]--;
-        this.operations.delete(key);
-        this.running.delete(key);
+        this.tasks.delete(key);
       });
-    this.running.set(key, promise);
+    this.tasks.set(key, { kind, controller, scope: expected, promise });
   }
 
   private schedule(deliver: boolean) {
@@ -796,7 +749,6 @@ export class Loom {
   }
 
   async run(deliver = true) {
-    // Outstanding calls at restart already consumed their reservations. Never reissue a plan silently.
     if (this.recovering && !this.closed) {
       this.recovering = false;
       for (const request of this.state.unsettled)
@@ -804,8 +756,8 @@ export class Loom {
     }
     while (!this.closed) {
       this.schedule(deliver);
-      if (!this.running.size) return;
-      await Promise.race(this.running.values());
+      if (!this.tasks.size) return;
+      await Promise.race([...this.tasks.values()].map((t) => t.promise));
     }
   }
 }

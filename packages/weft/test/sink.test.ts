@@ -4,8 +4,6 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { createWeftSink, serializeRecord, type InlinePolicy, type Redactor, type WeftRecord } from '@weave/weft';
 
-/** W5: Weft's sink for an emission port (WEFT-CONTRACT.md, Emission). */
-
 const sha = (text: string) => `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`;
 const TEXT = 'Publish the quarterly report';
 

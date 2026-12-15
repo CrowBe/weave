@@ -1,10 +1,3 @@
-/**
- * Process shell-out effects. A closed vocabulary beside resource modes.
- * Adding a name is a revision. Tokens are matched exactly; wildcards do not exist.
- *
- * `process.spawn` allows one direct spawn (no shell). `fs.write` is scoped to
- * the resource reference carried by a named input: the token is `fs.write:<ref>`.
- */
 import type { FailureCode } from './failures.js';
 import { isWellFormedRef } from './refs.js';
 
@@ -28,7 +21,6 @@ export type ProcessBindResult =
   | { readonly ok: true; readonly tokens: readonly string[] }
   | { readonly ok: false; readonly code: FailureCode; readonly reason: string };
 
-/** Bind declared process effects against concrete inputs. Fails closed. */
 export function bindProcessEffects(selectors: readonly ProcessEffectSelector[], inputs: unknown): ProcessBindResult {
   if (typeof inputs !== 'object' || inputs === null) {
     return { ok: false, code: 'INVALID_INPUT', reason: 'inputs must be a record' };
@@ -73,10 +65,6 @@ export function bindProcessEffects(selectors: readonly ProcessEffectSelector[], 
   return { ok: true, tokens };
 }
 
-/**
- * Contract-document check. Selectors name fields, not concrete refs.
- * Returns a reason string, or null when the declaration is absent or valid.
- */
 export function validateProcessEffectSelectors(
   id: string,
   input: Readonly<Record<string, string>>,

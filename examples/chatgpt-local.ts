@@ -1,4 +1,3 @@
-/** Local CLI composition only: no package imports this file. */
 import { open, mkdir, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
@@ -23,7 +22,6 @@ export function cliOptions(signin: boolean): {
   }).values as { credentials: string; port?: string; 'timeout-ms'?: string; out?: string };
 }
 
-/** Fail closed on contention (including stale locks); never race rotating refresh tokens. */
 export async function withCredentialLock<T>(path: string, run: () => Promise<T>): Promise<T> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const lock = `${path}.lock`;

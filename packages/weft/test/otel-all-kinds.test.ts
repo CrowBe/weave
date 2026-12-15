@@ -41,8 +41,6 @@ function allKinds(): FixtureRecord[] {
 test('all fourteen Weft kinds have an independently specified OTLP golden', () => {
   const input = allKinds();
   assert.equal(input.length, 14);
-  // This static golden was calculated independently with Python hashlib and the
-  // documented mapping; it was never captured from exportOtlp output.
   const expected = JSON.parse(
     readFileSync(new URL('../../fixtures/otel-all-kinds.json', import.meta.url), 'utf8'),
   ) as unknown;

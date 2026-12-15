@@ -1,33 +1,4 @@
 #!/usr/bin/env node
-/**
- * M0-C1 Package direction.
- *
- *   agentsop     imports neither weave nor agentfabric
- *   gateway      imports nothing in-repo: both runtimes may call it, and the
- *                inference request interface must not drag either in
- *   weft         imports nothing in-repo: Loom, Fabric and the gateway emit to
- *                it through a port, and it never reaches back into them
- *   gauge        imports weft only: Agent University consumes it without Loom,
- *                Fabric, AgentSOP or the gateway
- *   agentfabric  imports agentsop only
- *   weave        imports agentsop and gateway only
- *   tapestry     imports nothing in-repo and no renderer toolkit
- *   tapestry-web imports tapestry only
- *   loom-binding imports tapestry and weave only
- *   the fake host (weave test code) depends only on the host interface (agentsop)
- *
- * Consumers (benchmarks/, examples/) are leaves. They may import any package —
- * a benchmark of a judgment site needs the view renderer — but the dependency
- * runs one way: no package may reach into a consumer, and a consumer reaches a
- * package through its `@weave/*` entry point rather than by relative path into
- * its internals. Both directions were unchecked before: a relative specifier
- * that escaped packages/ resolved to no package and was read as third-party.
- *
- * Every directory under packages/ must appear in ALLOWED. A package the check
- * does not know about is a failure, not an unchecked package.
- *
- * Runs on source text alone; it does not load Weave or its tests.
- */
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 
@@ -47,7 +18,6 @@ const ALLOWED = {
   'loom-binding': new Set(['weave', 'tapestry']),
 };
 
-/** Test-only edges. Production source stays on ALLOWED. */
 const TEST_EXTRA = {};
 
 const TAPESTRY_TOOLKIT =
@@ -55,7 +25,6 @@ const TAPESTRY_TOOLKIT =
 
 const FAKE_HOST_ALLOWED = new Set(['agentsop']);
 
-/** Leaf directories that consume packages and are consumed by nothing. */
 const CONSUMERS = ['examples'];
 
 const IMPORT_RE =
@@ -85,10 +54,9 @@ function targetPackage(specifier, fromFile) {
   if (specifier.startsWith('.')) {
     return packageOf(resolve(dirname(fromFile), specifier));
   }
-  return null; // node builtins or third-party: not an in-repo edge
+  return null;
 }
 
-/** The repo-root directory a relative specifier lands in, or null if outside. */
 function consumerOf(specifier, fromFile) {
   if (!specifier.startsWith('.')) return null;
   const rel = relative(root, resolve(dirname(fromFile), specifier));

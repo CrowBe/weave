@@ -32,7 +32,6 @@ function parse(text: string) {
   try {
     return record(JSON.parse(text));
   } catch {
-    // JSON parse errors can contain fragments of provider data.
     throw Error('Invalid SubQ response');
   }
 }
@@ -70,7 +69,6 @@ async function readDecision(response: Response, signal: AbortSignal) {
   }
 }
 
-// Only the explicitly enabled roles can cross this boundary. Never follow a redirect with a credential.
 export function subq(key: string, post: Post, deadline: () => AbortSignal): Gateway {
   if (!key.trim()) throw new Error('Missing SubQ key');
   return async ({ role, instructions, options, state }, signal) => {
@@ -87,7 +85,6 @@ export function subq(key: string, post: Post, deadline: () => AbortSignal): Gate
         : {
             model,
             reasoning_effort: 'low',
-            max_tokens: 1024,
             messages: [
               {
                 role: 'system',
@@ -113,7 +110,6 @@ export function subq(key: string, post: Post, deadline: () => AbortSignal): Gate
             },
           },
     );
-    if (Buffer.byteLength(body) > 16384) throw new Error('Context budget exceeded');
     const transport = signal ? AbortSignal.any([signal, deadline()]) : deadline();
     transport.throwIfAborted();
     const response = await post('https://api.subq.ai/v1/' + (fast ? 'systemone' : 'chat/completions'), {

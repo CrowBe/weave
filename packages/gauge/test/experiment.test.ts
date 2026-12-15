@@ -13,12 +13,6 @@ import {
 } from '@weave/gauge';
 import { wilson } from '../src/stats.js';
 
-/**
- * G5: baseline against candidate with uncertainty, regression tracking and
- * stated modes, over Gauge's own validated records. Statistics use the
- * criteria set's fixed seed, so every assertion here is exact on rerun.
- */
-
 interface Fixtures {
   readonly context: Context;
 }
@@ -28,7 +22,6 @@ const { context } = JSON.parse(
 const C1 = 'decision-sites.criteria@1';
 
 const rates = (successes: number, n: number) => Array.from({ length: n }, (_, i) => (i < successes ? 1 : 0));
-/** An even count of costs whose mean is exactly `centre`. */
 const costs = (centre: number, n: number) => Array.from({ length: n }, (_, i) => centre + (i % 2 === 0 ? -5 : 5));
 
 const run = (overrides: Partial<Run> = {}): Run => ({
@@ -164,7 +157,6 @@ test('a replay cannot claim outcomes for actions never taken, and says it is a r
   const replay = produced(run({ mode: 'replay', samples: { ...run().samples, completion: [] } }));
   assert.equal(replay.mode, 'replay');
   assert.deepEqual(measure(replay, 'completion'), { measure: 'completion', value: null, n: 0, interval: null });
-  // A replay and a trial answer different questions.
   const ctx = withResults(baseline, {
     ...replay,
     result: 'res-replay-b',
@@ -332,7 +324,6 @@ test('track refuses results that answer different questions', () => {
   assert.deepEqual(track(['res-base'], context), { ok: true, steps: [] });
 });
 
-/** A criteria set recorded by its first revision, so runs can bind to it. */
 const withCriteria = (set: {
   readonly criteria: string;
   readonly governed_by: unknown;
@@ -354,7 +345,6 @@ const withCriteria = (set: {
     },
   },
 });
-/** One unconstrained cost measure, a zero threshold and the smallest min_samples, so only the interval decides. */
 const loose = withCriteria({
   schema: 'gauge.criteria@1',
   criteria: 'decision-sites.loose@1',
@@ -444,11 +434,9 @@ test('min_samples applies to an unconstrained measure too, on either side', () =
       { ...full, completion: completionA },
       { ...gain, completion: completionB },
     ]);
-    // completion carries no constraint, so each result still meets its bar.
     assert.deepEqual([a.verdict, b.verdict], ['meets_bar', 'meets_bar']);
     assert.deepEqual(verdicts(both), { compare: 'insufficient_evidence', track: [['insufficient_evidence', false]] });
   }
-  // With every measure at min_samples the same gain is visible.
   const { both } = pair(context, [
     { ...full, completion: rates(24, 30) },
     { ...gain, completion: rates(25, 30) },
@@ -468,11 +456,9 @@ test('a compared measure with no samples on either side gives no verdict, constr
       { ...full, completion: completionA },
       { ...gain, completion: completionB },
     ]);
-    // completion carries no constraint, so each result still meets its bar.
     assert.deepEqual([a.verdict, b.verdict], ['meets_bar', 'meets_bar']);
     assert.deepEqual(verdicts(both), { compare: 'insufficient_evidence', track: [['insufficient_evidence', false]] });
   }
-  // Not only outcome kinds: an empty cost measure is no verdict either.
   const { both } = pair(loose, [{ accuracy: rates(108, 120), cost: [] }, gain], 'decision-sites.loose@1');
   assert.deepEqual(verdicts(both), { compare: 'insufficient_evidence', track: [['insufficient_evidence', false]] });
 });
@@ -499,7 +485,6 @@ test('a replay skips its empty outcome measures and decides from the rest', () =
   ]);
   assert.deepEqual([a.mode, measure(a, 'completion').n, measure(b, 'completion').n], ['replay', 0, 0]);
   assert.deepEqual(verdicts(both), { compare: 'candidate_better', track: [['candidate_worse', true]] });
-  // The exemption covers outcome measures only: an empty, unconstrained cost measure in a replay is no verdict.
   const thin = replayPair(
     [
       { accuracy: rates(108, 120), cost: [] },

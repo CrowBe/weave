@@ -1,13 +1,4 @@
 #!/usr/bin/env node
-/**
- * Run `vp run verify-cached` with the toolchain in the cache key.
- *
- * Vite Task fingerprints the files a task reads and the variables listed in
- * `cache.env`, but not the node or python3 binaries it finds on PATH. A
- * swapped interpreter would otherwise replay a pass it never earned. The
- * versions and resolved paths travel in WEAVE_TOOLCHAIN, which
- * vite.config.ts fingerprints.
- */
 import { execFileSync, spawnSync } from 'node:child_process';
 
 function probe(command, args) {

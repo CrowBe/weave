@@ -1,9 +1,3 @@
-/**
- * Pure shell-run parsing, secret redaction, and trace records.
- * Process spawning lives in process-spawn.ts. Nothing here reads a clock,
- * the environment, or a locator.
- */
-
 export const SHELL_TAIL_CHARS = 4096;
 export const SHELL_MAX_ARGV = 32;
 export const SHELL_MAX_ARG_CHARS = 4096;
@@ -11,16 +5,11 @@ export const SHELL_MAX_STDIN_CHARS = 1_000_000;
 export const SHELL_MAX_TIMEOUT_MS = 600_000;
 export const SHELL_MAX_ENV = 32;
 export const SHELL_MAX_ARTIFACTS = 32;
-/**
- * Every injected value is a secret. A shorter one cannot be redacted without
- * eating ordinary output, so the host refuses to inject it at all.
- */
 export const SHELL_MIN_SECRET_CHARS = 8;
 
 export const SHELL_TRACE_SCHEMA = 'shell.trace@1';
 
 export interface EnvPort {
-  /** Value for one allowed name, or undefined when the host will not inject it. */
   lookup(name: string): string | undefined;
 }
 
@@ -57,10 +46,6 @@ export interface ParsedShellCall {
 export const SHELL_FAILURES = ['timeout', 'denied', 'spawn_failed', 'cancelled', 'killed', 'execution_fault'] as const;
 export type ShellFailure = (typeof SHELL_FAILURES)[number];
 
-/**
- * JSONL-tree record. Field order is fixed. `env_allow` is names only.
- * `argv` is the vector that was spawned, never a shell string.
- */
 export interface ShellTraceRecord {
   readonly schema: typeof SHELL_TRACE_SCHEMA;
   readonly id: string;
@@ -151,11 +136,6 @@ export interface EnvLookup {
   readonly secrets: readonly string[];
 }
 
-/**
- * Names only go in. Values stay in the returned record and are never logged here.
- * A value shorter than SHELL_MIN_SECRET_CHARS, including an empty one, fails the
- * whole lookup: it could be neither refused on argv nor redacted reliably.
- */
 export function lookupEnv(port: EnvPort, names: readonly string[]): EnvLookup | { ok: false } {
   const env: Record<string, string> = {};
   const secrets: string[] = [];
@@ -178,7 +158,6 @@ export function lookupEnv(port: EnvPort, names: readonly string[]): EnvLookup | 
   return { ok: true, env, secrets };
 }
 
-/** `secrets` come from lookupEnv, so each has at least SHELL_MIN_SECRET_CHARS characters. */
 export function containsSecret(parts: readonly string[], secrets: readonly string[]): boolean {
   for (const secret of secrets) {
     for (const part of parts) {

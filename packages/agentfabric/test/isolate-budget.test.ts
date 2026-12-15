@@ -1,8 +1,3 @@
-/**
- * The isolate's CPU budget is measured as CPU time, not wall time. A wall-clock
- * vm timeout alone failed trivial probes when a loaded machine descheduled the
- * child past 100ms; the watchdog now only interrupts runaway code.
- */
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { IsolateRunner, isolatedCall } from '@weave/agentfabric';

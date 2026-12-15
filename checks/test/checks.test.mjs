@@ -1,8 +1,3 @@
-/**
- * Red and green fixtures for the repository checks that encode recurring
- * review findings (#203). Each check runs as a child process against a fixture
- * root, exactly as `npm run check` runs it against the repository.
- */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -46,7 +41,6 @@ test('no-ambient-env is green when configuration is passed in and only tests rea
   assert.match(stdout, /in 2 package source files/);
 });
 
-// #249: a `//` inside a string or template no longer hides the code after it.
 test('no-ambient-entropy is red on Loom source that draws entropy after a // in a string or template', () => {
   const { status, findings } = run('no-ambient-entropy', 'red');
   assert.equal(status, 1);
@@ -85,6 +79,35 @@ test('no-swallowed-failures is red on scripts and CI steps that cannot fail', ()
 
 test('no-swallowed-failures is green when every script and step gates, including || fallbacks', () => {
   const { status, findings } = run('no-swallowed-failures', 'green');
+  assert.deepEqual(findings, []);
+  assert.equal(status, 0);
+});
+
+test('no-code-comments is red on JS/TS, CSS, and HTML files containing comments', () => {
+  const { status, findings } = run('no-code-comments', 'red');
+  assert.equal(status, 1);
+  assert.deepEqual(findings, [
+    'packages/demo/src/bad.css:1: code comment',
+    'packages/demo/src/bad.html:2: code comment',
+    'packages/demo/src/bad.ts:1: code comment',
+    'packages/demo/src/bad.ts:2: code comment',
+  ]);
+});
+
+test('no-code-comments is green on clean code with URLs, regexes, and comment-like strings', () => {
+  const { status, findings } = run('no-code-comments', 'green');
+  assert.deepEqual(findings, []);
+  assert.equal(status, 0);
+});
+
+test('root-docs-only is red when Markdown documentation exists outside the repository root', () => {
+  const { status, findings } = run('root-docs-only', 'red');
+  assert.equal(status, 1);
+  assert.deepEqual(findings, ['packages/demo/CONTRACT.md: documentation must live at the repository root']);
+});
+
+test('root-docs-only is green when Markdown documentation lives only at the repository root', () => {
+  const { status, findings } = run('root-docs-only', 'green');
   assert.deepEqual(findings, []);
   assert.equal(status, 0);
 });

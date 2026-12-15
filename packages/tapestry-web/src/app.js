@@ -28,7 +28,6 @@ export function start(newKey, schedule) {
     }
     const chat = $('#chat');
     const follow = chat.scrollHeight - chat.clientHeight - chat.scrollTop < 32;
-    // Preserve unchanged replies, including focus on a correction link, across polls.
     for (const [index, line] of view.chat.entries()) {
       const current = chat.children.item(index);
       const signature = JSON.stringify(line);

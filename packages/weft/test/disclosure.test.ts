@@ -13,8 +13,6 @@ import {
   type WeftRecord,
 } from '@weave/weft';
 
-/** W4: disclosure classes and the redaction boundary (WEFT-CONTRACT.md, Disclosure). */
-
 const sha = (text: string) => `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`;
 const TEXT = 'Publish the quarterly report';
 
@@ -77,7 +75,6 @@ test('inline text crosses only with an explicit class plus a policy for this tra
     /content/,
   );
   assert.throws(() => serializeRecord(inline, keep, { trace_id: 'goal-17', classes: [] }), /content/);
-  // No explicit class: a policy cannot make up for it.
   assert.throws(() => serializeRecord(withStatement({ digest: sha(TEXT), text: TEXT }), keep, policy), /content/);
   assert.equal(reason(inline, policy), 'ok');
   const line = serializeRecord(inline, keep, policy);
@@ -118,7 +115,6 @@ test('secrets are rejected after redaction, in ids and in inline text', () => {
     JSON.parse(serializeRecord(withText('Authorization: Bearer abc123'), scrub, policy)).fields.statement.text,
     'Authorization: [redacted]',
   );
-  // Ordinary words are not credentials (#158).
   assert.equal(reason(withText('Rotate the bearer_x and task_sk rows'), policy), 'ok');
 });
 
@@ -221,7 +217,6 @@ test('an unknown class fails closed in a content value and in a policy', () => {
   assert.equal(calls, 0);
 });
 
-/** Reverse every object's key order, deeply. */
 const reversed = (x: unknown): unknown =>
   Array.isArray(x)
     ? x.map(reversed)

@@ -1,9 +1,3 @@
-/**
- * Gauge's producers (GAUGE-CONTRACT.md "Producers"). Each builds a record from
- * samples or from recorded results with the statistics in `stats.ts`, then runs
- * it through `validate`, so a producer never returns a record the validator
- * would reject. They compute evidence and promote nothing.
- */
 import { aggregate, bootstrap, difference, infoAggregate, wilson } from './stats.js';
 import {
   OUTCOME_KINDS,
@@ -47,14 +41,8 @@ function checked<T>(record: T, context: Context): Produced<T> {
   return verdict.ok ? { ok: true, record } : refuse(verdict.reason);
 }
 
-/**
- * A result from one sample list per criteria measure. Empty and short lists
- * are honest results, not errors: their constraints stay `unknown` and the
- * verdict says `insufficient_evidence`.
- */
 export function evaluate(run: Run, context: Context): Produced<EvaluationResult> {
   if (!isObject(run) || !isObject(run.samples)) return refuse('envelope');
-  // Info-only measures are never judged against a bar: evaluateInfo records them.
   if (boundInfoCriteria(context, run.criteria) !== null) return refuse('info_only');
   if (!Object.values(run.samples).every(isSampleList)) return refuse('envelope');
   const samples = run.samples;
@@ -80,7 +68,6 @@ export function evaluate(run: Run, context: Context): Produced<EvaluationResult>
   }
   const listOf = (name: string) => samples[name] as readonly number[];
 
-  // A replay never took the actions whose outcomes these kinds report.
   if (
     run.mode === 'replay' &&
     criteria.measures.some(
@@ -98,7 +85,6 @@ export function evaluate(run: Run, context: Context): Produced<EvaluationResult>
     const xs = listOf(d.measure);
     if (xs.length === 0) return { measure: d.measure, value: null, n: 0, interval: null };
     const value = aggregate(d.aggregate, xs);
-    // wilson@1 applies only to rate measures, whose samples sum to their successes.
     const interval =
       method === 'wilson@1' ? wilson(aggregate('sum', xs), xs.length, level) : bootstrap(xs, d.aggregate, level, seed);
     return { measure: d.measure, value, n: xs.length, interval };
@@ -135,13 +121,6 @@ const isPairList = (x: readonly unknown[], unitX: boolean): x is readonly Pair[]
       (!unitX || (p[0] >= 0 && p[0] <= 1)),
   );
 
-/**
- * An info-only result (`gauge.result@2`) from one sample list per measure of an
- * info-only criteria set. Each value is the report statistic its aggregate
- * names, over the samples in the order given; an empty list, or an `auc` list
- * with one class, takes the measure's declared empty value. Nothing here is
- * weighed: no interval, no bar, and the verdict is always `info_only`.
- */
 export function evaluateInfo(run: Run, context: Context): Produced<InfoResult> {
   if (!isObject(run) || !isObject(run.samples) || !Object.values(run.samples).every(Array.isArray))
     return refuse('envelope');
@@ -177,7 +156,6 @@ export function evaluateInfo(run: Run, context: Context): Produced<InfoResult> {
     return refuse('envelope');
   }
 
-  // A replay never took the actions whose outcomes these kinds report.
   if (run.mode === 'replay' && criteria.measures.some((d) => unmeasuredInReplay(d) && listOf(d.measure).length > 0)) {
     return refuse('mode');
   }
@@ -211,7 +189,6 @@ export function evaluateInfo(run: Run, context: Context): Produced<InfoResult> {
   );
 }
 
-/** Candidate minus baseline per measure, or null when a value carries no interval. */
 function deltasOf(baseline: EvaluationResult, candidate: EvaluationResult, criteria: CriteriaSet): Delta[] | null {
   const deltas: Delta[] = [];
   for (const { measure } of criteria.measures) {
@@ -239,7 +216,6 @@ const verdictOf = (
   deltas: readonly Delta[],
 ) => comparisonVerdict(baseline, candidate, criteria, new Map(deltas.map((d) => [d.measure, d] as const)));
 
-/** A comparison of two recorded results for the same question, with an interval on every delta. */
 export function compare(request: ComparisonRequest, context: Context): Produced<Comparison> {
   if (!isObject(request)) return refuse('envelope');
   if (isInfoResult(context, request.baseline) || isInfoResult(context, request.candidate)) return refuse('info_only');
@@ -271,13 +247,6 @@ export function compare(request: ComparisonRequest, context: Context): Produced<
   );
 }
 
-/**
- * Results in the order recorded, each compared with the one before it. The
- * subject may repeat, so one implementation can be followed across
- * re-evaluations as well as across versions. Interpret regression with the
- * step verdict: insufficient_evidence with regression:false does not establish
- * that the subject has not regressed.
- */
 export function track(results: readonly string[], context: Context): Track {
   if (!Array.isArray(results)) return refuse('envelope');
   if (results.some((id) => isInfoResult(context, id))) return refuse('info_only');

@@ -189,49 +189,36 @@ export function scope({ id, rev, watermark }: Scope): Scope {
   return { id, rev, watermark };
 }
 
+const phaseMoves = {
+  planning: ['orchestrator', 'proposal', 'Choose a bounded assignment'],
+  reading: ['action', 'evidence', 'Inspect the registered source'],
+  queued: ['runtime', 'delivery', 'Deliver current evidence'],
+  ready: ['user', 'reply', 'Save this report locally or cancel'],
+  failed: ['user', 'reply', 'Retry the failed inspection, redirect or cancel'],
+  authorized: ['runtime', 'dispatch', 'Check approval before writing a local copy'],
+  dispatched: ['action', 'receipt', 'Writing the approved local copy'],
+  uncertain_effect: [
+    'external',
+    'reconciliation',
+    'Archive unconfirmed. Check the local copy before taking further action.',
+  ],
+  archived: ['nobody', null, 'Archived locally'],
+  saved: ['nobody', null, 'Saved locally'],
+  cancelled: ['nobody', null, 'Cancelled'],
+} as const;
+
 export function nextMove(o: Objective) {
-  const [responsible_party, reason] = (
-    {
-      planning: ['orchestrator', 'Choose a bounded assignment'],
-      reading: ['action', 'Inspect the registered source'],
-      queued: ['runtime', 'Deliver current evidence'],
-      ready: ['user', 'Save this report locally or cancel'],
-      failed: [
-        'user',
-        o.branches.every((b) => b.status === 'pending')
-          ? 'Inspect the proposed source, redirect or cancel'
-          : 'Retry the failed inspection, redirect or cancel',
-      ],
-      authorized: ['runtime', 'Check approval before writing a local copy'],
-      dispatched: ['action', 'Writing the approved local copy'],
-      uncertain_effect: ['external', 'Archive unconfirmed. Check the local copy before taking further action.'],
-      archived: ['nobody', 'Archived locally'],
-      saved: ['nobody', 'Saved locally'],
-      cancelled: ['nobody', 'Cancelled'],
-    } as const
-  )[o.phase];
+  const [responsible_party, wake, defaultReason] = phaseMoves[o.phase];
+  const reason =
+    o.phase === 'failed' && o.branches.every((b) => b.status === 'pending')
+      ? 'Inspect the proposed source, redirect or cancel'
+      : defaultReason;
   return {
     branch: 'inspection',
     responsible_party,
     reason: o.deferred ? 'Deferred until you reopen this report' : reason,
     blocker: responsible_party === 'user' ? reason : null,
-    wake_condition: o.deferred
-      ? 'reopen'
-      : (
-          {
-            planning: 'proposal',
-            reading: 'evidence',
-            queued: 'delivery',
-            ready: 'reply',
-            failed: 'reply',
-            authorized: 'dispatch',
-            dispatched: 'receipt',
-            uncertain_effect: 'reconciliation',
-            archived: null,
-            saved: null,
-            cancelled: null,
-          } as const
-        )[o.phase],
+    wake_condition: o.deferred ? 'reopen' : wake,
     last_progress: o.rev,
     next_review: null,
   };
@@ -248,7 +235,6 @@ export function branchMove(o: Objective, branch: Branch) {
   const pending = branch.status === 'pending';
   const failed = branch.status === 'failed';
   if (pending && o.phase === 'failed') {
-    // Planning stopped before any assignment ran. Only a user decision can resume it.
     return { ...nextMove(o), branch: branch.source, last_progress: branch.branch_rev };
   }
   const activeRead = active(o) && pending && o.phase === 'reading';
@@ -401,7 +387,6 @@ export class State {
     if (c.kind !== 'chat') return;
     const query = dependencyQuestion(c.text);
     if (!query) return;
-    // Older events recorded only a route. New questions pin the exact disclosed report.
     const report =
       target === undefined
         ? this.objectives
@@ -487,13 +472,11 @@ export class State {
   private stall(seq: number) {
     const input = this.outbox[seq - 1]!;
     input.stalled = true;
-    // Releasing a stalled fence must never dispatch a previously queued write.
     const approvals = this.objectives.filter((o) => o.phase === 'authorized').map(scope);
     if (approvals.length) this.interact(seq, { kind: 'stop', approvals });
   }
 
   private staleComparison(task: Extract<Task, { kind: 'compare' }>) {
-    // Earlier logs scoped comparisons to the entire workspace, including its size.
     return (
       (!task.selection && task.scope.length !== this.objectives.length) || task.scope.some((s) => !this.current(s))
     );
@@ -526,7 +509,6 @@ export class State {
         this.pendingComparisons.delete(task.seq);
         this.say(task.seq, 'Reports changed during comparison. Ask again for current counts.');
       } else {
-        // Wait only for the changed reports before consuming the single retry.
         this.pendingComparisons.get(task.seq)!.wait = task.scope.filter((s) => !this.current(s)).map((s) => s.id);
       }
       return;
@@ -574,7 +556,6 @@ export class State {
     ).length;
   }
 
-  // Pure replay of committed events. This never invokes a model, a capability or a delivery adapter.
   apply(event: Event) {
     switch (event.kind) {
       case 'received': {
@@ -597,11 +578,7 @@ export class State {
           this.say(seq, 'Unclassified request withdrawn.');
         } else {
           const o = this.objectives[c.id - 1]!;
-          if (c.kind === 'refresh') {
-            this.assign(input.packet!, true);
-            break;
-          }
-          if (c.kind === 'redirect' || c.kind === 'resolve') {
+          if (c.kind === 'refresh' || c.kind === 'redirect' || c.kind === 'resolve') {
             if (c.kind === 'resolve') {
               const stalled = this.outbox[c.seq - 1]!;
               stalled.bound = true;
@@ -610,7 +587,7 @@ export class State {
             this.assign(
               input.packet ?? {
                 id: o.id,
-                source: c.source,
+                source: c.kind === 'refresh' ? o.source : c.source,
                 rev: o.rev + 1,
                 watermark: seq,
                 previous: this.latestPacket(o.id).watermark,
@@ -620,7 +597,6 @@ export class State {
             break;
           }
           if (c.kind === 'retry') {
-            // A failed attempt is a historical observation, not a claim about the next read.
             this.invalidate(o.id, seq, !o.branches.some((b) => b.problem));
             o.phase = 'reading';
             o.rev++;
@@ -636,16 +612,14 @@ export class State {
             break;
           }
           this.invalidate(o.id, seq, false);
+          o.rev++;
+          o.watermark = seq;
           if (c.kind === 'seen' || c.kind === 'defer' || c.kind === 'reopen') {
             o.seen = true;
             o.deferred = c.kind === 'defer';
-            o.rev++;
-            o.watermark = seq;
             break;
           }
           o.deferred = false;
-          o.rev++;
-          o.watermark = seq;
           if (c.kind === 'archive') {
             delete o.stoppedBeforeWrite;
             o.archive = input.archive!;
@@ -757,7 +731,6 @@ export class State {
         const expected = event.scope;
         const o = this.current(expected);
         if (!o || o.phase !== 'reading') break;
-        // Single-source logs predating branch revisions have exactly one pending read.
         const branch =
           'branch_rev' in expected
             ? o.branches.find((b) => b.source === expected.source && b.branch_rev === expected.branch_rev)
@@ -774,7 +747,6 @@ export class State {
           const count = branch.problem?.kind === event.problem ? branch.problem.count + 1 : 1;
           branch.problem = { kind: event.problem, count };
         }
-        // A sibling's evidence never advances control_rev. Only the join does.
         if (o.branches.some((b) => b.status === 'pending')) break;
         const failed = o.branches.filter((b) => b.status === 'failed');
         if (failed.length) {

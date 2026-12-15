@@ -3,8 +3,6 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { compare, validate, type Context } from '@weave/gauge';
 
-/** Fail-closed paths the contract fixtures do not exercise. */
-
 interface Fixtures {
   readonly context: Context;
   readonly valid: readonly { readonly name: string; readonly record: Record<string, unknown> }[];

@@ -1,14 +1,7 @@
-/**
- * Gauge's statistics (GAUGE-CONTRACT.md "Statistics"). Everything here is a
- * pure function of its arguments: the bootstrap draws from a seeded generator,
- * so a criteria set's `seed` reproduces every interval. Internal to the
- * package; the producers are the public surface.
- */
 import type { Aggregate, InfoAggregate, Interval, Pair } from './types.js';
 
 export const BOOTSTRAP_RESAMPLES = 2000;
 
-/** mulberry32: the same stream for the same seed (taken modulo 2^32) on every run. */
 export function generator(seed: number): () => number {
   let state = seed >>> 0;
   return () => {
@@ -20,8 +13,6 @@ export function generator(seed: number): () => number {
   };
 }
 
-// Acklam's rational approximation to the inverse standard normal CDF
-// (relative error below 1.2e-9 over (0, 1)).
 const A = [
   -3.969683028665376e1, 2.209460984245205e2, -2.759285104469687e2, 1.38357751867269e2, -3.066479806614716e1,
   2.506628277459239,
@@ -34,7 +25,6 @@ const C = [
 const D = [7.784695709041462e-3, 3.224671290700398e-1, 2.445134137142996, 3.754408661907416];
 const P_LOW = 0.02425;
 
-/** The standard normal quantile for p in (0, 1). */
 export function normalQuantile(p: number): number {
   const tail = (q: number) =>
     (((((C[0]! * q + C[1]!) * q + C[2]!) * q + C[3]!) * q + C[4]!) * q + C[5]!) /
@@ -51,7 +41,6 @@ export function normalQuantile(p: number): number {
 
 const sum = (xs: readonly number[]): number => xs.reduce((total, x) => total + x, 0);
 
-/** A measure's value over a non-empty sample. A rate sample is 0 or 1, so a rate is a mean. */
 export function aggregate(kind: Aggregate, samples: readonly number[]): number {
   switch (kind) {
     case 'rate':
@@ -66,18 +55,15 @@ export function aggregate(kind: Aggregate, samples: readonly number[]): number {
   }
 }
 
-/** The zero-based nearest-rank index `ceil(q·n) - 1` of quantile `q` in a sorted sample of `n ≥ 1`. */
 export function nearestRank(q: number, n: number): number {
   return Math.ceil(q * n) - 1;
 }
 
-/** `sorted[floor(q·(n - 1))]` over a non-empty sample sorted ascending. */
 function floorQuantile(q: number, samples: readonly number[]): number {
   const sorted = [...samples].sort((a, b) => a - b);
   return sorted[Math.floor(q * (sorted.length - 1))]!;
 }
 
-/** Expected calibration error over ten equal-width bins of `[p, y]` samples. */
 function ece10(samples: readonly Pair[]): number {
   const bins = Array.from({ length: 10 }, () => ({ n: 0, p: 0, y: 0 }));
   for (const [p, y] of samples) {
@@ -89,11 +75,6 @@ function ece10(samples: readonly Pair[]): number {
   return bins.reduce((total, bin) => total + (bin.n ? Math.abs(bin.p - bin.y) / samples.length : 0), 0);
 }
 
-/**
- * An info-only measure over its samples, in sample order. `n` counts samples,
- * except for `auc`, which counts (positive, negative) pairs; `value` is null
- * exactly when `n` is 0, for the caller to replace with the declared empty value.
- */
 export function infoAggregate(
   kind: InfoAggregate,
   samples: readonly number[] | readonly Pair[],
@@ -120,14 +101,12 @@ export function infoAggregate(
   }
 }
 
-/** Widen to contain the value, and clamp a rate's interval to [0, 1]. */
 function containing(value: number, [lo, hi]: Interval, rate: boolean): Interval {
   const low = Math.min(lo, value);
   const high = Math.max(hi, value);
   return rate ? [Math.max(0, low), Math.min(1, high)] : [low, high];
 }
 
-/** The Wilson score interval for `successes` of `n` (n ≥ 1) at `level`. */
 export function wilson(successes: number, n: number, level: number): Interval {
   const z = normalQuantile(1 - (1 - level) / 2);
   const p = successes / n;
@@ -138,15 +117,12 @@ export function wilson(successes: number, n: number, level: number): Interval {
   return containing(p, [centre - half, centre + half], true);
 }
 
-/** A percentile bootstrap interval for a non-empty sample, from `seed`. */
 export function bootstrap(samples: readonly number[], kind: Aggregate, level: number, seed: number): Interval {
   const n = samples.length;
   const next = generator(seed);
   const statistics = new Float64Array(BOOTSTRAP_RESAMPLES);
   const draw = kind === 'p95' ? new Float64Array(n) : new Array<number>(n);
   const rank = nearestRank(0.95, n);
-  // Native numeric sorting distinguishes -0 from +0. Preserve the original
-  // stable comparator's zero ties when a sample contains -0.
   const compare = kind === 'p95' && samples.some((x) => Object.is(x, -0)) ? (a: number, b: number) => a - b : undefined;
   for (let b = 0; b < BOOTSTRAP_RESAMPLES; b += 1) {
     for (let i = 0; i < n; i += 1) draw[i] = samples[Math.floor(next() * n)]!;
@@ -169,11 +145,6 @@ export interface Estimate {
   readonly interval: Interval;
 }
 
-/**
- * An interval for candidate minus baseline by the method of variance
- * estimates recovery; with Wilson inputs it is Newcombe's hybrid score
- * interval. It treats the two estimates as independent.
- */
 export function difference(baseline: Estimate, candidate: Estimate): Interval {
   const d = candidate.value - baseline.value;
   const [l1, u1] = candidate.interval;

@@ -4,12 +4,6 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { recordDigest, validate, type Context } from '@weave/gauge';
 
-/**
- * G3: success is governed independently of the subject under test. A result
- * binds only to a recorded revision, and only the governor can record a new
- * one, so a candidate-side change cannot alter criteria or held-out sets.
- */
-
 type Rec = Record<string, unknown>;
 interface Fixtures {
   readonly context: Context;
@@ -40,7 +34,6 @@ const withEntries = (ctx: Context, key: keyof Context, entries: Readonly<Record<
   [key]: { ...ctx[key], ...entries },
 });
 
-/** res-cheap re-asserted as meeting a bar it misses under decision-sites.criteria@1. */
 const cheapClaimingBar = {
   ...result('res-cheap'),
   constraints: [
@@ -77,7 +70,6 @@ test('editing a recorded criteria set in place unbinds everything that cites it'
   const lowered = criteria(C1);
   lowered.constraints[0]!.bound = 0.6;
   const ctx = withEntries(context, 'criteria', { [C1]: lowered });
-  // Under the lowered bar the claim recomputes, but the bar is not the recorded one.
   assert.equal(reason(cheapClaimingBar, ctx), 'binding');
   assert.equal(reason(result('res-base'), ctx), 'binding');
   assert.equal(reason(record('a comparison where the candidate is better'), ctx), 'binding');
@@ -98,7 +90,6 @@ test('a candidate cannot issue a revision of its own criteria', () => {
   assert.equal(reason(issued, ctx), 'governance');
   assert.equal(reason({ ...cheapClaimingBar, criteria: C2 }, ctx), 'binding');
 
-  // A policy under test issuing its own revision is refused the same way.
   const selfIssued = { ...issued, issued_by: { kind: 'policy', ref: 'routing-policy-9' } };
   const policyResult = { ...cheapClaimingBar, criteria: C2, subject: { kind: 'policy', ref: 'routing-policy-9' } };
   const selfCtx = withEntries(ctx, 'revisions', { [C2]: selfIssued });
@@ -110,7 +101,6 @@ test('the governor changes success only through a justified new revision', () =>
   assert.equal(reason(revision(C2)), 'ok');
   assert.equal(reason({ ...revision(C2), evidence: [] }), 'governance');
 
-  // res-base under the raised bar: its accuracy interval [0.8, 0.9] no longer clears 0.82.
   const underC2 = {
     ...result('res-base'),
     result: 'res-base-c2',
@@ -122,10 +112,8 @@ test('the governor changes success only through a justified new revision', () =>
     verdict: 'insufficient_evidence',
   };
   assert.equal(reason(underC2), 'ok');
-  // The result cites @1 and keeps its verdict there.
   assert.equal(reason(result('res-base')), 'ok');
 
-  // A comparison cannot mix revisions.
   const candC2 = { ...result('res-cand'), result: 'res-cand-c2', criteria: C2 };
   assert.equal(reason(candC2), 'ok');
   const ctx = withEntries(context, 'results', { 'res-cand-c2': candC2 });
@@ -151,7 +139,6 @@ test('the candidate side cannot change held-out cases', () => {
   const holdout = result('res-hold');
   assert.equal(reason(holdout), 'ok');
 
-  // Same split digests, one case quietly dropped from the holdout: no longer the recorded set.
   const shrunk = clone(context.casesets[CASES]) as Rec & { splits: Rec[] };
   shrunk.splits[1]!.size = 39;
   assert.equal(reason(holdout, withEntries(context, 'casesets', { [CASES]: shrunk })), 'binding');
@@ -172,7 +159,6 @@ test('the candidate side cannot change held-out cases', () => {
   });
   assert.equal(reason(issued, ctx), 'governance');
   assert.equal(reason({ ...holdout, caseset: 'decision-sites.cases@2' }, ctx), 'binding');
-  // Its governor is approval appr-41, which already issued cases@1: a single-use grant is not issued twice.
   const governed = { ...issued, issued_by: { kind: 'approval', ref: 'appr-41' } };
   assert.equal(
     reason(governed, withEntries(ctx, 'revisions', { 'decision-sites.cases@2': governed })),
@@ -180,9 +166,6 @@ test('the candidate side cannot change held-out cases', () => {
   );
 });
 
-// An approval is a single-use grant: it issues exactly one revision. A policy is a standing authority.
-
-/** A fresh case set named `name`, governed by `governor`, and the @1 revision that `governor` issues for it. */
 const freshCaseSet = (name: string, governor: Rec) => {
   const set = { ...(clone(context.casesets[CASES]) as Rec), caseset: name, governed_by: governor };
   const issued = { ...revision(CASES), revision: name, digest: recordDigest(set), issued_by: governor };
@@ -218,12 +201,10 @@ test('an approval ref reused across two different sets is refused', () => {
   const other = freshCaseSet('other-sites.cases@1', appr41);
   const ctx = withCaseSets(context, other);
   assert.equal(reason(other.issued, ctx), 'approval_reused');
-  // Presented without being in context, it is refused the same way.
   assert.equal(
     reason(other.issued, withEntries(context, 'casesets', { 'other-sites.cases@1': other.set })),
     'approval_reused',
   );
-  // A criteria set may not spend it either.
   const crit = { ...criteria(C1), criteria: 'other-sites.criteria@1', governed_by: appr41 };
   const critRev = {
     ...revision(C1),
@@ -251,21 +232,18 @@ test('concurrent issuance citing one approval refuses every claimant, whatever t
 });
 
 test('replay after a crash: the recorded revision re-validates, a re-issue with its approval is refused', () => {
-  // Idempotent replay: the same recorded revision, in any key order, still passes.
   const recorded = revision(CASES);
   assert.equal(reason(recorded), 'ok');
   assert.equal(reason(recorded), 'ok');
   assert.equal(reason(Object.fromEntries(Object.entries(recorded).reverse())), 'ok');
   assert.equal(reason(result('res-hold')), 'ok');
 
-  // A re-issued revision beside the recorded one: both refused, and nothing binds to cases@1.
   const again = freshCaseSet('decision-sites.retry@1', appr41);
   const ctx = withCaseSets(context, again);
   assert.equal(reason(again.issued, ctx), 'approval_reused');
   assert.equal(reason(recorded, ctx), 'approval_reused');
   assert.equal(reason(result('res-hold'), ctx), 'binding');
 
-  // A re-issue that replaced the recorded entry under its own name is a different revision too.
   const rewritten = { ...recorded, justification: 'reissued_after_crash' };
   const rewrittenCtx = withEntries(context, 'revisions', { [CASES]: rewritten });
   assert.equal(reason(rewritten, rewrittenCtx), 'ok');
@@ -273,7 +251,6 @@ test('replay after a crash: the recorded revision re-validates, a re-issue with 
 });
 
 test('the same ref under another kind is a different authority', () => {
-  // Approval p-1 governs; policy p-1 does not satisfy it, nor the reverse.
   const byApproval = freshCaseSet('kinds.cases@1', { kind: 'approval', ref: 'p-1' });
   const asPolicy = { ...byApproval.issued, issued_by: { kind: 'policy', ref: 'p-1' } };
   assert.equal(reason(asPolicy, withCaseSets(context, { ...byApproval, issued: asPolicy })), 'governance');
@@ -281,7 +258,6 @@ test('the same ref under another kind is a different authority', () => {
   const asApproval = { ...byPolicy.issued, issued_by: { kind: 'approval', ref: 'p-1' } };
   assert.equal(reason(asApproval, withCaseSets(context, { ...byPolicy, issued: asApproval })), 'governance');
 
-  // A policy is a standing authority: policy appr-41 does not spend approval appr-41, and may issue many revisions.
   const standing = freshCaseSet('standing.cases@1', { kind: 'policy', ref: 'appr-41' });
   const standing2 = freshCaseSet('standing-two.cases@1', { kind: 'policy', ref: 'appr-41' });
   const ctx = withCaseSets(context, standing, standing2);

@@ -1,6 +1,6 @@
 # Record contract
 
-`validate(value, context)` is the gate every Gauge record passes: it returns `{ ok: true }` or `{ ok: false, reason }` with the first applicable reason from the ordered list in `GAUGE-CONTRACT.md` ("Rejection reasons"), and it recomputes every verdict, so a record cannot assert that its subject won. `fixtures/records.json` holds the context (criteria sets, case sets, results, revisions) and the valid and invalid cases that `test/contract.test.ts` runs.
+`validate(value, context)` is the gate every Gauge record passes: it returns `{ ok: true }` or `{ ok: false, reason }` with the first applicable reason from the ordered list in `CONTRACT.md` ("Rejection order"), and it recomputes every verdict, so a record cannot assert that its subject won. `fixtures/records.json` holds the context (criteria sets, case sets, results, revisions) and the valid and invalid cases that `test/contract.test.ts` runs.
 
 ## Sub-features
 

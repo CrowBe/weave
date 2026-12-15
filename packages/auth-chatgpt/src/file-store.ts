@@ -4,7 +4,6 @@ import { randomUUID } from 'node:crypto';
 import type { CredentialState, CredentialStore } from './index.js';
 import { ChatGPTAuthError, planUsageStatus } from './index.js';
 
-/** Only composition roots instantiate this filesystem implementation. */
 export class FileCredentialStore implements CredentialStore {
   constructor(readonly path: string) {}
   async load(): Promise<CredentialState | undefined> {
@@ -76,12 +75,10 @@ export class FileCredentialStore implements CredentialStore {
       throw new ChatGPTAuthError('credential store read failed');
     }
   }
-  /** Writes into a directory it created (mode 0700) or an existing one without group or other access. It never chmods an existing directory. */
   async save(state: CredentialState): Promise<void> {
     const directory = dirname(this.path);
     let mode: number;
     try {
-      // mkdir returns the first directory it created, or undefined when the path already existed.
       if ((await mkdir(directory, { recursive: true, mode: 0o700 })) !== undefined) await chmod(directory, 0o700);
       mode = (await stat(directory)).mode;
     } catch {

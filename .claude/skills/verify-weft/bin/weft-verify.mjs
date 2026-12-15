@@ -1,19 +1,4 @@
 #!/usr/bin/env node
-// VERIFICATION SCAFFOLDING for the verify-weft skill. Not product code.
-//
-// Drives @weave/weft (packages/weft) through its public entry points
-// (`@weave/weft`, `@weave/weft/sqlite`, `@weave/weft/intake`, `@weave/weft/otel`)
-// against the package's own fixtures, and records evidence.
-//
-//   weft-verify.mjs launch [--run ID]     build packages/weft, create scratch + evidence dirs
-//   weft-verify.mjs doctor                read-only: is this checkout/run worth driving?
-//   weft-verify.mjs drive <feature>       record-contract | sink | trace-import | otel-roundtrip | otlp-intake
-//   weft-verify.mjs test                  npm run test:weft-contract, transcript into evidence
-//   weft-verify.mjs checks                every checks/*.mjs plus checks/test, results into evidence
-//   weft-verify.mjs cleanup               delete this run's scratch dir; never the evidence
-//
-// The run is chosen by --run ID or WEFT_VERIFY_RUN. Run from anywhere; paths resolve
-// from this file to the repo root. Only node: built-ins and @weave/weft are imported.
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
@@ -68,7 +53,6 @@ function loadState(run) {
   return JSON.parse(readFileSync(path, 'utf8'));
 }
 
-// ---------- launch ----------
 function launch() {
   const run =
     RUN ?? `weft-${new Date().toISOString().replace(/[-:]/g, '').slice(0, 15)}-${randomBytes(3).toString('hex')}`;
@@ -80,7 +64,6 @@ function launch() {
   if (existsSync(evidence)) die(`Evidence dir ${evidence} already exists: pick a new --run id.`);
   mkdirSync(scratch, { recursive: true });
   mkdirSync(evidence, { recursive: true });
-  // Weft has no tsconfig references, so building it alone is enough and leaves other packages' dist untouched.
   const build = spawnSync('npx', ['tsc', '-b', 'packages/weft/tsconfig.json'], { cwd: ROOT, encoding: 'utf8' });
   writeFileSync(
     join(evidence, 'build.log'),
@@ -104,7 +87,6 @@ function launch() {
   console.log('READY: packages/weft built; run doctor next.');
 }
 
-// ---------- doctor ----------
 function newestMtime(dir, ext) {
   let newest = 0;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -200,7 +182,6 @@ async function doctor() {
   process.exit(ok ? 0 : 1);
 }
 
-// ---------- drive ----------
 function makeRecorder(run, feature) {
   const dir = join(evidenceDir(run), feature);
   mkdirSync(dir, { recursive: true });
@@ -257,7 +238,6 @@ async function sqliteCounts(path) {
 }
 
 const drives = {
-  // validateRecord over every records.json case: the user path of contract.test.ts, recorded per case.
   async 'record-contract'(rec) {
     const { validateRecord } = await import('@weave/weft');
     const fx = readJson('records.json');
@@ -299,7 +279,6 @@ const drives = {
     });
   },
 
-  // createWeftSink writing JSONL to a file in scratch; second view re-reads and re-validates the file.
   async sink(rec, state) {
     const { createWeftSink, serializeRecord, validateRecord } = await import('@weave/weft');
     const fx = readJson('records.json');
@@ -328,7 +307,6 @@ const drives = {
       missingRedactor = e.constructor.name;
     }
     rec.expect('sink without a redactor refuses to construct', missingRedactor, 'TypeError');
-    // Second view: the file on disk.
     const text = readFileSync(out, 'utf8');
     const lines = text.split('\n').filter(Boolean);
     rec.expect('file holds exactly one line per accepted record', lines.length, fx.valid.length);
@@ -352,7 +330,6 @@ const drives = {
     });
   },
 
-  // weave.trace@1 JSONL imported into a fresh SQLite file via importTraceLines and openTraceStore.
   async 'trace-import'(rec, state) {
     const { importTraceLines, validateTrace } = await import('@weave/weft');
     const { openTraceStore } = await import('@weave/weft/sqlite');
@@ -398,7 +375,6 @@ const drives = {
     }
     rec.expect('wrong schema rejected before any write', invalid, 'Invalid trace record');
     const read = store.read();
-    // read() orders rows by (run_id, id), not by fixture line order.
     const byId = (a, b) => (a.run_id + '\0' + a.id < b.run_id + '\0' + b.id ? -1 : 1);
     rec.expect(
       'store.read returns exactly the fixture rows',
@@ -406,7 +382,6 @@ const drives = {
       lines.map((l) => JSON.parse(l)).sort(byId),
     );
     rec.expect('store closes', store.close(), { ok: true });
-    // Second view: the SQLite file opened read-only, outside Weft.
     const view = await sqliteCounts(db);
     writeFileSync(join(rec.dir, 'sqlite-view.json'), json(view));
     rec.expect('spans table holds the fixture rows only (rejected batch rolled back)', view.counts.spans, lines.length);
@@ -423,7 +398,6 @@ const drives = {
     });
   },
 
-  // OTLP/JSON fixtures mapped into Weft records and exported back, both directions deterministic.
   async 'otel-roundtrip'(rec) {
     const { validateRecord } = await import('@weave/weft');
     const { mapOtlp } = await import('@weave/weft/intake');
@@ -465,7 +439,6 @@ const drives = {
     rec.finish();
   },
 
-  // A real loopback HTTP listener (createOtlpListener) receiving OTLP/JSON POSTs into a fresh SQLite file.
   async 'otlp-intake'(rec, state) {
     const { openTraceStore } = await import('@weave/weft/sqlite');
     const { createOtlpListener } = await import('@weave/weft/intake');
@@ -560,7 +533,6 @@ async function drive() {
   await drives[feature](makeRecorder(run, feature), state);
 }
 
-// ---------- test / checks ----------
 function runLogged(run, file, label, command, args) {
   const r = spawnSync(command, args, { cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   writeFileSync(file, `$ ${[command, ...args].join(' ')}\n${r.stdout}${r.stderr}\nexit=${r.status}\n`);
@@ -572,7 +544,6 @@ function packageTest() {
   loadState(run);
   const file = join(evidenceDir(run), 'package-test.log');
   const status = runLogged(run, file, 'npm run test:weft-contract', 'npm', ['run', 'test:weft-contract']);
-  // TAP (`# fail 0`, Node 22 when piped) or spec (`ℹ fail 0`, Node >= 23) summary lines.
   const lines = readFileSync(file, 'utf8').split('\n');
   const tail = lines.filter((l) => /^(#|ℹ) (tests|pass|fail|cancelled|skipped) /.test(l));
   const failing = [
@@ -618,12 +589,10 @@ function checks() {
   process.exitCode = ok ? 0 : 1;
 }
 
-// ---------- cleanup ----------
 function cleanup() {
   const run = runId();
   const scratch = scratchDir(run);
   const evidence = evidenceDir(run);
-  // Only ever delete the run's own directory under $TMPDIR/weft-verify/.
   if (!scratch.startsWith(SCRATCH_ROOT + sep) || relative(SCRATCH_ROOT, scratch) !== run)
     die(`Refusing to delete ${scratch}`);
   const existed = existsSync(scratch);

@@ -1,23 +1,11 @@
 #!/usr/bin/env node
-/**
- * WV-195 slice 1a: Gauge attribution contract.
- *
- * The pure attribution input/decision types and the pre-judgment id rule must
- * stay aligned with the contract text. This source-shape check pins the exported
- * names and the derivation rule that slices 2 and 3 build on. The compile-time
- * fixtures in `packages/gauge/test/attribution-types.test.ts` are the build
- * gate that proves valid facts typecheck and malformed ones do not.
- *
- * Usage: node checks/gauge-attribution-contract.mjs [root]. The root defaults
- * to the repository.
- */
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const root = resolve(process.argv[2] ?? new URL('..', import.meta.url).pathname);
 const read = (path) => readFileSync(join(root, path), 'utf8');
 
-const contract = read('packages/gauge/src/GAUGE-CONTRACT.md');
+const contract = read('CONTRACT.md');
 const types = read('packages/gauge/src/types.ts');
 const glossary = read('GLOSSARY.md');
 
@@ -78,7 +66,6 @@ const GLOSSARY_TEXT = [
   'judgment',
 ];
 
-/** Match contract prose regardless of how it is wrapped. */
 const squash = (text) => text.replace(/\s+/g, ' ');
 
 const violations = [];
@@ -90,8 +77,7 @@ for (const name of TYPE_EXPORTS) {
 }
 
 for (const text of CONTRACT_TEXT) {
-  if (!squash(contract).includes(squash(text)))
-    violations.push(`packages/gauge/src/GAUGE-CONTRACT.md: missing "${text}"`);
+  if (!squash(contract).includes(squash(text))) violations.push(`CONTRACT.md: missing "${text}"`);
 }
 
 for (const text of GLOSSARY_TEXT) {

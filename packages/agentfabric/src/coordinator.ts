@@ -6,10 +6,6 @@ interface Hold {
   readonly mode: Effect;
 }
 
-/**
- * Canonical effect locks. Aliases share canonical_id, so they serialize as one
- * resource. Reads share; anything else is exclusive against the same resource.
- */
 export class ResourceCoordinator {
   private readonly holds: Hold[] = [];
 
@@ -40,7 +36,6 @@ export class ResourceCoordinator {
     return null;
   }
 
-  /** Recovery records existing effects; conflicting owners must all retain holds. */
   restore(invocation_id: string, effects: readonly ResourceEffect[]): void {
     for (const effect of effects) {
       this.holds.push({ invocation_id, canonical_id: effect.resource, mode: effect.mode });

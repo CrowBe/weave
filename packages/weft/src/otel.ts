@@ -1,4 +1,3 @@
-/** Optional OTLP/HTTP JSON projection. No registration, clock, transport or SDK. */
 import { createHash } from 'node:crypto';
 import { assertInlinePolicy } from './validate.js';
 import { serializeRecord } from './serialize.js';
@@ -6,7 +5,6 @@ import type { InlinePolicy, Redactor, WeftRecord } from './types.js';
 
 export interface OtlpOptions {
   readonly redact: Redactor;
-  /** Composition-root supplied Unix nanoseconds; no ambient clock is consulted. */
   readonly baseTimeUnixNano?: bigint | string | undefined;
   readonly inline?: InlinePolicy;
 }
@@ -32,7 +30,6 @@ const hash = (parts: readonly string[], length: number): string =>
 const traceId = (trace: string): string => hash(['weft.otel.trace@1', trace], 32);
 const spanId = (trace: string, record: string): string => hash(['weft.otel.span@1', trace, record], 16);
 
-/** Null has no native OTLP attribute representation; omit it rather than invent one. */
 function value(v: unknown): Obj {
   if (typeof v === 'string') return { stringValue: v };
   if (typeof v === 'boolean') return { boolValue: v };
@@ -96,7 +93,6 @@ function span(r: WeftRecord, base: bigint): Obj {
   };
 }
 
-/** All-or-nothing batch. Only the redacted, validated snapshot is ever mapped. */
 export function exportOtlp(records: unknown, options: OtlpOptions): OtlpResult {
   let base = 0n;
   const maxTime = (1n << 64n) - 1n;
@@ -146,7 +142,6 @@ export function exportOtlp(records: unknown, options: OtlpOptions): OtlpResult {
           return { ok: false, reason: 'incomplete' };
         }
       }
-      // Iterative parent walk avoids stack overflow on long valid batches.
       const complete = new Set<string>();
       for (const r of ordered) {
         const path = new Set<string>();
@@ -165,22 +160,16 @@ export function exportOtlp(records: unknown, options: OtlpOptions): OtlpResult {
     }
     return { ok: true, json: JSON.stringify({ resourceSpans }) };
   } catch {
-    // Never return errors or input fragments: either may contain secrets.
     return { ok: false, reason: 'disclosure' };
   }
 }
 
-/**
- * The composition root owns writer liveness and supplies a cancellable timer.
- * The timer must fire within the requested delay, even when the writer hangs.
- */
 export interface OtlpExporterOptions extends OtlpOptions {
   readonly write: (json: string) => unknown;
   readonly timer: (ms: number, expire: () => void) => () => void;
   readonly writeTimeoutMs?: number;
 }
 
-/** Explicit composition only. Transport failure is observational, never control. */
 export function createOtlpExporter(options: OtlpExporterOptions): {
   readonly export: (records: unknown, signal?: AbortSignal) => Promise<OtlpResult>;
 } {
@@ -214,34 +203,26 @@ export function createOtlpExporter(options: OtlpExporterOptions): {
           settled = true;
           try {
             signal?.removeEventListener('abort', failed);
-          } catch {
-            /* Signal cleanup cannot escape to the run. */
-          }
+          } catch {}
           try {
             cancel?.();
-          } catch {
-            /* Cleanup cannot escape to the run. */
-          }
+          } catch {}
           resolve(outcome);
         };
         const failed = () => finish({ ok: false, reason: 'write' });
         try {
           signal?.addEventListener('abort', failed, { once: true });
           cancel = timer(writeTimeoutMs, failed);
-          // Injected timers may fire synchronously.
           if (settled) {
             try {
               cancel();
-            } catch {
-              /* Already settled. */
-            }
+            } catch {}
             return;
           }
           if (signal?.aborted) {
             failed();
             return;
           }
-          // Both handlers stay attached after abandonment, including to thenables.
           Promise.resolve(write(result.json)).then(() => finish(result), failed);
         } catch {
           failed();

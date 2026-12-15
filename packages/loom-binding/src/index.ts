@@ -18,8 +18,6 @@ export function bind(loom: Loom) {
         archiveEnabled,
       } = loom.snapshot();
       const pending = outbox.filter((i) => !i.bound).length;
-      // Outbox sequence identifies the request. Several replies may share it.
-      // Use append-only message positions so late delivery cannot renumber a link.
       const visible = (m: (typeof messages)[number]) => m.state === 'delivered' && m.attention?.level !== 'surface';
       const moves = new Map<number, number>();
       for (const p of packets) if (p.basis?.rebinds) moves.set(p.basis.rebinds, p.id);

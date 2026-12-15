@@ -17,7 +17,6 @@ const contract: CapabilityContract = {
   depends_on: [],
 };
 
-// The only write destination is chosen at startup. Neither chat nor the model supplies a path.
 export function localArchive(host: AgentFabricHost, directory: string): ArchivePort {
   const destination = host.registerDestination('local:report-archive');
   function path(key: string) {
@@ -81,7 +80,6 @@ export function localArchive(host: AgentFabricHost, directory: string): ArchiveP
       try {
         fd = openSync(path(key), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       } catch (error) {
-        // Missing bytes alone never establish that execution stopped.
         return stopped && (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'not_committed' : 'unknown';
       }
       try {
@@ -95,7 +93,6 @@ export function localArchive(host: AgentFabricHost, directory: string): ArchiveP
         )
           return 'unknown';
         if (record?.status === 'uncertain') {
-          // Release Fabric's reservation only after confirming the exact approved copy.
           host.reconcile(key, {
             resolution: 'committed',
             output: { receipt: key },

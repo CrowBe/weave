@@ -41,7 +41,6 @@ const OPTIONS_MESSAGE = 'Use --port 1..65535 and a positive --timeout-ms no grea
 const CLEARED_MESSAGE =
   'The saved client registration was rejected and has been cleared. Run sign-in again to register a new client.';
 
-/** A token response whose ID token is signed for `clientId`, bound to the attempt's nonce and valid for an hour of real time. */
 function tokenResponse(
   authorize: URL,
   clientId: string,
@@ -91,11 +90,6 @@ interface SigninRun {
   serverClosed: boolean;
 }
 let imports = 0;
-/**
- * Runs examples/chatgpt-signin.ts once with a fake loopback server and fetch.
- * The module awaits its own main, so the import settles after the lock is
- * released and diagnostics are printed. Hooks only record; tests assert after.
- */
 async function signin(
   path: string,
   options: {

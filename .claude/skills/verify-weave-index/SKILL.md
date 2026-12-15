@@ -55,7 +55,7 @@ These paths are repo-wide or are libraries several packages depend on and that h
 | [verify-weft](../verify-weft/SKILL.md)   | `packages/weft/**`  | `.claude/skills/verify-weft/bin/weft-verify.mjs`   | Trace contract, sink, weave.trace@1 import, OTel round-trip, OTLP intake |
 | [verify-gauge](../verify-gauge/SKILL.md) | `packages/gauge/**` | `.claude/skills/verify-gauge/bin/gauge-verify.mjs` | Evaluation records, evaluate/compare/track, info-only                    |
 
-Consumer note, not a shared/root trigger: a change to Weft's public contract (`packages/weft/src/WEFT-CONTRACT.md`, `packages/weft/src/types.ts`, `packages/weft/src/index.ts`) should also run `verify-gauge`, because Gauge depends on that contract.
+Consumer note, not a shared/root trigger: a change to Weft's public contract (`CONTRACT.md`, `packages/weft/src/types.ts`, `packages/weft/src/index.ts`) should also run `verify-gauge`, because Gauge depends on that contract.
 
 ## After selection
 

@@ -1,7 +1,3 @@
-/**
- * Stub CLI for shell.run and generate-adapter tests.
- * It never prints environment values except in --leak and --partial, which the host must redact.
- */
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync, writeSync } from 'node:fs';
 import { argv, env, exit, pid, stdin } from 'node:process';
@@ -9,10 +5,7 @@ import { argv, env, exit, pid, stdin } from 'node:process';
 const args = argv.slice(2);
 const mode = args[0];
 
-// Use synchronous descriptor I/O so process.exit cannot discard fixture data.
 if (mode === '--subprocess') {
-  // --subprocess <pidFile> [--escape] [--exit=N]: start a grandchild that inherits stdout and stderr.
-  // --escape puts it in its own session and process group. --exit=N exits once the grandchild is up.
   const pidFile = args[1];
   const exitArg = args.find((arg) => arg.startsWith('--exit='));
   const child = spawn(process.execPath, [new URL(import.meta.url).pathname, '--sleep', pidFile], {
@@ -39,7 +32,6 @@ if (mode === '--subprocess') {
   }
   setInterval(() => {}, 1 << 30);
 } else if (mode === '--partial') {
-  // Output first (pipe writes are synchronous), then the pid file, then wait to be stopped.
   writeSync(1, `partial-out:${env['CANARY'] ?? ''}\n`);
   writeSync(2, 'partial-err\n');
   writeFileSync(args[1], String(pid));
@@ -66,8 +58,6 @@ if (mode === '--subprocess') {
   writeSync(1, env['CANARY'] ?? '');
   exit(0);
 } else if (mode === '--report') {
-  // The spawned child's fd 0 is a non-blocking pipe (libuv spawn stdio). A synchronous
-  // read fails with EAGAIN if the host's end-of-file has not arrived yet, so wait for it.
   const chunks = [];
   for await (const chunk of stdin) {
     chunks.push(chunk);

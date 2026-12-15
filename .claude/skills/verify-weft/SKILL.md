@@ -1,11 +1,11 @@
 ---
 name: verify-weft
-description: Build and drive Weave Weft (`packages/weft`, `@weave/weft`, the tracing package that validates and stores `weft.record@1` traces and reads `weave.trace@1`) through its public library API and its own fixtures — validateRecord, createWeftSink, importTraceLines into SQLite, OTLP/JSON export and intake over a loopback listener — with a scripted Node helper that records per-check evidence. Use this to prove a change to packages/weft, WEFT-CONTRACT.md, or Weft's fixtures actually behaves, alongside the monorepo verify gate. Weft has no CLI and no UI; do not use this for Tapestry (use verify-tapestry) or for Loom, gateway or Fabric emission behaviour.
+description: Build and drive Weave Weft (`packages/weft`, `@weave/weft`, the tracing package that validates and stores `weft.record@1` traces and reads `weave.trace@1`) through its public library API and its own fixtures — validateRecord, createWeftSink, importTraceLines into SQLite, OTLP/JSON export and intake over a loopback listener — with a scripted Node helper that records per-check evidence. Use this to prove a change to packages/weft, CONTRACT.md, or Weft's fixtures actually behaves, alongside the monorepo verify gate. Weft has no CLI and no UI; do not use this for Tapestry (use verify-tapestry) or for Loom, gateway or Fabric emission behaviour.
 ---
 
 # Verify Weave Weft (`@weave/weft`)
 
-Weft is the tracing package (`GLOSSARY.md` → Weft). It defines the `weft.record@1` contract and its fail-closed validator, a redacting sink for an emission port, the older `weave.trace@1` envelope and importer port, an optional SQLite inspection store, and optional OTLP/JSON export and intake. The contract is `packages/weft/src/WEFT-CONTRACT.md`. **Weft imports nothing in-repo** (`checks/import-direction.mjs` enforces this), and a Weft trace is a non-authoritative projection: no proof here may treat a stored record as authority for anything.
+Weft is the tracing package (`GLOSSARY.md` → Weft). It defines the `weft.record@1` contract and its fail-closed validator, a redacting sink for an emission port, the older `weave.trace@1` envelope and importer port, an optional SQLite inspection store, and optional OTLP/JSON export and intake. The contract is `CONTRACT.md` (Weft record contract). **Weft imports nothing in-repo** (`checks/import-direction.mjs` enforces this), and a Weft trace is a non-authoritative projection: no proof here may treat a stored record as authority for anything.
 
 The surface a user (a composition root, another package, an operator inspecting a trace) touches is the **public library API**, exported as:
 

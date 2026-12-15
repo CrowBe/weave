@@ -31,10 +31,8 @@ const openStores = new Map<string, FabricStore>();
 const COMPACT_BYTES = 256 * 1024;
 let lockSequence = 0;
 
-/** Synchronous backoff for the path-backed writer lock; injectable for deterministic races. */
 export interface FabricStoreOptions {
   readonly sleep?: (milliseconds: number) => void;
-  /** Bounds local waits only; without it, time is the sum of slept milliseconds. */
   readonly clock?: { now(): number };
 }
 
@@ -80,12 +78,9 @@ export interface InvocationRecord {
   outcome: InvocationOutcome | null;
   cancel_requested: boolean;
   measured_cost_micros?: number;
-  /** Canonical effect scopes persisted before execution; absent in old journals. */
   reservation?: readonly ResourceEffect[];
-  /** Host-owned snapshot captured before spawn; pgid appended once after spawn. */
   cli_generation?: { readonly cwd_ref: string; readonly before_snapshot: string | null; readonly pgid?: number };
   reconciliation?: InvocationReconciliation;
-  /** Absent for the first attempt. A later attempt supersedes a reconciled stopped CLI generation. */
   attempt?: number;
 }
 
@@ -95,7 +90,6 @@ export interface IssuedRef {
   kind: ResourceKind;
 }
 
-/** Admitted implementation source. The host store is the single writer. */
 export interface StoredAdmission {
   readonly operation: string;
   readonly implementation_id: string;
@@ -126,7 +120,6 @@ export interface FabricSnapshot {
   readonly workload?: readonly StoredWorkload[];
   readonly measured_cost_micros?: number;
   readonly builtin_results?: readonly StoredBuiltinResult[];
-  /** Earlier attempts of re-run invocation ids, oldest first. */
   readonly superseded_invocations?: readonly InvocationRecord[];
 }
 
@@ -155,39 +148,6 @@ interface LoadedJournal {
   readonly ignored_tail_bytes: number;
 }
 
-/**
- * Host store. Locators never leave this object. When constructed with a path,
- * every mutation is appended to a JSONL journal and folded back on open.
- * All path-backed entry points take the writer lock. A supplied snapshot may
- * seed an empty path, but cannot replace existing journal history.
- *
- * Store writer lock: lock, reclaim owner and claims share a JSON v2 token
- * (pid, boot/PID-namespace identity, process start time, unique nonce). Legacy
- * leading-pid tokens retain kill(pid, 0) behavior. Matching local start means
- * alive; ESRCH-confirmed missing pid or changed start means dead. V2 owners
- * with a foreign host identity or unverifiable liveness are unknown and never
- * automatically reclaimed. A sibling worker is alive.
- * Only proven-dead owners permit stale-lock reclaim, never elapsed time.
- *
- * Reapers exclusively link fully written files at reap, reap.2, ... (16 max).
- * Only the highest live claimant may move a generation, after revalidating its
- * token/device/inode, all earlier claims dead and no later claim. Never delete
- * another owner's claim. Legacy ownerless reap directories need 500 ms of
- * stable local observation. Injected time (default: sum of sleeps) bounds live
- * waits to 2000 ms per acquisition; iteration caps also bound a stopped clock.
- * Live reapers produce retry-later errors without removal hints, including a
- * live claim seen linking into a back-out gap below ours while that same claim
- * (token, device, inode) stays live across retries; other earlier live claims,
- * unknown owners, non-directory generations and slot exhaustion fail closed
- * with canonical paths and conditional operator steps.
- * Quarantine identity mismatches must restore or fail closed.
- *
- * No leases, heartbeats, garbage sweeping, journal changes or async open.
- * Assumes Linux boot/namespace/start identify an incarnation and stores do not
- * mix with versions older than #233. An older reaper already past revalidation
- * relies on the defensive quarantine restore. UUID nonces cover hosts without
- * start identity; no clock or owner timestamp supplies liveness evidence.
- */
 export class FabricStore {
   private next_handle = 1;
   private next_canonical = 1;
@@ -271,7 +231,6 @@ export class FabricStore {
     return new FabricStore(undefined, path, options);
   }
 
-  /** Release this process's ownership so a later restart can open the store. */
   close(): void {
     if (!this.path || this.closed) {
       return;
@@ -363,7 +322,6 @@ export class FabricStore {
     return [...this.invocations.values()].map((record) => structuredClone(record));
   }
 
-  /** Superseded attempts of an invocation id, oldest first; `getInvocation` holds the current attempt. */
   supersededInvocations(id: string): readonly InvocationRecord[] {
     return this.superseded.filter((record) => record.invocation_id === id).map((record) => structuredClone(record));
   }
@@ -452,12 +410,10 @@ export class FabricStore {
     this.save();
   }
 
-  /** Total journal bytes written by this store instance, including compaction. */
   bytesWritten(): number {
     return this.written_bytes;
   }
 
-  /** Most recent maintenance failure; a successful compaction clears it. */
   compactionError(): unknown {
     return this.lastCompactionError;
   }
@@ -468,8 +424,6 @@ export class FabricStore {
     }
     const retained = Math.max(0, this.fileBytes - this.tailBytes);
     if (this.tailBytes >= Math.max(COMPACT_BYTES, retained)) {
-      // Appends have already committed. Maintenance cannot turn that success
-      // into an apparent mutation failure (and release an invocation reservation).
       try {
         this.compact();
         this.lastCompactionError = null;
@@ -480,8 +434,6 @@ export class FabricStore {
   }
 
   private mutate(mutation: FabricMutation): void {
-    // Validate both the supplied value and its JSON representation. Apply exactly
-    // the detached value that replay will see, including allowed JSON normalization.
     const encoded = encodeMutation(mutation);
     mutation = encoded.mutation;
     this.validateTransition(mutation);
@@ -493,7 +445,6 @@ export class FabricStore {
       if (previous?.cli_generation !== undefined && !superseding) {
         throw new Error('invalid host store CLI generation evidence transition');
       }
-      // A superseded attempt keeps its measured cost.
       const previousCost =
         previous && !superseding ? (previous.measured_cost_micros ?? mutation.measured_cost_micros) : 0;
       cost += mutation.measured_cost_micros - previousCost;
@@ -535,7 +486,6 @@ export class FabricStore {
           if (fstatSync(fd).size !== previousBytes + written) {
             throw new Error('host store append range changed');
           }
-          // Only successful writeSync calls contribute to the rollback range.
           if (written > 0) {
             const appended = Buffer.alloc(written);
             if (
@@ -664,7 +614,6 @@ export class FabricStore {
     }
     if ('record' in mutation && ['start', 'result', 'uncertain', 'reconcile'].includes(mutation.op)) {
       const previous = this.invocations.get(mutation.record.invocation_id);
-      // Only a superseding start sets an attempt; later mutations keep (or omit and inherit) it.
       if (
         mutation.record.attempt !== undefined &&
         (mutation.op === 'start'
@@ -687,7 +636,6 @@ export class FabricStore {
     }
     if (mutation.op !== 'uncertain' && mutation.op !== 'reconcile') return;
     const previous = this.invocations.get(mutation.record.invocation_id);
-    // A stopped record may only gain not_committed evidence; its terminal outcome is unchanged.
     const stoppedEvidence =
       mutation.op === 'reconcile' &&
       previous?.status === 'stopped' &&
@@ -853,10 +801,8 @@ function canonicalStorePath(path: string): string {
       lstatSync(absolute);
     } catch (missing) {
       if (!isErrno(missing, 'ENOENT')) throw missing;
-      // A new journal has no inode yet; resolve directory aliases before locking.
       return join(realpathSync(directory), basename(absolute));
     }
-    // Another opener may have created the journal after realpath missed it.
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
         return realpathSync(absolute);
@@ -864,7 +810,6 @@ function canonicalStorePath(path: string): string {
         if (!isErrno(retryError, 'ENOENT')) throw retryError;
       }
     }
-    // A dangling symlink is an existing alias, not a new journal filename.
     throw error;
   }
 }
@@ -896,7 +841,6 @@ function acquireLock(path: string, options: FabricStoreOptions): string {
       }
       const owner = readLockContent(lockPath);
       if (owner === undefined) {
-        // The previous writer may have released its lock after link failed.
         continue;
       }
       const state = ownerState(owner);
@@ -927,16 +871,13 @@ function acquireLock(path: string, options: FabricStoreOptions): string {
   } finally {
     try {
       unlinkSync(tempPath);
-    } catch {
-      // ignore
-    }
+    } catch {}
   }
 }
 
 const RECLAIM_WAIT_MS = 2000;
 const OWNERLESS_GRACE_MS = 500;
 const MAX_CLAIM_SLOTS = 16;
-// Enough backoff rounds to reach the deadline; also terminates a stopped clock.
 const MAX_RECLAIM_WAITS = 128;
 
 interface ReclaimWait {
@@ -944,10 +885,8 @@ interface ReclaimWait {
   sleep(milliseconds: number): void;
 }
 
-/** Kept across one acquisition's reclaim retries, so a back-out is not forgotten. */
 interface ReclaimEvidence {
   deadline: number | undefined;
-  // Live file claims seen linking into a back-out gap after our pre-link scan.
   readonly arrivals: Map<string, ClaimIdentity>;
 }
 
@@ -957,7 +896,6 @@ interface ClaimIdentity {
   readonly ino: number;
 }
 
-/** Only a claimant of the observed generation may move it. */
 function acquireReclaim(
   path: string,
   token: string,
@@ -986,9 +924,7 @@ function acquireReclaim(
     } finally {
       try {
         rmSync(tempPath, { recursive: true, force: true });
-      } catch {
-        // Best-effort removal of our unpublished directory.
-      }
+      } catch {}
     }
     const owner = readReclaimIdentity(path, reclaimPath);
     if (owner === undefined) return false;
@@ -1009,7 +945,6 @@ function reapGeneration(
   wait: ReclaimWait,
   evidence: ReclaimEvidence,
 ): boolean {
-  // One live-wait budget per acquisition, however often we back out and retry.
   const deadline = (evidence.deadline ??= wait.now() + RECLAIM_WAIT_MS);
   const ownerless = new Map<string, number>();
   let backoff = 5;
@@ -1018,8 +953,6 @@ function reapGeneration(
     const slots = claimSlots(reclaimPath);
     const highest = slots.at(-1) ?? 0;
     const claimPath = slotPath(reclaimPath, highest);
-    // Observe every slot before linking, so earlier ownerless claims accrue
-    // grace even when a later reaper has already linked and then crashed.
     const states = slots.map((slot) => {
       const path = slotPath(reclaimPath, slot);
       return { path, state: claimState(path, ownerless, wait) };
@@ -1030,8 +963,6 @@ function reapGeneration(
     const pending = states.find((claim) => claim.state === 'alive');
     if (pending) {
       if (wait.now() >= deadline || attempt === MAX_RECLAIM_WAITS - 1) {
-        // A lower live claim is only a reaper mid-protocol if we saw that same
-        // claim arrive in a gap; anything else earlier still fails closed.
         const blocked = states.find(
           (claim) =>
             claim.state === 'alive' &&
@@ -1053,7 +984,6 @@ function reapGeneration(
     const temp = `${reclaimPath}/.reap.${nonce}.tmp`;
     try {
       writeFileSync(temp, token, { flag: 'wx' });
-      // The entire token is visible on success, including to legacy readers.
       linkSync(temp, ours);
     } catch (error) {
       if (isErrno(error, 'ENOENT')) return false;
@@ -1066,7 +996,6 @@ function reapGeneration(
         if (!isErrno(error, 'ENOENT')) throw error;
       }
     }
-    // Claim then revalidate: a delayed link can land in a successor generation.
     const current = readReclaimIdentity(path, reclaimPath);
     const claims = claimSlots(reclaimPath);
     let unresolved: string | undefined;
@@ -1074,8 +1003,6 @@ function reapGeneration(
       !sameReclaimOwner(owner, current) ||
       ownerState(current.token) !== 'dead' ||
       readLockContent(ours) !== token ||
-      // Inspect every claim, not just the first that forces a back-out, so each
-      // of several simultaneous gap arrivals is remembered as evidence.
       claims.filter((n) => {
         if (n > next) return true;
         if (n === next) return false;
@@ -1083,21 +1010,12 @@ function reapGeneration(
         const state = claimState(earlier, ownerless, wait);
         if (state === 'unknown' || (state === 'alive' && slots.includes(n))) unresolved ??= earlier;
         else if (state === 'alive') {
-          // A live claim absent from our scan was linked into a back-out gap; its
-          // owner also sees a higher claim and backs out, so retry instead. Remember
-          // it so a retry that outlasts the deadline still reports retry-later.
           const arrival = claimIdentity(earlier);
           if (arrival) evidence.arrivals.set(earlier, arrival);
         }
         return state !== 'dead';
       }).length > 0
     ) {
-      // Accepted residual race: generation replacement between this
-      // token check and unlink can redirect the path to a successor's slot.
-      // A dev/ino precheck would still leave a gap before unlink; the invariant
-      // remains that we must never delete another owner's claim. Closing the
-      // window requires deletion relative to a stable directory identity;
-      // this cleanup retains the existing claim-slot protocol.
       if (readLockContent(ours) === token) {
         try {
           unlinkSync(ours);
@@ -1130,9 +1048,7 @@ function reapGeneration(
     }
     try {
       rmSync(quarantine, { recursive: true, force: true });
-    } catch {
-      // Best-effort garbage removal after exclusively moving the generation.
-    }
+    } catch {}
     return true;
   }
   throw new Error(
@@ -1161,7 +1077,6 @@ function claimSlots(reclaimPath: string): number[] {
   }
 }
 
-/** A v2 file claim's stable token and inode; directory claims have none. */
 function claimIdentity(path: string): ClaimIdentity | undefined {
   try {
     const before = lstatSync(path);
@@ -1192,7 +1107,6 @@ function claimState(path: string, ownerless: Map<string, number>, wait: ReclaimW
     const before = lstatSync(path);
     const token = readLockContent(before.isDirectory() ? `${path}/owner` : path);
     if (!before.isDirectory()) return token === undefined ? undefined : ownerState(token);
-    // Legacy directory claims can expose an empty owner before publishing it.
     if (token !== undefined && token !== '') return ownerState(token);
     const after = lstatSync(path);
     if (before.dev !== after.dev || before.ino !== after.ino) return 'alive';
@@ -1227,9 +1141,7 @@ function releaseReclaim(reclaimPath: string, token: string, nonce: string): void
       renameSync(reclaimPath, quarantine);
       rmSync(quarantine, { recursive: true, force: true });
     }
-  } catch {
-    // ignore
-  }
+  } catch {}
 }
 
 interface ReclaimIdentity {
@@ -1249,7 +1161,6 @@ function readReclaimIdentity(path: string, reclaimPath: string): ReclaimIdentity
     return { token, dev: after.dev, ino: after.ino };
   } catch (error) {
     if (isErrno(error, 'ENOENT')) return undefined;
-    // A non-directory generation or owner has no verifiable identity.
     if (isErrno(error, 'ENOTDIR') || isErrno(error, 'EISDIR')) {
       throw blockedReclaim(path, reclaimPath, `${path}.lock.reclaim`);
     }
@@ -1289,14 +1200,10 @@ function localOwnerIdentity(): { host: string | null; start: string | null } {
   let start: string | null = null;
   try {
     host = `${readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()}:${readlinkSync('/proc/self/ns/pid')}`;
-  } catch {
-    // An unavailable local identity allows only the legacy kill probe fallback.
-  }
+  } catch {}
   try {
     start = processStart('self');
-  } catch {
-    // A missing start identity is recorded explicitly, never guessed.
-  }
+  } catch {}
   localIdentity = { host, start };
   return localIdentity;
 }
@@ -1331,7 +1238,6 @@ function ownerState(text: string | undefined): OwnerState {
     const start = processStart(Number(value.pid));
     return start === null ? 'unknown' : start === value.start ? 'alive' : 'dead';
   } catch (error) {
-    // hidepid can also return ENOENT for a live process owned by another user.
     return isErrno(error, 'ENOENT') && probePid(Number(value.pid)) === 'dead' ? 'dead' : 'unknown';
   }
 }
@@ -1425,7 +1331,6 @@ function readJournal(path: string, assertWritable: () => void): LoadedJournal {
   const single = parsed.length === 1 ? parsed[0] : undefined;
   const legacySnapshot = single && isLegacySnapshot(single.value) ? single.value : null;
   const records = legacySnapshot ? [] : parsed.map(({ value, index }) => asMutation(value, index, path));
-  // Validate every complete record before repairing a torn tail or adding a newline.
   if (text !== originalText) {
     assertWritable();
     if (torn_tail_ignored) {
@@ -1456,7 +1361,6 @@ function asMutation(value: unknown, index: number, path: string): FabricMutation
   return value as FabricMutation;
 }
 
-/** One payload contract for journal input, appends and compaction. */
 function isMutation(value: unknown): value is FabricMutation {
   if (!isRecord(value)) return false;
   switch (value.op) {
@@ -1541,7 +1445,6 @@ function isOutcome(value: unknown): boolean {
   );
 }
 
-/** Validate and detach an untrusted outcome using the journal's replay rules. */
 export function normalizeInvocationOutcome(value: unknown): InvocationOutcome {
   if (!isOutcome(value)) throw new Error('invalid host store outcome');
   const normalized: unknown = JSON.parse(JSON.stringify(value));
@@ -1623,11 +1526,6 @@ function isInvocation(value: unknown): boolean {
   );
 }
 
-/**
- * One invocation id holds one current record. A CLI generation start may replace
- * a stopped attempt reconciled as not_committed only with the next attempt
- * number; the replaced record is retained as superseded history.
- */
 function supersedes(previous: InvocationRecord | undefined, record: InvocationRecord): boolean {
   return (
     previous !== undefined &&

@@ -23,7 +23,6 @@ export function recordBasis(
     basis.span = chat.span;
     basis.role = 'interaction';
   } else if (chat) {
-    // Source is one of the closed labels above. Offsets use the original Outbox string's UTF-16 units.
     const match = new RegExp('\\b' + source + '\\b', 'i').exec(chat.text);
     if (!match) throw Error('Missing source span');
     basis.span = [match.index, match.index + source.length];
@@ -58,8 +57,6 @@ export function sourceControl(text: string) {
   };
 }
 
-// Reassign one specific chat correction only while it is still the current
-// assignment. The previous report gets its original source back in the same event.
 function rebind(state: State, watermark: number, seq: number, id: number, span: [number, number]): Packet[] | null {
   const matching = state.packets.filter((p) => p.watermark === seq);
   const edit = matching[0];
@@ -102,8 +99,6 @@ export function packetsFor(state: State, input: Input): Packet[] | null {
   if (input.command.kind !== 'chat') return [];
   const text = input.command.text;
   if (input.route === 'restore' || input.route === 'rebind') {
-    // Resolve only after earlier steering has bound. A recheck of the same source
-    // cannot become the target of an undo.
     const target = sourceControl(text);
     if (!target || target.kind !== input.route) return null;
     if (target.kind === 'rebind') return rebind(state, input.seq, target.seq, target.id, target.span);
@@ -128,7 +123,6 @@ export function packetsFor(state: State, input: Input): Packet[] | null {
   const unique = namedSources(text);
   const targets = reportNumbers(text);
   if (input.route === 'redirect' && unique.length === 1 && targets.length) {
-    // Never silently drop an unparseable target or treat alternatives as a list.
     if (/#(?![1-9]\d{0,14}\b)/.test(text)) return null;
     if (targets.length > 1 || /#\d+\s*(?:,|\b(?:and|or)\b)/i.test(text)) {
       const group =
@@ -149,7 +143,6 @@ export function packetsFor(state: State, input: Input): Packet[] | null {
     }
     return packets;
   }
-  // Ambiguous redirects must not release a previous result for approval.
   if (
     input.route === 'redirect' ||
     /\b(instead|actually|replace|switch)\b/i.test(text) ||

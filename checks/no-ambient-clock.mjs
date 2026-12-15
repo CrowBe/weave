@@ -1,17 +1,7 @@
 #!/usr/bin/env node
-/**
- * M0-C2 No ambient clock.
- *
- * Runtime code paths that produce CycleRecord, Candidate, or ActionRecord do
- * not read a wall clock or a monotonic clock. Time enters only as `clock.tick`
- * observations. The check scans package source (not tests) for clock APIs.
- * ALLOWED lists the few exact expressions that use `Date` without reading a
- * clock. An entry that no longer matches fails the check, so the list cannot
- * outlive the code it excuses.
- */
 import { readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
-import { walkTs } from './source-scan.mjs';
+import { blankComments, walkTs } from './source-scan.mjs';
 
 const root = resolve(new URL('..', import.meta.url).pathname);
 const SCANNED = [
@@ -23,6 +13,7 @@ const SCANNED = [
   'packages/agentfabric/src',
   'packages/auth-chatgpt/src',
   'packages/weft/src',
+  'packages/gauge/src',
 ];
 
 const FORBIDDEN = [
@@ -36,11 +27,8 @@ const FORBIDDEN = [
   [/\bIntl\.DateTimeFormat\b/, 'Intl.DateTimeFormat'],
 ];
 
-/** Exact expressions that format or parse a given time; none reads a clock. */
 const ALLOWED = [
-  // Formats the injected clock reading for the persisted credential record.
   { file: 'packages/auth-chatgpt/src/index.ts', expression: 'new Date(clock.now()).toISOString()' },
-  // Validates the stored `saved_at` text when loading credentials.
   { file: 'packages/auth-chatgpt/src/file-store.ts', expression: 'Date.parse(record.saved_at as string)' },
 ];
 const allowanceUses = new Map(ALLOWED.map((entry) => [entry, 0]));
@@ -53,10 +41,9 @@ for (const dir of SCANNED) {
     filesChecked += 1;
     const path = relative(root, file);
     const allowed = ALLOWED.filter((entry) => entry.file === path);
-    const lines = readFileSync(file, 'utf8').split('\n');
+    const lines = blankComments(readFileSync(file, 'utf8')).split('\n');
     lines.forEach((line, index) => {
-      // A URL's `://` is not a comment; stripping from there would hide the rest of the line.
-      let code = line.replace(/(^|[^:])\/\/.*$/, '$1');
+      let code = line;
       for (const entry of allowed) {
         const parts = code.split(entry.expression);
         allowanceUses.set(entry, allowanceUses.get(entry) + parts.length - 1);

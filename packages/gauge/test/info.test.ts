@@ -14,13 +14,6 @@ import {
   type Run,
 } from '@weave/gauge';
 
-/**
- * G4 (#192): info-only criteria sets and results. Every measure in a
- * `gauge.criteria@2` set is recorded to reproduce a report, never weighed, so
- * no gate, comparison, track, cost, attribution or routing preference may use
- * one, and a set with no bar never reads as having met one.
- */
-
 interface Fixtures {
   readonly context: Context;
   readonly valid: readonly { readonly name: string; readonly record: unknown }[];
@@ -136,7 +129,6 @@ const produced = (r: Run, ctx: Context = context) => {
 const entry = (r: { measures: { measure: string; value: number | null; n: number }[] }, name: string) =>
   r.measures.find((m) => m.measure === name)!;
 
-// Independent reference arithmetic for the expected values.
 function expectedEce(points: readonly [number, number][]): number {
   const bins = Array.from({ length: 10 }, () => ({ n: 0, p: 0, y: 0 }));
   for (const [p, y] of points) {
@@ -171,7 +163,6 @@ test('evaluate reproduces every info aggregate exactly, in sample order, with no
   assert.equal(entry(r, 'latency_p90').value, sorted[Math.floor(0.9 * (sorted.length - 1))]);
   assert.equal(entry(r, 'latency_p95').value, sorted[Math.ceil(0.95 * sorted.length) - 1]);
   assert.deepEqual([entry(r, 'ece').value, entry(r, 'ece').n], [expectedEce(calibration), calibration.length]);
-  // Positives 0.9, 0.3 against negatives 0.3, 0.1, 0.7: wins 3 + 1.5 over 6 pairs.
   assert.deepEqual([entry(r, 'auc').value, entry(r, 'auc').n], [4.5 / 6, 6]);
   assert.deepEqual(produced(run({})), r, 'the same samples give the same result');
 });
@@ -192,7 +183,6 @@ test('an empty population takes the declared empty value: 0 for a count or cover
       ['auc', null, 0],
     ],
   );
-  // One class has no pair to order, so AUC is empty however many samples there are.
   assert.deepEqual(
     [
       entry(
@@ -217,7 +207,6 @@ test('an info-only result never reads as meeting a bar', () => {
   assert.equal(r.verdict, 'info_only');
   assert.equal(refusal(validate({ ...r, verdict: 'meets_bar' }, context)), 'verdict');
   assert.equal(refusal(validate({ ...r, verdict: 'insufficient_evidence' }, context)), 'verdict');
-  // A v1 result cannot borrow an info-only set to claim a vacuous meets_bar.
   const v1 = {
     ...(Object.values(base.results)[0] as EvaluationResult),
     result: 'res-borrow',
@@ -293,14 +282,12 @@ test('comparison, track, cost, costed, attribution and routing preference refuse
     ],
   };
   assert.equal(refusal(validate(preference, ctx)), 'info_only');
-  // Under a weighable criteria set, an entry still cannot cite an info-only result.
   const v1Preference = { ...preference, criteria: 'decision-sites.criteria@1', accept: 'accuracy' };
   assert.equal(refusal(validate(v1Preference, ctx)), 'info_only');
 });
 
 test('info-only records keep the binding, holdout and replay rules and reject malformed measures', () => {
   assert.equal(refusal(evaluateInfo(run({}, { workload: 'other-workload' }), context)), 'binding');
-  // The gated producer never judges an info-only set against a bar.
   assert.equal(refusal(evaluate(run({}), context)), 'info_only');
   const holdout = run({}, { split: 'holdout' });
   assert.equal(refusal(evaluateInfo(holdout, context)), 'holdout');
@@ -371,7 +358,6 @@ test('info-only records keep the binding, holdout and replay rules and reject ma
   ] as const) {
     assert.equal(refusal(validate({ ...info, ...change }, context)), reason, JSON.stringify(change));
   }
-  // A weighable criteria set keeps v1's aggregates only.
   const v1 = base.criteria['decision-sites.criteria@1'] as { measures: object[] };
   assert.equal(
     refusal(validate({ ...v1, measures: v1.measures.map((m) => ({ ...m, aggregate: 'p50_floor' })) }, context)),

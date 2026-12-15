@@ -45,7 +45,7 @@ Run `npm run --silent eval:attention` to replay eight local synthetic cases agai
 
 ### Optional live inference
 
-With `SUBQ_API_KEY` set in the process environment, run `npm run workspace -- --live`. [SubQ Snap](https://docs.subq.ai/endpoints/decisions-api) handles fast decisions and [SubQ Savant](https://docs.subq.ai/endpoints/chat-completions-api) handles orchestration and read inference. Live mode sends chat requests, document names, report states and counts to SubQ. Document bodies and host references stay local. Provider usage may incur charges.
+With `SUBQ_API_KEY` set in the process environment or `.env.local`, run `npm run workspace -- --live`. [SubQ Snap](https://docs.subq.ai/endpoints/decisions-api) handles fast decisions and [SubQ Savant](https://docs.subq.ai/endpoints/chat-completions-api) handles orchestration and read inference. Live mode sends chat requests, document names, report states and counts to SubQ. Document bodies and host references stay local. Provider usage may incur charges.
 
 Live mode defaults to **32 model calls per database**, including earlier attempts, retries, failures and interrupted requests. The workspace shows how many remain. Set `WEAVE_MAX_CALLS` to an absolute nonnegative total before starting live mode to change the ceiling. Zero disables new inference. A restart preserves the count. This limits calls only. Token charges vary by request. Offline fixtures have no paid traffic or default call limit.
 
@@ -72,7 +72,7 @@ The following sections describe the target system. The local MVP supports the si
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — component topology, single-writer race closure, responsibility model, attention policy, and vertical delivery slices.
 - [GLOSSARY.md](./GLOSSARY.md) — ubiquitous language and naming constraints.
 - [AGENTS.md](./AGENTS.md) — working rules for coding agents in this repository.
-- [CONTRACT.md](./CONTRACT.md) — index of package-level contracts currently in the repository.
+- [CONTRACT.md](./CONTRACT.md) — subsystem contracts for document inspection (Loom/Gateway/Tapestry), Fabric uncertain invocation recovery, Weft records, and Gauge evaluation.
 
 ## Development
 

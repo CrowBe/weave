@@ -13,7 +13,6 @@ export function changeTarget(text: string) {
   return match ? Number(match[1]) : undefined;
 }
 
-// Compare snapshots of the same report with identical registered sources. Never read the files again here.
 export function summarizeChanges(previous: DeliveredReport, current: DeliveredReport) {
   if (previous.entries.length !== current.entries.length) return;
   const details: string[] = [];

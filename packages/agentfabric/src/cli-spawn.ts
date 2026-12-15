@@ -1,8 +1,3 @@
-/**
- * Composition-root bridge from a grant-enforced CLI spawn caller to shell.run@1.
- * Each call is one issued grant and one host.invoke. A decision answer is not
- * a grant and cannot be passed here: only GrantAuthority.issue produces one.
- */
 import type { GrantAuthority, InvocationOutcome } from '@weave/agentsop';
 import type { AgentFabricHost } from './host.js';
 import { SHELL_RUN } from './shell-contracts.js';
@@ -121,10 +116,8 @@ export function createGrantedCliSpawn(options: {
             duration_ms: 0,
           };
         }
-        // A replayed handle has no open invocation to advance; its result is already settled.
         if (options.host.openActionIds().includes(action_id)) options.host.release(action_id);
         const outcome = await invoked.result;
-        // Failure and uncertainty outcomes carry their reason; redacted tails and duration stay in the trace.
         const trace = options.host
           .shellTraces()
           .filter((record) => record.id === invoked.invocation_id && record.parentId === null)

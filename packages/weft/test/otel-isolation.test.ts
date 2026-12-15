@@ -22,7 +22,6 @@ test('core builds, passes its tests and imports with the OTel and SQLite adapter
   const directory = mkdtempSync(join(tmpdir(), 'weft-core-only-'));
   try {
     const manifest = JSON.parse(readFileSync(join(weft, 'package.json'), 'utf8'));
-    // Keep the real export map: importing core must never try to resolve the absent adapter.
     writeFileSync(join(directory, 'package.json'), JSON.stringify(manifest));
     cpSync(join(weft, 'fixtures'), join(directory, 'fixtures'), { recursive: true });
     cpSync(join(weft, 'src'), join(directory, 'src'), { recursive: true });
@@ -52,7 +51,6 @@ test('core builds, passes its tests and imports with the OTel and SQLite adapter
       process.execPath,
       [
         '--test',
-        // Pin TAP: the default reporter for piped output differs across Node majors.
         '--test-reporter=tap',
         ...readdirSync(join(directory, 'dist/test'))
           .filter((name) => name.endsWith('.test.js'))

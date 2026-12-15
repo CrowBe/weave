@@ -1,8 +1,3 @@
-/**
- * Types for Gauge's evaluation records (GAUGE-CONTRACT.md). They describe the
- * shape a valid record has; `validate` is the only thing that establishes it,
- * including every recomputed status and verdict.
- */
 import type { Disposition, Kind, Link } from '@weave/weft';
 
 export interface Governance {
@@ -58,10 +53,6 @@ export interface CaseSet {
   readonly splits: readonly { readonly split: Split; readonly digest: string; readonly size: number }[];
 }
 
-/**
- * The recorded change that makes one revision of a criteria set or case set
- * usable. Only the governor of the set it supersedes may issue it.
- */
 export interface Revision {
   readonly schema: 'gauge.revision@1';
   readonly revision: string;
@@ -139,11 +130,6 @@ export interface FailureAttribution {
   readonly evidence: readonly EvidenceRef[];
 }
 
-/**
- * The conceptual category set. It maps to the existing wire values in
- * `AttributionCategory`: `capability` becomes `capability_gap`; every other
- * name is identical. `gauge.attribution@1` is unchanged.
- */
 export type ConceptualAttributionCategory =
   | 'capability'
   | 'implementation'
@@ -151,12 +137,10 @@ export type ConceptualAttributionCategory =
   | 'orchestration'
   | 'unattributed';
 
-/** The wire value for a conceptual category. Never accept a second spelling on the wire. */
 export type WireAttributionCategory<C extends ConceptualAttributionCategory> = C extends 'capability'
   ? 'capability_gap'
   : C;
 
-/** The closed deterministic signal for each attributed wire category. */
 export interface DeterministicSignals {
   readonly capability_gap: 'no_contract_matched';
   readonly implementation: 'contract_tests_failed' | 'effect_violation' | 'implementation_failed';
@@ -167,11 +151,6 @@ export interface DeterministicSignals {
 export type DeterministicSignal = DeterministicSignals[keyof DeterministicSignals];
 export type DeterministicSignalFor<C extends keyof DeterministicSignals> = DeterministicSignals[C];
 
-/**
- * One immutable Weft record resolved from an `EvidenceRef` of source
- * `weft_trace`. It names the exact record and content digest in the frozen
- * snapshot, not merely the run it belongs to.
- */
 export interface WeftEvidenceFact {
   readonly source: 'weft_trace';
   readonly ref: string;
@@ -184,7 +163,6 @@ export interface WeftEvidenceFact {
   readonly fields: Readonly<Record<string, unknown>>;
 }
 
-/** One check receipt bound to the case, revisions, invocation and producing attempt. */
 export interface CheckEvidenceFact {
   readonly source: 'check';
   readonly ref: string;
@@ -199,15 +177,8 @@ export interface CheckEvidenceFact {
   readonly digest: string;
 }
 
-/**
- * What a recorded observation establishes. A model-authored assertion of an
- * effect is not a check. A `judgment` here is an earlier recorded observation,
- * never the receipt for the current decision: that receipt is cited evidence
- * only and is excluded from the bundle and its digest.
- */
 export type ObservationFactKind = 'search' | 'route' | 'policy' | 'schedule' | 'judgment';
 
-/** One recorded observation with its source revision and content digest. */
 export interface ObservationEvidenceFact {
   readonly source: 'observation';
   readonly ref: string;
@@ -218,10 +189,6 @@ export interface ObservationEvidenceFact {
   readonly fields: Readonly<Record<string, unknown>>;
 }
 
-/**
- * A revision-bound catalogue search. Only a complete search over the
- * authorized catalogue and compositions can establish a capability gap.
- */
 export interface SearchInventoryFact {
   readonly search: string;
   readonly revision: string;
@@ -236,7 +203,6 @@ export interface SearchInventoryFact {
   readonly evidence: readonly EvidenceRef[];
 }
 
-/** How one route candidate stood at the recorded decision revision. */
 export type RouteCandidateDisposition =
   | 'selected'
   | 'eligible'
@@ -252,7 +218,6 @@ export interface RouteCandidateFact {
   readonly terms_revision: string | null;
 }
 
-/** The recorded selection, availability, terms, policy revisions and comparative checks. */
 export interface RouteInventoryFact {
   readonly decision: string;
   readonly policy_revision: string;
@@ -264,13 +229,11 @@ export interface RouteInventoryFact {
   readonly evidence: readonly EvidenceRef[];
 }
 
-/** One dependency's recorded state. A downstream failure does not prove its upstream cause. */
 export interface ScheduleDependencyFact {
   readonly result: string;
   readonly status: 'succeeded' | 'failed' | 'cancelled' | 'uncertain';
 }
 
-/** The recorded scheduler disposition, terminal outcome, budget and supersession state. */
 export interface ScheduleInventoryFact {
   readonly scheduler_revision: string;
   readonly policy_revision: string;
@@ -287,11 +250,6 @@ export interface ScheduleInventoryFact {
   readonly evidence: readonly EvidenceRef[];
 }
 
-/**
- * The frozen, normalized deterministic facts for one failed case. Its
- * `recordDigest` is the identity's `evidence_bundle_digest`. It contains no
- * judgment receipt and no host objects.
- */
 export interface AttributionEvidenceBundle {
   readonly weft: readonly WeftEvidenceFact[];
   readonly checks: readonly CheckEvidenceFact[];
@@ -301,11 +259,6 @@ export interface AttributionEvidenceBundle {
   readonly schedule: readonly ScheduleInventoryFact[];
 }
 
-/**
- * The revision digests injected by the composition layer. The classifier and
- * rule revisions always require digests. The prompt and model revisions are
- * explicit null only when no judgment is requested.
- */
 export interface AttributionRevisions {
   readonly classifier_revision: string;
   readonly rule_revision: string;
@@ -313,11 +266,6 @@ export interface AttributionRevisions {
   readonly model_revision: string | null;
 }
 
-/**
- * The exact permitted judgment request, frozen before dispatch. Its
- * `recordDigest` is `judgment_request_digest`. The response, rationale,
- * latency and provider ids are receipt evidence, never part of this request.
- */
 export interface AttributionJudgmentRequest {
   readonly request: string;
   readonly result: string;
@@ -331,7 +279,6 @@ export interface AttributionJudgmentRequest {
   readonly model_revision: string;
 }
 
-/** Everything the pure decision step may observe. No ambient clock, entropy or provider. */
 export interface AttributionDecisionInput {
   readonly result: string;
   readonly case: string;
@@ -341,12 +288,6 @@ export interface AttributionDecisionInput {
   readonly judgment_request: AttributionJudgmentRequest | null;
 }
 
-/**
- * The closed `g7.claim` `id_inputs`: the pre-judgment identity preimage without
- * `domain`. `evidence_bundle_digest` and `judgment_request_digest` are
- * `recordDigest` values; the latter is explicit null when no judgment is
- * requested.
- */
 export interface AttributionIdInputs {
   readonly result: string;
   readonly case: string;
@@ -358,7 +299,6 @@ export interface AttributionIdInputs {
   readonly judgment_request_digest: string | null;
 }
 
-/** A deterministic claim: a closed category signal, no confidence, cited evidence. */
 export type DeterministicAttributionDecision = {
   readonly [C in keyof DeterministicSignals]: {
     readonly category: C;
@@ -369,7 +309,6 @@ export type DeterministicAttributionDecision = {
   };
 }[keyof DeterministicSignals];
 
-/** A probabilistic claim: no signal, a confidence, cited evidence. */
 export interface JudgmentAttributionDecision {
   readonly category: Exclude<AttributionCategory, 'unattributed'>;
   readonly basis: 'judgment';
@@ -378,7 +317,6 @@ export interface JudgmentAttributionDecision {
   readonly evidence: readonly EvidenceRef[];
 }
 
-/** An explicit abstention: the valid `unattributed` outcome when evidence does not decide. */
 export interface AbstentionAttributionDecision {
   readonly category: 'unattributed';
   readonly basis: 'none';
@@ -387,24 +325,17 @@ export interface AbstentionAttributionDecision {
   readonly evidence: readonly EvidenceRef[];
 }
 
-/**
- * What the pure decision step returns before result binding. The tune-only
- * producer copies it into `gauge.attribution@1`; the holdout evaluator scores
- * it without creating a holdout record.
- */
 export type AttributionDecision =
   | DeterministicAttributionDecision
   | JudgmentAttributionDecision
   | AbstentionAttributionDecision;
 
-/** How a cost line is known. An unknown line has no amount: it is never zero. */
 export type CostBasis = 'measured' | 'estimated' | 'unknown';
 
 export type CostLine =
   | { readonly basis: 'measured' | 'estimated'; readonly micros: number }
   | { readonly basis: 'unknown'; readonly micros: null };
 
-/** What producing one result cost, failed trials, evaluation and review included. */
 export interface EvaluationCost {
   readonly schema: 'gauge.cost@1';
   readonly cost: string;
@@ -417,10 +348,6 @@ export interface EvaluationCost {
   readonly total: CostLine;
 }
 
-/**
- * Eval-derived routing evidence published as data. The gateway reads it
- * without importing Gauge; applying it is a governed promotion outside Gauge.
- */
 export interface PreferenceSet {
   readonly schema: 'gauge.preference@1';
   readonly preference: string;
@@ -429,7 +356,6 @@ export interface PreferenceSet {
   readonly caseset: string;
   readonly split: Split;
   readonly mode: EvaluationResult['mode'];
-  /** The criteria measure read as a routed unit's accept rate. */
   readonly accept: string;
   readonly entries: readonly {
     readonly routed_unit: string;
@@ -439,23 +365,15 @@ export interface PreferenceSet {
   }[];
 }
 
-/** An info-only measure's aggregate: v1's, plus the report statistics that are never weighed. */
 export type InfoAggregate = Aggregate | 'p50_floor' | 'p90_floor' | 'ece10' | 'auc';
 
-/** A measure recorded to reproduce a report, never weighed: no direction, no effect size, no interval. */
 export interface InfoMeasureDefinition {
   readonly measure: string;
   readonly source: MeasureSource;
   readonly aggregate: InfoAggregate;
-  /** The value with no samples, fixed by the set: 0 where a report prints 0, null where it prints nothing. */
   readonly empty: number | null;
 }
 
-/**
- * An info-only criteria set (`gauge.criteria@2`). It declares no bar and no
- * statistical method, and nothing may gate, compare, track, cost, attribute
- * or route on its measures.
- */
 export interface InfoCriteriaSet {
   readonly schema: 'gauge.criteria@2';
   readonly criteria: string;
@@ -464,7 +382,6 @@ export interface InfoCriteriaSet {
   readonly measures: readonly InfoMeasureDefinition[];
 }
 
-/** A subject's info-only measures (`gauge.result@2`). Its verdict is always `info_only`, never a bar verdict. */
 export interface InfoResult {
   readonly schema: 'gauge.result@2';
   readonly result: string;
@@ -491,7 +408,6 @@ export type GaugeRecord =
   | InfoCriteriaSet
   | InfoResult;
 
-/** First applicable rejection reason, in the contract's order. */
 export type Rejection =
   | 'envelope'
   | 'ref'
@@ -511,30 +427,22 @@ export type Rejection =
 
 export type Verdict = { readonly ok: true } | { readonly ok: false; readonly reason: Rejection };
 
-/** A producer's outcome: a record that has passed `validate`, or the first rejection. */
 export type Produced<T> =
   | { readonly ok: true; readonly record: T }
   | { readonly ok: false; readonly reason: Rejection };
 
-/** Samples for one evaluation result, one list per criteria measure. */
 export interface Run {
   readonly result: string;
   readonly subject: EvaluationResult['subject'];
-  /** The workload the samples came from. It must be the criteria set's and case set's. */
   readonly workload: string;
   readonly criteria: string;
   readonly caseset: string;
   readonly split: Split;
   readonly mode: EvaluationResult['mode'];
   readonly evidence: readonly EvidenceRef[];
-  /**
-   * Keyed by measure. A rate sample is 0 or 1; an empty list is no evidence.
-   * Only an info-only `ece10` or `auc` measure takes `[x, y]` pairs.
-   */
   readonly samples: Readonly<Record<string, readonly number[] | readonly Pair[]>>;
 }
 
-/** An `ece10` sample `[p, y]` or an `auc` sample `[score, y]`, y 0 or 1. */
 export type Pair = readonly [x: number, y: number];
 
 export interface ComparisonRequest {
@@ -544,7 +452,6 @@ export interface ComparisonRequest {
   readonly candidate: string;
 }
 
-/** One step of a track: a result compared with the one recorded before it. */
 export interface TrackStep {
   readonly previous: string;
   readonly next: string;
@@ -557,12 +464,6 @@ export type Track =
   | { readonly ok: true; readonly steps: readonly TrackStep[] }
   | { readonly ok: false; readonly reason: Rejection };
 
-/**
- * Known criteria sets, case sets, results and revisions, keyed by `criteria`,
- * `caseset`, `result` and `revision`. A criteria set or case set is known only
- * while a revision records it. Info-only criteria sets and results file in the
- * same tables as their @1 counterparts.
- */
 export interface Context {
   readonly criteria: Readonly<Record<string, unknown>>;
   readonly casesets: Readonly<Record<string, unknown>>;

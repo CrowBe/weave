@@ -1,4 +1,3 @@
-/** Host-only process evidence. Only ESRCH establishes absence. */
 export type ProcessGroupState = 'alive' | 'gone' | 'unknown';
 export function probeProcessGroup(pgid: number): ProcessGroupState {
   if (!Number.isSafeInteger(pgid) || pgid <= 0 || process.platform === 'win32') return 'unknown';

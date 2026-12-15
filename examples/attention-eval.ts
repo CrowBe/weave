@@ -1,4 +1,3 @@
-// Original synthetic cases, local deterministic fixture only. No user workspace or hosted inference.
 import { evaluateInfo, recordDigest, validate, type CaseSet, type InfoCriteriaSet, type Revision } from '@weave/gauge';
 import { validateRecord, type WeftRecord } from '@weave/weft';
 import { attentionLevel, type AttentionFacts } from '@weave/weave';
@@ -168,7 +167,6 @@ export async function evaluateAttention() {
     for (const run of captures) {
       const prompted = new Set<number>();
       for (const { seq, facts, level } of run.decisions) {
-        // Replay each policy's own prompt history, without leaking the recorded decision into its inputs.
         const chosen = rule({ ...facts, prompted: prompted.has(seq) });
         if (rule === attentionLevel && chosen !== level) throw Error('Attention replay diverged');
         if (facts.topic === 'clarification' && chosen === 'converse') prompted.add(seq);

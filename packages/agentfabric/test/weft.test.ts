@@ -1,8 +1,3 @@
-/**
- * W5 (#187): the Fabric host's Weft emission (packages/weft/src/WEFT-CONTRACT.md,
- * Emission): selection, invocation, rejection, admission and revocation. The
- * host behaves the same with or without a sink.
- */
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { createGrantAuthority, type Grant } from '@weave/agentsop';
@@ -37,7 +32,6 @@ async function scenario(emit?: (record: WeftRecordShape) => unknown) {
   if (handle.kind !== 'handle') throw new Error('expected a handle');
   host.release('a:1:1');
   const outcome = await handle.result;
-  // A forged grant is rejected; so is a second presentation of the consumed one.
   const forged = host.invoke({ ...inspectGrant(createGrantAuthority(), source, 'a:1:2') }, SOURCE_INSPECT.id, {
     source,
   });
@@ -136,7 +130,6 @@ describe('W5 Fabric emission', () => {
           emit: (record) => {
             if (!armed || record.fields['event'] !== 'selected') return;
             armed = false;
-            // The same grant presented again from inside the sink.
             nested = host.invoke(grant, SOURCE_INSPECT.id, { source }, { invocation_id: 'a:1:1' });
           },
         },
@@ -158,7 +151,6 @@ describe('W5 Fabric emission', () => {
         invocations: host.invocations,
         store: host.snapshot(),
         open: host.openInvocationIds(),
-        // A consumed grant cannot be marked invoked again.
         reusable: authority.markInvoked(grant),
       });
     };
@@ -177,7 +169,6 @@ describe('W5 Fabric emission', () => {
       const again = (): void => {
         const grant = inspectGrant(authority, source, 'a:1:2');
         nested = host.invoke(grant, SOURCE_INSPECT.id, { source }, { invocation_id: 'a:1:2' });
-        // After the first settles its result is cached: the second may complete without a release.
         if (host.openActionIds().includes('a:1:2')) host.release('a:1:2');
       };
       host = new AgentFabricHost({

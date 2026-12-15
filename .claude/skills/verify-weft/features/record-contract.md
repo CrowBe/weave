@@ -1,6 +1,6 @@
 # Record contract
 
-`validateRecord(value, inline?)` is the fail-closed gate for `weft.record@1`: it returns `{ ok: true }` for a record that meets `WEFT-CONTRACT.md`, or `{ ok: false, reason }` with the first applicable rejection reason, and never throws. `packages/weft/fixtures/records.json` holds the contract's worked cases (21 valid across all 14 kinds, 41 invalid across the eight reasons); `test/contract.test.ts` runs the same cases.
+`validateRecord(value, inline?)` is the fail-closed gate for `weft.record@1`: it returns `{ ok: true }` for a record that meets `CONTRACT.md`, or `{ ok: false, reason }` with the first applicable rejection reason, and never throws. `packages/weft/fixtures/records.json` holds the contract's worked cases (21 valid across all 14 kinds, 41 invalid across the eight reasons); `test/contract.test.ts` runs the same cases.
 
 ## Sub-features
 

@@ -1,27 +1,13 @@
 #!/usr/bin/env node
-/**
- * No ambient entropy in Loom.
- *
- * Loom runtime code does not draw random values itself. Fresh identities enter
- * through injected ports (for example the implementation step's `runId`), as
- * time enters through `now` and `clock.tick` (M0-C2), so a run can be replayed
- * from its inputs. The check scans Loom and Weft source (not tests) for entropy APIs.
- * Composition roots, tests and other packages may still use them.
- *
- * Comments and template text are blanked by the shared scanner
- * (checks/source-scan.mjs), so a `//` inside a string or a template does not
- * hide the code after it (#249).
- *
- * Usage: node checks/no-ambient-entropy.mjs [root]. The root defaults to the
- * repository; checks/test passes a fixture tree.
- */
 import { readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { blankComments, walkTs } from './source-scan.mjs';
 
 const root = resolve(process.argv[2] ?? new URL('..', import.meta.url).pathname);
 const SCANNED = [
+  'packages/agentsop/src',
   'packages/gateway/src',
+  'packages/gauge/src',
   'packages/loom-binding/src',
   'packages/tapestry/src',
   'packages/weave/src',

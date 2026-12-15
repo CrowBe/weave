@@ -14,12 +14,6 @@ import type {
   WireAttributionCategory,
 } from '@weave/gauge';
 
-/**
- * Compile-time conformance for the slice-1a attribution contract. The positive
- * fixtures must typecheck; each `@ts-expect-error` must be consumed by the
- * diagnostic it describes, so the build fails if a type becomes too permissive.
- */
-
 const evidence: readonly EvidenceRef[] = [{ source: 'check', ref: 'check-1' }];
 
 test('the pure input and decision types accept a deterministic tune decision', () => {
@@ -87,7 +81,7 @@ test('the pure input and decision types accept a deterministic tune decision', (
 });
 
 test('the types reject conceptual wire values, a judgment receipt in the bundle and malformed decisions', () => {
-  // @ts-expect-error the wire category is capability_gap, never the conceptual capability
+  // @ts-expect-error
   const conceptualOnWire: AttributionCategory = 'capability';
 
   const withReceipt: AttributionEvidenceBundle = {
@@ -97,11 +91,11 @@ test('the types reject conceptual wire values, a judgment receipt in the bundle 
     search: [],
     route: [],
     schedule: [],
-    // @ts-expect-error the judgment receipt is cited evidence only, never part of the evidence bundle
+    // @ts-expect-error
     judgment_receipt: 'receipt-1',
   };
 
-  // @ts-expect-error a capability gap has exactly one signal
+  // @ts-expect-error
   const wrongSignal: DeterministicAttributionDecision = {
     category: 'capability_gap',
     basis: 'deterministic',
@@ -114,14 +108,14 @@ test('the types reject conceptual wire values, a judgment receipt in the bundle 
     category: 'routing',
     basis: 'judgment',
     signal: null,
-    // @ts-expect-error judgment requires a confidence
+    // @ts-expect-error
     confidence: null,
     evidence,
   };
 
   const attributedAbstention: AbstentionAttributionDecision = {
     category: 'unattributed',
-    // @ts-expect-error an abstention has basis none
+    // @ts-expect-error
     basis: 'deterministic',
     signal: null,
     confidence: null,
@@ -131,7 +125,7 @@ test('the types reject conceptual wire values, a judgment receipt in the bundle 
   const badId: AttributionIdInputs = {
     result: 'result@1',
     case: 'case-1',
-    // @ts-expect-error revision and bundle digests are strings checked with Weft isDigest at the producer
+    // @ts-expect-error
     evidence_bundle_digest: 1,
     classifier_revision: `sha256:${'a'.repeat(64)}`,
     rule_revision: `sha256:${'b'.repeat(64)}`,

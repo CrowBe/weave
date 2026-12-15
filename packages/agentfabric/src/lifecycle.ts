@@ -1,8 +1,3 @@
-/**
- * Capability construction evidence. Generation, admission, and authority to
- * execute stay separate. Held-out cases never leave this object through the
- * implementer view, and generated source runs only after an isolation probe.
- */
 import {
   checkHeldOutRetained,
   checkRevision,
@@ -77,15 +72,10 @@ export class FabricLifecycle implements CapabilityLifecycle {
     this.runner = new IsolateRunner(mode);
   }
 
-  /** Already-established capability, used when search should find reuse. */
   installEstablished(contract: CapabilityContract, source: string): void {
     this.host.installAdmitted(contract, this.implementation(source, contract));
   }
 
-  /**
-   * Same purpose, closed input and output, and an empty effect set.
-   * A shared output type is not a composition.
-   */
   searchExact(desired: DesiredOperation, retained: string | null): LifecycleStep {
     this.desired = desired;
     this.retained = retained;

@@ -2,8 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { KIND_FIELDS, validateRecord } from '@weave/weft';
 
-/** Fail-closed paths the contract fixtures do not exercise. */
-
 const judgment = {
   schema: 'weft.record@1',
   trace_id: 'goal-17',
@@ -105,7 +103,6 @@ test('content positions accept only a content value', () => {
   assert.equal(reason(statement({ ...goal.fields.statement, content_class: 'secret' })), 'content');
   assert.equal(reason(statement({ ...goal.fields.statement, digest: 'sha256:abc' })), 'content');
   assert.equal(reason(statement(null)), 'content');
-  // Content outranks field: a bad statement beside an unknown field reports content.
   assert.equal(reason({ ...goal, fields: { ...goal.fields, statement: 'text', extra: 1 } }), 'content');
 });
 
@@ -117,7 +114,6 @@ test('optional fields are typed when present', () => {
   assert.equal(reason(fields({ site: 'Frontier' })), 'field');
 });
 
-/** A decision no site answered: an intake pause before any ask, with an empty Decide-1 trace. */
 const decided = {
   ...judgment,
   record_id: 'r-dispatch',

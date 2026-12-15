@@ -12,8 +12,6 @@ import {
 } from '../src/stats.js';
 import type { Interval } from '@weave/gauge';
 
-/** G5 statistics: deterministic for a seed, checked against published values where they exist. */
-
 const close = (actual: number, expected: number, tolerance: number, label = '') =>
   assert.ok(Math.abs(actual - expected) <= tolerance, `${label} ${actual} is not within ${tolerance} of ${expected}`);
 const closeInterval = (actual: Interval, expected: Interval, tolerance: number, label = '') => {
@@ -75,10 +73,8 @@ test('the generator is deterministic for a seed and restarts identically', () =>
   };
   assert.deepEqual(draw(7), draw(7));
   assert.notDeepEqual(draw(7), draw(8));
-  // A seed is taken modulo 2^32.
   assert.deepEqual(draw(7 + 2 ** 32), draw(7));
   for (const u of draw(123)) assert.ok(u >= 0 && u < 1);
-  // mulberry32's reference stream for seed 7, pinned so a change to it is visible.
   assert.deepEqual(draw(7).slice(0, 3), [0.011704753153026104, 0.06195825757458806, 0.97690763277933]);
 });
 
@@ -104,7 +100,6 @@ test('the nearest-rank index is ceil(q·n) - 1 and both p95 paths read it', () =
     assert.equal(rank, Math.ceil(0.95 * n) - 1, `n=${n}`);
     assert.ok(rank >= 0 && rank < n, `n=${n}`);
   }
-  // Pinned before nearestRank was extracted: p95 values and seeded intervals stay bit-identical.
   const pinned: [number, number, Interval, Interval][] = [
     [1, -31, [-31, -31], [-31, -31]],
     [2, 34.84615384615384, [-31, 34.84615384615384], [-31, 34.84615384615384]],
@@ -199,7 +194,6 @@ test('p95 bootstrap reuses one typed draw without per-resample array sorts', () 
   assert.equal(buffers.size, 1, 'all resamples share one scratch buffer');
 });
 
-/** The original copying implementation, independent of the optimized draw path. */
 function referenceBootstrap(
   samples: readonly number[],
   kind: Parameters<typeof aggregate>[0],
@@ -230,7 +224,6 @@ test('bootstrap is bit-identical to copying resamples, including rank boundaries
     Array(21).fill(-7) as number[],
     [Number.MIN_VALUE, -Number.MIN_VALUE, Number.MAX_VALUE, -Number.MAX_VALUE],
     ...[2, 19, 20, 21, 100, 257].map((n) => Array.from({ length: n }, (_, i) => ((i * 37) % 101) / 7 - 5)),
-    // The p95 rank crosses a stable tie of differently signed zeros.
     Array.from({ length: 100 }, (_, i) => (i < 90 ? -1 : i % 2 === 0 ? -0 : 0)),
   ];
   for (const xs of cases) {

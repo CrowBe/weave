@@ -416,7 +416,6 @@ describe('CLI generation uncertainty recovery', () => {
       const id = f.host.listUncertainCliGenerations()[0]?.invocation_id;
       assert.ok(id);
       await f.reopen((store) => {
-        // A crash leaves a durable running record with no terminal outcome.
         const record = store.getInvocation(id)!;
         store.persistInvocationResult({ ...record, status: 'running', outcome: null });
       }, state);
@@ -640,7 +639,6 @@ describe('CLI generation uncertainty recovery', () => {
                 assert.equal((await handle.result).outcome, 'succeeded');
                 return { status: 'completed' };
               })();
-        // Recovery and the legacy check yield before prepare; inspection yields after it.
         assert.equal(f.host.coordinator.held().length, phase === 'inspection' ? 1 : 0);
         assert.equal(f.store.getInvocation('shell-cli:0'), undefined);
         const duplicateGrant = f.authority.issue({
@@ -657,7 +655,6 @@ describe('CLI generation uncertainty recovery', () => {
         if (duplicate.kind === 'rejected') assert.equal(duplicate.code, 'DENIED');
         const duplicateCli = f.host.invokeCliGeneration(duplicateGrant, { ...request, cwd_ref: other_ref });
         const second = f.spawn().run({ ...request, cwd_ref: other_ref });
-        // Release the legacy operation block while both new calls are waiting for its check.
         if (phase === 'legacy startup check') f.host.reconcileCliGeneration('legacy', ABSENT);
         assert.equal((await duplicateCli).kind, 'rejected');
         const results = await Promise.all([first, second]);

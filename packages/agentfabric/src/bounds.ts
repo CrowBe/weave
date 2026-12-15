@@ -1,11 +1,5 @@
-/**
- * Output bounds for an admitted implementation. A null body, an empty body
- * for a non-empty input, a mid-encoding cut, or an oversize value is failed.
- * The raw oversize bytes are not returned.
- */
 import type { CapabilityContract, InvocationOutcome } from '@weave/agentsop';
 
-/** Small enough that an oversize `text.normalize` case is an ordinary test. */
 export const NORMALIZE_MAX_BYTES = 64;
 
 export function acceptCapabilityOutput(

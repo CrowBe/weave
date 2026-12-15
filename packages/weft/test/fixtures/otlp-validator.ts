@@ -1,8 +1,3 @@
-/** Offline structural validator for the OTLP/HTTP JSON trace subset W6 emits.
- * Based on opentelemetry/proto trace/v1/trace.proto and common/v1/common.proto:
- * protobuf JSON uses lowerCamelCase, hex identifiers and decimal-string uint64.
- * This deliberately accepts only the adapter's subset, not every OTLP message.
- */
 type Obj = Record<string, unknown>;
 const object = (v: unknown): v is Obj => v !== null && typeof v === 'object' && !Array.isArray(v);
 const keys = (v: Obj, required: string[], optional: string[] = []) =>

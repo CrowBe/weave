@@ -1,4 +1,3 @@
-/** Optional OTLP/JSON intake. Transport exists only when explicitly injected. */
 import { createHash } from 'node:crypto';
 import type { RequestListener, Server } from 'node:http';
 import { serializeRecord } from './serialize.js';
@@ -92,7 +91,6 @@ function native(span: Obj, attrs: Obj, traceId: string, spanId: string): WeftRec
     const link = obj(raw);
     const linkAttrs = attributes(link['attributes']);
     if (hex(link['traceId'], 32) !== traceId) throw new Error('input');
-    // W6 uses hashed targets; a batch-local identity map resolves these below.
     return { rel: linkAttrs['weft.link.rel'], record_id: hex(link['spanId'], 16) };
   });
   return {
@@ -110,7 +108,6 @@ function native(span: Obj, attrs: Obj, traceId: string, spanId: string): WeftRec
   } as unknown as WeftRecord;
 }
 
-/** Only validated redacted snapshots leave this function. No input fragments on failure. */
 export function mapOtlp(value: unknown, options: IntakeOptions): IntakeResult {
   if (typeof options?.redact !== 'function') return failure('config');
   let records: WeftRecord[];
@@ -123,7 +120,6 @@ export function mapOtlp(value: unknown, options: IntakeOptions): IntakeResult {
           const traceId = hex(span['traceId'], 32);
           const spanId = hex(span['spanId'], 16);
           if (span['parentSpanId'] !== undefined) hex(span['parentSpanId'], 16);
-          // Generic attributes are discarded, not decoded into a persistence schema.
           const all = span['attributes'] === undefined ? [] : array(span['attributes']);
           const selected = all.filter(
             (a) => typeof obj(a)['key'] === 'string' && (obj(a)['key'] as string).startsWith('weft.'),
@@ -214,7 +210,6 @@ export type ListenerResult =
   | { readonly ok: true; readonly url: string; readonly close: () => Promise<{ readonly ok: true } | Failure> }
   | Failure;
 
-/** No default server factory: the composition root owns all listening effects. */
 export async function createOtlpListener(options: ListenerOptions): Promise<ListenerResult> {
   let server: Server | undefined;
   try {
@@ -299,7 +294,6 @@ export async function createOtlpListener(options: ListenerOptions): Promise<List
         );
       });
     });
-    // Let the authority guard return 403 for missing Host rather than Node's early 400.
     Object.assign(server, { requireHostHeader: false });
     const listening = server;
     const started = await new Promise<boolean>((resolve) => {
@@ -310,16 +304,11 @@ export async function createOtlpListener(options: ListenerOptions): Promise<List
         resolve(true);
       });
     });
-    // Keep an error handler for later transport failures; no error escapes to Loom.
-    listening.on('error', () => {
-      /* Local intake failure has no runtime authority. */
-    });
+    listening.on('error', () => {});
     if (!started) {
       try {
         listening.close();
-      } catch {
-        /* Never expose transport messages. */
-      }
+      } catch {}
       return failure('storage');
     }
     const address = listening.address();
@@ -347,9 +336,7 @@ export async function createOtlpListener(options: ListenerOptions): Promise<List
   } catch {
     try {
       server?.close();
-    } catch {
-      /* Never expose transport messages. */
-    }
+    } catch {}
     return failure('storage');
   }
 }

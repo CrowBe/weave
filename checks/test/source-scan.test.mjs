@@ -1,8 +1,3 @@
-/**
- * walkTs lists TypeScript sources the way the repository checks did when each
- * carried its own walker: every file ending in .ts, nested directories included,
- * readdir order, and an empty list when the directory is missing.
- */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -10,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { walkTs } from '../source-scan.mjs';
 
-/** Depth-first readdir order, directories expanded where they stand. */
 function readdirOrder(dir) {
   const out = [];
   for (const entry of readdirSync(dir)) {

@@ -9,7 +9,6 @@ const names = {
 type PackageName = keyof typeof names;
 const labels = Object.keys(names) as PackageName[];
 
-// The body is untrusted Context. Only known package labels can cross into evidence.
 export function dependencies(source: string, body: string, digest: string): PackageName[] {
   if (Buffer.byteLength(body) > 65536 || createHash('sha256').update(body).digest('hex').slice(0, 16) !== digest)
     throw new Error('Manifest snapshot mismatch');

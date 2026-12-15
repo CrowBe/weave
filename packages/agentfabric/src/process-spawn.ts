@@ -1,11 +1,3 @@
-/**
- * Direct process spawn for shell.run. There is no shell interpolation:
- * argv[0] is the executable and the rest are arguments. The environment
- * object passed here is the whole environment of the child.
- *
- * Time comes from the injected clock and timer. This file does not read
- * the wall clock, arm a timer itself, or read the process environment.
- */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { readdirSync, type Dirent } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
@@ -21,7 +13,6 @@ export interface ProcessRunRequest {
   readonly clock: ShellClock;
   readonly timer: ShellTimer;
   readonly tail_chars: number;
-  /** Evidence that spawn succeeded, before any execution result or host bookkeeping. */
   readonly onStarted: (pgid: number | undefined) => void;
 }
 
@@ -81,24 +72,16 @@ export async function runProcess(request: ProcessRunRequest): Promise<ProcessRun
   child.stdin?.on('error', () => undefined);
   try {
     child.stdin?.end(request.stdin);
-  } catch {
-    // The child may already have exited. The exit status still decides the outcome.
-  }
+  } catch {}
 
-  // The direct child's 'exit' decides the outcome; a descendant holding the pipes
-  // must not turn a finished run into a timeout. 'error' covers a spawn that never
-  // becomes a process (ENOENT, EACCES): it arrives without 'exit'.
   const exited = new Promise<ExitInfo>((resolveExit) => {
     child.on('error', () => resolveExit({ code: null, signal: null, failed: true }));
     child.once('exit', (code, exitSignal) => resolveExit({ code, signal: exitSignal, failed: false }));
   });
-  // 'close' means every stdio pipe reached end-of-file, so the tails hold the last writes.
   const closed = new Promise<void>((resolveClose) => {
     child.once('close', () => resolveClose());
   });
 
-  // A timer racing an ENOENT must not turn a genuine spawn failure into a
-  // timeout. Only the spawn event establishes that a process began execution.
   const spawned = await new Promise<boolean>((resolveSpawn) => {
     child.once('spawn', () => resolveSpawn(true));
     child.once('error', () => resolveSpawn(false));
@@ -130,7 +113,6 @@ export async function runProcess(request: ProcessRunRequest): Promise<ProcessRun
     stop.abort();
 
     if (winner.kind === 'exit') {
-      // Pipes still open after the bounded drain mean a descendant holds them: terminate it as on timeout.
       const drained = (await ended(closed, request.timer)) || (await terminate(child, closed, request.timer));
       if (winner.info.failed || winner.info.code === null) {
         return failed(
@@ -144,7 +126,6 @@ export async function runProcess(request: ProcessRunRequest): Promise<ProcessRun
       return {
         ok: true,
         exit: winner.info.code,
-        // Detached before end-of-file: stdout may be incomplete, so it is not reported as whole.
         stdout_truncated: stdout.truncated || !drained,
         stdout_tail: stdout.value(),
         stderr_tail: stderr.value(),
@@ -155,8 +136,6 @@ export async function runProcess(request: ProcessRunRequest): Promise<ProcessRun
     await terminate(child, closed, request.timer);
     return failed(winner.kind, stdout.value(), stderr.value(), started, request.clock);
   } catch {
-    // A port or execution fault after spawn must still terminate the child and
-    // cannot be described as a failure to spawn.
     await terminate(child, closed, request.timer).catch(() => undefined);
     return failed('execution_fault', stdout.value(), stderr.value(), started, request.clock);
   } finally {
@@ -168,7 +147,6 @@ export async function runProcess(request: ProcessRunRequest): Promise<ProcessRun
 const KILL_GRACE_MS = 30;
 const DRAIN_MS = 100;
 
-/** Whether stdio reaches end-of-file within the bounded drain. */
 async function ended(closed: Promise<void>, timer: ShellTimer): Promise<boolean> {
   const drain = new AbortController();
   try {
@@ -184,25 +162,16 @@ async function ended(closed: Promise<void>, timer: ShellTimer): Promise<boolean>
   }
 }
 
-/**
- * Signals the process group (SIGTERM, then SIGKILL), waits the bounded drain,
- * and detaches from the pipes. Returns whether stdio reached end-of-file.
- */
 async function terminate(child: ChildProcess, closed: Promise<void>, timer: ShellTimer): Promise<boolean> {
   kill(child, 'SIGTERM');
   try {
     await timer.sleep(KILL_GRACE_MS);
-  } catch {
-    /* Still send SIGKILL if the timer faults. */
-  }
+  } catch {}
   kill(child, 'SIGKILL');
   let drained = false;
   try {
     drained = await ended(closed, timer);
-  } catch {
-    /* Pipe cleanup is required even if the timer faults. */
-  }
-  // A descendant that left the process group is not signalled and can keep inherited pipes open.
+  } catch {}
   child.stdin?.destroy();
   child.stdout?.destroy();
   child.stderr?.destroy();
@@ -242,7 +211,6 @@ export function snapshotFiles(root: string): string[] {
   return found;
 }
 
-/** Relative paths that appeared after the run, still inside `root`. */
 export function newFilesInside(root: string, before: readonly string[], after: readonly string[]): string[] {
   const prior = new Set(before);
   const rootResolved = resolve(root);
@@ -287,9 +255,7 @@ function kill(child: ChildProcess, signal: NodeJS.Signals): void {
     } else {
       child.kill(signal);
     }
-  } catch {
-    // Already gone; the post-kill stdio wait is bounded.
-  }
+  } catch {}
 }
 
 class Tail {

@@ -1,10 +1,3 @@
-/**
- * Failure codes are contract; messages are not. Callers branch on codes.
- *
- * Precedence protects existence: well-formedness, then authority, then
- * existence and kind. An unauthorized caller sees DENIED for an issued handle
- * and an unknown handle alike.
- */
 export const FAILURE_CODES = [
   'INVALID_REF',
   'INVALID_INPUT',
@@ -22,7 +15,6 @@ export const FAILURE_CODES = [
 ] as const;
 export type FailureCode = (typeof FAILURE_CODES)[number];
 
-/** Lower index is checked first. */
 export const FAILURE_PRECEDENCE: readonly FailureCode[] = [
   'INVALID_REF',
   'INVALID_INPUT',

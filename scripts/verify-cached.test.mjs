@@ -20,8 +20,6 @@ import test from 'node:test';
 const root = fileURLToPath(new URL('../', import.meta.url));
 
 function selectNpmCli(npmExecPath, nodePrefix, stat = statSync) {
-  // Debian apt npm lives outside the Node prefix: run via npm run or set npm_execpath.
-  // Do not search PATH; the formatting test deliberately isolates it.
   const npmCli =
     npmExecPath && isAbsolute(npmExecPath) && basename(npmExecPath) === 'npm-cli.js'
       ? npmExecPath
@@ -170,7 +168,6 @@ test('verify fails at the format step for malformed source or a missing formatte
       const bin = join(dir, 'bin');
       mkdirSync(bin);
       symlinkSync(process.execPath, join(bin, 'node'));
-      // verify invokes npm again, so expose only node and the selected npm CLI.
       symlinkSync(npmCli, join(bin, 'npm'));
       writeFileSync(
         join(dir, 'package.json'),
@@ -190,11 +187,7 @@ test('verify fails at the format step for malformed source or a missing formatte
           stdio: ['ignore', fd, fd],
           env: {
             ...env,
-            // Keep node/npm available without inheriting local or global formatters.
-            // Requires npm >= 7: npm 6's scripts-prepend-node-path would re-add
-            // the real node bin directory (and any global vp), breaking isolation.
             PATH: bin,
-            // npm otherwise resolves its default POSIX shell by name on PATH.
             npm_config_script_shell: '/bin/sh',
             npm_config_loglevel: 'notice',
           },
@@ -205,7 +198,6 @@ test('verify fails at the format step for malformed source or a missing formatte
       assert.ifError(result.error);
       const output = readFileSync(log, 'utf8');
       assert.notEqual(result.status, 0, output);
-      // npm <= 11 prints `> script`; npm 12 (Node 26) prints `npm notice run script`.
       assert.match(output, /(?:> |npm notice run )fmt:check\n(?:> |npm notice run )vp fmt --check/);
       assert.doesNotMatch(output, /(?:> |npm notice run )check\n/);
       assert.match(output, installed ? /malformed\.js/ : /vp: (?:not found|command not found)/);

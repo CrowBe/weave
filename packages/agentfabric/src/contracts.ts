@@ -65,7 +65,6 @@ export const TEXT_NORMALIZE: CapabilityContract = {
   depends_on: [],
 };
 
-/** Collapse internal whitespace and trim. Length is not a reuse exemption. */
 export function collapseWhitespace(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }

@@ -45,7 +45,6 @@ describe('FabricStore stale-lock reclaim protocol', () => {
     writeFileSync(`${path}.lock`, stale);
     nodeFs.mkdirSync(reclaim);
     writeFileSync(`${reclaim}/owner`, stale);
-    // #233 died between mkdir and owner write; its successor died after linking.
     nodeFs.mkdirSync(`${reclaim}/reap`);
     writeFileSync(`${reclaim}/reap.2`, stale);
     let now = 0;
@@ -76,11 +75,7 @@ describe('FabricStore stale-lock reclaim protocol', () => {
     const rows = points.flatMap((first) =>
       points.flatMap((second) => {
         const linked = second === 'after link' || second === 'before rename';
-        // A delayed earlier owner may become live/unverifiable after the second
-        // reaper inspected it, leaving a protected lower slot under a dead one.
         const owners = first !== 'after mkdir' && linked ? (['dead', 'live', 'foreign'] as const) : (['dead'] as const);
-        // The second claim may sit above one to three back-out gaps that live
-        // reapers' delayed links fill after ours; each backs out or stays paused.
         const arrivals = [1, 2, 3].flatMap((count) =>
           Array.from({ length: 2 ** count }, (_, mask) =>
             Array.from({ length: count }, (_, i) => ((mask >> i) & 1 ? 'stays live' : 'backs out') as GapOutcome),
@@ -101,7 +96,6 @@ describe('FabricStore stale-lock reclaim protocol', () => {
         const stale = v2Token({ start: '0' });
         const live = v2Token();
         const earlier = owner === 'live' ? live : owner === 'foreign' ? v2Token({ host: 'foreign' }) : stale;
-        // Gap arrivals fill reap.2 upward; the second claim sits just above them.
         const gapClaims = gap.map((outcome, i) => ({
           outcome,
           slot: `${reclaim}/reap.${i + 2}`,
@@ -116,8 +110,6 @@ describe('FabricStore stale-lock reclaim protocol', () => {
         writeFileSync(`${path}.lock`, stale);
         nodeFs.mkdirSync(reclaim);
         writeFileSync(`${reclaim}/owner`, stale);
-        // Materialize the on-disk boundary left by each crash. The first
-        // reaper uses the legacy directory protocol through owner publication.
         if (first === 'after mkdir' || first === 'after owner write') {
           nodeFs.mkdirSync(`${reclaim}/reap`);
           if (first === 'after owner write') writeFileSync(`${reclaim}/reap/owner`, earlier);
@@ -125,8 +117,6 @@ describe('FabricStore stale-lock reclaim protocol', () => {
           writeFileSync(`${reclaim}/reap`, earlier);
           if (first === 'after link') nodeFs.linkSync(`${reclaim}/reap`, `${reclaim}/.reap.first.tmp`);
         }
-        // A v2 successor first prepares an unpublished reclaim directory;
-        // only its link publishes the next claim in the existing generation.
         if (second === 'after mkdir' || second === 'after owner write') {
           nodeFs.mkdirSync(`${reclaim}.second.tmp`);
           if (second === 'after owner write') writeFileSync(`${reclaim}.second.tmp/owner`, stale);
@@ -137,7 +127,6 @@ describe('FabricStore stale-lock reclaim protocol', () => {
         const entries = nodeFs.readdirSync(reclaim).sort();
         const claim = first === 'after owner write' ? `${reclaim}/reap/owner` : `${reclaim}/reap`;
         const identity = nodeFs.lstatSync(`${reclaim}/reap`);
-        // No live claim may be deleted, nor a generation it holds moved.
         const violations: string[] = [];
         const liveClaims = () =>
           existsSync(reclaim)
@@ -157,8 +146,6 @@ describe('FabricStore stale-lock reclaim protocol', () => {
         mutableFs.linkSync = ((...args: Parameters<typeof originalLink>) => {
           const result = originalLink(...args);
           if (gap.length > 0 && !arrived && String(args[1]) === ourSlot) {
-            // Live reapers that scanned before the second claim existed land
-            // their delayed links in the gaps, all before we revalidate.
             arrived = true;
             for (const claim of gapClaims) writeFileSync(claim.slot, claim.token);
           }
@@ -185,8 +172,6 @@ describe('FabricStore stale-lock reclaim protocol', () => {
                 assert.ok(ms > 0 && ms <= 50);
                 now += ms;
                 sleeps += 1;
-                // Each backing-out gap reaper sees the higher second claim and
-                // backs out by protocol, one per wait so the pending claim shifts.
                 gapClaims.forEach(({ outcome, slot }, i) => {
                   if (outcome === 'backs out' && sleeps > i && existsSync(slot)) originalUnlink(slot);
                 });
@@ -203,7 +188,6 @@ describe('FabricStore stale-lock reclaim protocol', () => {
           } else {
             assert.throws(open, (error: Error) => {
               if (paused.length > 0) {
-                // Paused gap claimants are live reapers mid-protocol, not an operator problem.
                 assert.ok(error.message.includes(`in progress by a live process (${paused[0]?.slot}); retry later`));
                 assert.doesNotMatch(error.message, /remove/);
               } else {
@@ -264,7 +248,6 @@ describe('FabricStore stale-lock reclaim protocol', () => {
       }) as typeof originalLink;
       mutableFs.unlinkSync = ((...args: Parameters<typeof originalUnlink>) => {
         if (!injected && String(args[0]) === ours) {
-          // Reaching unlink proves the preceding token check accepted our claim.
           assert.equal(JSON.parse(readFileSync(ours, 'utf8')).pid, process.pid);
           assert.notEqual(readFileSync(ours, 'utf8'), live);
           injected = true;
@@ -343,7 +326,7 @@ describe('FabricStore stale-lock reclaim protocol', () => {
           try {
             return originalLink(...args);
           } finally {
-            nodeFs.unlinkSync(claim); // The competing claimant departs before the next scan.
+            nodeFs.unlinkSync(claim);
           }
         }
         return originalLink(...args);
@@ -664,7 +647,6 @@ describe('FabricStore stale-lock reclaim protocol', () => {
         assert.deepEqual(store.snapshot(), snapshot);
         assert.equal(store.allocateCanonical(), 'res_2');
         store.close();
-        // A dead reclaim without a lock is harmless now, and reclaimable later.
         writeFileSync(`${path}.lock`, stale);
         store = FabricStore.open(path, { sleep() {} });
         assert.deepEqual(store.conclusions(), ['durable']);
@@ -858,7 +840,6 @@ describe('FabricStore stale-lock reclaim protocol', () => {
             return true;
           },
         );
-        // No unpublished reclaim directory or lock temp is left beside the store.
         assert.deepEqual(nodeFs.readdirSync(dir).sort(), before);
         assert.equal(readFileSync(`${path}.lock`, 'utf8'), stale);
         if (shape === 'regular file at reclaim') assert.equal(readFileSync(reclaim, 'utf8'), stale);
@@ -880,7 +861,6 @@ describe('FabricStore stale-lock reclaim protocol', () => {
     writeFileSync(`${path}.lock`, stale);
     nodeFs.mkdirSync(reclaim);
     writeFileSync(`${reclaim}/owner`, stale);
-    // reap.2 was backed out, leaving a gap below the dead reap.3.
     writeFileSync(`${reclaim}/reap`, stale);
     writeFileSync(`${reclaim}/reap.3`, stale);
     const mutableFs = createRequire(import.meta.url)('node:fs') as typeof nodeFs;
@@ -895,7 +875,6 @@ describe('FabricStore stale-lock reclaim protocol', () => {
       assert.equal(liveHeld, false, 'never claims the next slot over a known live claim');
       const result = originalLink(...args);
       if (links === 1) {
-        // A live reaper that scanned before reap.3 existed lands its delayed link in the gap.
         writeFileSync(gap, live);
         liveHeld = true;
       }
@@ -915,14 +894,12 @@ describe('FabricStore stale-lock reclaim protocol', () => {
           sleeps += 1;
           now += ms;
           if (!liveHeld) return;
-          // Our claim was backed out without touching the live reaper's claim.
           assert.equal(existsSync(ours), false);
           assert.deepEqual(
             nodeFs.readdirSync(reclaim).filter((name) => name.endsWith('.tmp')),
             [],
           );
           assert.equal(readFileSync(gap, 'utf8'), live);
-          // The gap reaper sees the higher reap.3 and backs out by protocol.
           nodeFs.unlinkSync(gap);
           liveHeld = false;
         },
@@ -982,7 +959,6 @@ describe('FabricStore stale-lock reclaim protocol', () => {
       const files = (nodeFs.readdirSync(dir, { recursive: true }) as string[]).filter((name) =>
         nodeFs.statSync(join(dir, name)).isFile(),
       );
-      // Only the stale lock, stale reclaim owner and the live claim remain.
       assert.deepEqual(files.sort(), [
         'fabric.json.lock',
         'fabric.json.lock.reclaim/owner',
@@ -1112,7 +1088,6 @@ describe('FabricStore stale-lock reclaim protocol', () => {
         mutableFs.readFileSync = ((...args: Parameters<typeof originalRead>) => {
           if (String(args[0]) === `/proc/${pid}/stat`) {
             reads += 1;
-            // hidepid can hide a live process with the same errno as a dead one.
             throw Object.assign(new Error('proc entry unavailable'), { code: 'ENOENT' });
           }
           return originalRead(...args);
@@ -1551,7 +1526,6 @@ describe('FabricStore append-only journal', () => {
     let sleeps = 0;
     let first: FabricStore | undefined;
     let second: FabricStore | undefined;
-    // A synchronous injected sleep lets the other contender finish deterministically.
     try {
       second = FabricStore.open(path, {
         sleep(ms) {
@@ -2023,7 +1997,6 @@ describe('FabricStore append-only journal', () => {
         if (!interleaved && String(args[0]) === path) {
           assert.equal((error as NodeJS.ErrnoException).code, 'ENOENT');
           interleaved = true;
-          // The winner creates the journal before the loser's lstat fallback.
           winner = FabricStore.open(path);
           winner.retainConclusion('winner');
         }
@@ -2133,7 +2106,6 @@ describe('FabricStore append-only journal', () => {
       const dir = mkdtempSync(join(tmpdir(), 'weave-store-compaction-failure-'));
       const path = join(dir, 'fabric.json');
       const store = FabricStore.open(path);
-      // Defer maintenance so the invocation start itself crosses the threshold.
       store.putResource(
         {
           canonical_id: 'res_1',
@@ -2254,8 +2226,6 @@ describe('FabricStore append-only journal', () => {
       if (!injected && (target === reclaim || target.startsWith(`${reclaim}.released.`))) {
         injected = true;
         releasedPath = target;
-        // Another contender occupies the live name after release has selected
-        // its removal target, before recursive removal starts walking it.
         if (existsSync(reclaim)) nodeFs.renameSync(reclaim, `${reclaim}.previous`);
         nodeFs.mkdirSync(reclaim);
         writeFileSync(`${reclaim}/owner`, `${process.pid}:successor`);
@@ -2486,8 +2456,6 @@ describe('FabricStore append-only journal', () => {
       let reopened: FabricStore | undefined;
       mutableFs.renameSync = ((...args: Parameters<typeof originalRename>) => {
         if (String(args[0]) === reclaim) {
-          // Defensive fault: the moved directory no longer has the observed owner,
-          // and a third contender has occupied the vacated name.
           originalRename(...args);
           quarantine = String(args[1]);
           writeFileSync(`${quarantine}/owner`, movedOwner);

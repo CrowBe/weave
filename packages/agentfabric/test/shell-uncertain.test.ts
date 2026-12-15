@@ -193,7 +193,6 @@ describe('shell uncertainty after process start', () => {
       if (interruption === 'timeout') f.timing.expire();
       else if (interruption === 'cancelled') handle.requestCancel();
       else if (interruption === 'abort') {
-        // Exercise the signal independently of requestCancel's recorded flag.
         const open = (f.host as unknown as { open: Map<string, { abort: AbortController }> }).open;
         open.get(handle.invocation_id)!.abort.abort();
       } else process.kill(pid, 'SIGKILL');
@@ -357,8 +356,6 @@ describe('shell uncertainty after process start', () => {
       const handle = f.host.invoke(issued, SHELL_RUN.id, inputs);
       if (handle.kind !== 'handle') throw new Error('expected handle');
       f.host.release(issued.action_id);
-      // A synchronous timer fault can occur before the child reaches its first
-      // write, but spawn has already established that execution started.
       const pid = fault === 'reject' ? await pidAt(pidFile) : undefined;
       if (fault === 'reject') fail();
       const result = { outcome: 'uncertain' as const, reason: 'execution_fault' };
@@ -382,7 +379,6 @@ describe('shell uncertainty after process start', () => {
       let snapshots = 0;
       let injected = false;
       if (fault.startsWith('snapshot')) {
-        // Use a throwing iterator, which lies outside snapshotFiles' readdir catch.
         snapshots = 0;
         mutable.readdirSync = ((...args: Parameters<typeof original>) => {
           const entries = original(...args);
@@ -452,7 +448,6 @@ describe('shell uncertainty after process start', () => {
     process.kill(firstPid, 'SIGKILL');
     const firstResult = await first.result;
     assert.equal(f.host.openCount(), 1);
-    // Finish the independent run too, even if an assertion about the killed writer fails.
     process.kill(secondPid, 'SIGTERM');
     const secondResult = await second.result;
     assert.deepEqual(firstResult, { outcome: 'uncertain', reason: 'killed' });

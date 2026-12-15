@@ -1,4 +1,3 @@
-/** Host-only inspection. A failed or incomplete scan is never evidence of no writes. */
 import { createHash } from 'node:crypto';
 import { constants, type BigIntStats } from 'node:fs';
 import { lstat, open, opendir, readlink } from 'node:fs/promises';
@@ -10,7 +9,6 @@ export interface SnapshotLimits {
 }
 const DEFAULT_LIMITS: SnapshotLimits = { max_bytes: 64 * 1024 * 1024, max_entries: 10_000 };
 
-/** Bounded, asynchronous hashing; symlink targets, Git objects and Git logs are never traversed. */
 export async function workspaceSnapshot(root: string, limits: SnapshotLimits = DEFAULT_LIMITS): Promise<string | null> {
   let bytes = 0;
   let entries = 0;
@@ -20,10 +18,7 @@ export async function workspaceSnapshot(root: string, limits: SnapshotLimits = D
     hash.update(':');
     hash.update(value);
   };
-  // Portable comparison state: directory size and inode bookkeeping can change
-  // after remounts or writes to excluded Git objects/logs.
   const metadata = (stat: BigIntStats): string => [stat.mode, ...(stat.isDirectory() ? [] : [stat.size])].join(':');
-  // Transient identity/timestamps detect races within this scan, never across scans.
   const inspection = (stat: BigIntStats): string =>
     [metadata(stat), stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs].join(':');
   const countBytes = (size: number): void => {
@@ -33,7 +28,6 @@ export async function workspaceSnapshot(root: string, limits: SnapshotLimits = D
   const walk = async (path: string, relative: string): Promise<void> => {
     if (++entries > limits.max_entries) throw new Error('snapshot entry limit');
     const stat = await lstat(path, { bigint: true });
-    // A gitdir file points outside this traversal, so equality cannot cover Git state.
     if (relative.endsWith('/.git') && stat.isFile()) throw new Error('gitdir indirection');
     const git = relative.endsWith('/.git') && stat.isDirectory();
     field(relative);
@@ -54,7 +48,6 @@ export async function workspaceSnapshot(root: string, limits: SnapshotLimits = D
       const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
       try {
         if (inspection(await file.stat({ bigint: true })) !== inspection(stat)) throw new Error('file changed');
-        // A per-file digest preserves framing without buffering file content.
         const content = createHash('sha256');
         const buffer = Buffer.alloc(64 * 1024);
         let size = 0;

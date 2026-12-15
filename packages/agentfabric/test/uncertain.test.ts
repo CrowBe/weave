@@ -660,7 +660,6 @@ describe('uncertain invocation contract', () => {
             const blocked = host.invoke(grant, write.id, { target: f.target });
             assert.equal(blocked.kind, 'rejected');
             if (blocked.kind === 'rejected') assert.match(blocked.reason, /reconcil/);
-            // The barrier is by operation, so unrelated work remains available.
             host.installAdmitted(pure, () => succeeded);
             const independentGrant = host.authority.issue({
               action_id: `pure-${restart}`,
@@ -733,7 +732,6 @@ describe('uncertain invocation contract', () => {
         reconcile(f.host, absent, first);
         assert.equal(f.host.coordinator.held().length, 1);
         assert.equal(f.invoke('still-blocked', f.grant('still-blocked')).kind, 'rejected');
-        // A restart after resolving just one owner must retain the other hold.
         f.reopen();
         assert.equal(f.host.coordinator.held().length, 1);
         reconcile(f.host, absent, first === 'inv' ? 'orphan' : 'inv');
@@ -764,7 +762,6 @@ describe('uncertain invocation contract', () => {
         assert.equal(replay.kind, 'handle');
         if (replay.kind === 'handle') assert.equal((await replay.result).outcome, 'uncertain');
       }
-      // Independent operations remain usable while the missing contract is unresolved.
       host.installAdmitted(pure, () => succeeded);
       const grant = host.authority.issue({
         action_id: 'pure',
@@ -908,7 +905,6 @@ describe('uncertain invocation contract', () => {
     f.reopen(false);
     assert.equal(f.host.coordinator.held().length, 1);
     assert.equal(lookupStatus(f.host, 'inv', f.originalGrant), 'unresolved');
-    // Install only after verifying that restoration does not depend on it.
     f.host.installAdmitted(write, () => {
       throw new Error('must not run');
     });

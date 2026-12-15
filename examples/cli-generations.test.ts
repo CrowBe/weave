@@ -171,7 +171,6 @@ it('refuses live-group releases unless forced with evidence', async () => {
       stdin: '',
     });
     assert.equal(invocation.kind, 'handle');
-    // Simulate the durable start of an orphan without creating a real orphan.
     const started = store.getInvocation('shell-cli:0')!;
     store.persistInvocationStart({
       ...started,
@@ -261,7 +260,6 @@ it('exits nonzero when a requested resolution conflicts with startup reconciliat
       stdin: '',
     });
     assert.equal(invocation.kind, 'handle');
-    // Simulate the durable start of an orphan without creating a real orphan.
     const started = store.getInvocation('shell-cli:0')!;
     store.persistInvocationStart({
       ...started,

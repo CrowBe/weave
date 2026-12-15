@@ -33,14 +33,12 @@ async function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'weave-cli-rerun-'));
   const workspace = join(dir, 'workspace');
   mkdirSync(workspace);
-  // Outside the workspace: installing it does not change the workspace snapshot.
   const tool = join(dir, 'tool');
   const path = join(dir, 'fabric.jsonl');
   const authority = createGrantAuthority();
   const shell = {
     env: { lookup: () => undefined },
     clock: { now: () => 1000 },
-    // Timeouts never fire; only an abort ends a sleep.
     timer: {
       sleep: (_ms: number, signal?: AbortSignal) =>
         new Promise<void>((_resolve, reject) => {
@@ -49,7 +47,6 @@ async function fixture(t: TestContext) {
         }),
     },
   };
-  /** Weft records from every host this fixture opens, as one trace. */
   const records: WeftRecordShape[] = [];
   const weft = { trace_id: 'run-1', emitter_id: 'fab', emit: (record: WeftRecordShape) => void records.push(record) };
   const open = () =>
@@ -85,7 +82,6 @@ async function fixture(t: TestContext) {
       process_effects: ['process.spawn', `fs.write:${cwd_ref}`],
       issued_at: 0,
     });
-  /** Reopen as after a crash. A gate holds construction's recovery check open. */
   const reopen = async (gate?: Promise<void>) => {
     store.close();
     if (gate) {
@@ -103,7 +99,6 @@ async function fixture(t: TestContext) {
     if (!gate) await host.cliRecoveryReady;
   };
   const install = () => writeFileSync(tool, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-  /** A durable stopped run with no reconciliation: its tool is missing, so it never spawns a process. */
   const stopped = async (id: string) => {
     const first = grant(id);
     const handle = await host.invokeCliGeneration(first, request());
@@ -118,7 +113,6 @@ async function fixture(t: TestContext) {
     install();
     return { grant: first, before, spawns: spawn.mock.callCount() };
   };
-  /** Run an accepted handle to completion. */
   const finish = async (result: Awaited<ReturnType<AgentFabricHost['invokeCliGeneration']>>) => {
     assert.equal(result.kind, 'handle', JSON.stringify(result));
     if (result.kind !== 'handle') throw new Error('expected a handle');
@@ -187,7 +181,6 @@ describe('CLI generation re-run of a stopped record (WV-040)', () => {
 
   it('gives each attempt distinct Weft record ids, linked to its own selection, in one host and after reopen', async (t) => {
     const check = async (id: string, reopen: boolean) => {
-      // A fresh fixture each time: the first stopped run needs its tool missing.
       const f = await fixture(t);
       const from = f.records.length;
       await f.stopped(id);
@@ -204,7 +197,6 @@ describe('CLI generation re-run of a stopped record (WV-040)', () => {
           ['capability.invoked', 'succeeded'],
         ],
       );
-      // Weft identifies a record by (trace_id, record_id): a repeat would be refused as a conflict on import.
       assert.equal(new Set(own.map((r) => r.record_id)).size, own.length, JSON.stringify(own.map((r) => r.record_id)));
       for (const at of [0, 2]) {
         const selected = own[at]!;
@@ -316,7 +308,6 @@ describe('CLI generation re-run of a stopped record (WV-040)', () => {
     const handle = await f.host.invokeCliGeneration(second, f.request());
     assert.equal(handle.kind, 'handle');
     if (handle.kind !== 'handle') return;
-    // Stop the second attempt too, so later reuse reaches the re-run path again.
     f.host.requestCancel(id);
     assert.deepEqual(await f.finish(handle), { outcome: 'failed', failure: 'cancelled' });
     assert.equal(consume.mock.calls.filter((call) => call.arguments[0] === second).length, 1);
@@ -378,7 +369,6 @@ describe('CLI generation re-run of a stopped record (WV-040)', () => {
     assert.equal(f.host.invocations.length, invocations);
     assert.equal(f.host.coordinator.held().length, 0, 'the fresh reservation is released');
     assert.equal(f.host.openCount(), 0);
-    // Documented fail-closed choice: consumption precedes the durable reconciliation.
     assert.equal(f.authority.markInvoked(fresh), false);
     await f.reopen();
     assert.deepEqual(f.store.getInvocation(id), before);
@@ -405,7 +395,6 @@ describe('CLI generation re-run of a stopped record (WV-040)', () => {
       assert.equal(f.spawn.mock.callCount(), spawns);
       assert.equal(f.host.coordinator.held().length, 0);
       assert.equal(f.authority.markInvoked(fresh), false, 'consumed after the gates, as in #297');
-      // The retained cancellation is not inherited by a later re-run.
       assert.equal((await f.finish(await f.host.invokeCliGeneration(f.grant(id), f.request()))).outcome, 'succeeded');
       assert.equal(f.store.getInvocation(id)?.cancel_requested, false);
     });
@@ -567,7 +556,6 @@ describe('CLI generation re-run of a stopped record (WV-040)', () => {
         f.host.listUncertainCliGenerations().map((entry) => entry.invocation_id),
         [id],
       );
-      // An uncertain fresh attempt keeps its hold and replays; it is never auto-reconciled.
       const replay = await f.host.invokeCliGeneration(f.grant(id), f.request());
       assert.equal(replay.kind, 'handle');
       if (replay.kind === 'handle') assert.equal((await replay.result).outcome, 'uncertain');

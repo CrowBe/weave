@@ -3,12 +3,6 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { costed, validate, type Context } from '@weave/gauge';
 
-/**
- * G5 evaluation cost: every line says whether it was measured, estimated or is
- * unknown, an unknown line is never zero, and a comparison cannot be weighed
- * against cost (the path to promotion) while either side's cost is unknown.
- */
-
 type Rec = Record<string, unknown>;
 interface Fixtures {
   readonly context: Context;
@@ -73,15 +67,12 @@ test('a measured zero is valid and distinct from unknown', () => {
 });
 
 test("the cost trial count must match the bound result's sample count", () => {
-  // res-cand has 120 samples per measure: 130 trials of which 10 failed.
   assert.equal(reason(validate(candCost, context)), 'ok');
   assert.equal(reason(validate({ ...candCost, failed_trials: 0 }, context)), 'trial_count');
   assert.equal(reason(validate({ ...candCost, trials: 140 }, context)), 'trial_count');
   assert.equal(reason(validate({ ...candCost, trials: 120 }, context)), 'trial_count');
   assert.equal(reason(validate({ ...candCost, trials: 120, failed_trials: 0 }, context)), 'ok');
-  // A replay leaves completion unmeasured; its sample count is that of the measures it has.
   assert.equal(reason(validate({ ...candCost, result: 'res-replay' }, context)), 'ok');
-  // A mismatch fails closed with its reason, never a throw, whatever the counts.
   for (const [trials, failed] of [
     [0, 0],
     [1, 0],
@@ -112,7 +103,6 @@ test('a comparison weighed against cost needs a known cost for both results', ()
     reason(costed(better, [{ ...baseCost, trial: unknownLine, total: unknownLine }, candCost], context)),
     'cost_unknown',
   );
-  // A missing cost is an unknown cost.
   assert.equal(reason(costed(better, [baseCost], context)), 'cost_unknown');
   assert.equal(reason(costed(better, [], context)), 'cost_unknown');
 });
@@ -122,7 +112,6 @@ test('costed fails closed on what it cannot bind', () => {
   assert.equal(reason(costed(candCost, [baseCost, candCost], context)), 'envelope');
   assert.equal(reason(costed({ ...better, verdict: 'candidate_worse' }, [baseCost, candCost], context)), 'verdict');
   assert.equal(reason(costed(better, [baseCost, { ...candCost, total: measured(1) }], context)), 'cost');
-  // Two costs for one result are ambiguous, and a cost for another result is not this comparison's.
   assert.equal(
     reason(costed(better, [baseCost, candCost, { ...candCost, cost: 'cost-res-cand-2' }], context)),
     'binding',

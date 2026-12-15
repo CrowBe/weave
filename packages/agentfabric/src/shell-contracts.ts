@@ -1,7 +1,3 @@
-/**
- * shell.run@1 and the repo commands derived from it.
- * Repo argv is not part of the contract input. The host supplies it from config.
- */
 import type { CapabilityContract, EffectSelector, ProcessEffectSelector } from '@weave/agentsop';
 import { SHELL_FAILURES } from './shell.js';
 

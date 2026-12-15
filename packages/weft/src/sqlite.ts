@@ -1,4 +1,3 @@
-/** Optional local inspection store. Never a journal, scheduler or authority store. */
 import { DatabaseSync } from 'node:sqlite';
 import { scheduler } from 'node:timers/promises';
 import { hasCredential } from './credential.js';
@@ -44,7 +43,6 @@ const subtypes: Readonly<Record<string, string>> = {
   error: 'errors',
   budget: 'budget_events',
 };
-// Column order is part of schema v1. Nested fields remain in the canonical record.
 const details = {
   decisions: {
     site: 'TEXT',
@@ -112,7 +110,6 @@ export interface TraceStore extends TraceImportPort {
   close(): { readonly ok: true } | Failure;
 }
 
-/** All persistence is behind this explicit entry point; no database opens on import. */
 export function openTraceStore(
   path: string,
   options: TraceStoreOptions,
@@ -120,7 +117,6 @@ export function openTraceStore(
   let db: DatabaseSync | undefined;
   try {
     if (typeof options?.redact !== 'function' || typeof options?.redactTrace !== 'function') return fail('config');
-    // Capture the functions once; changing options later cannot change a batch's boundary.
     const { redact, redactTrace } = options;
     db = new DatabaseSync(path);
     const database = db;
@@ -133,7 +129,6 @@ export function openTraceStore(
     if (version === 0) {
       database.exec('BEGIN IMMEDIATE');
       try {
-        // Another opener may have initialized the schema before we acquired the lock.
         const lockedVersion = database.prepare('PRAGMA user_version').get()!['user_version'];
         if (lockedVersion !== 0 && lockedVersion !== 1) {
           database.exec('ROLLBACK');
@@ -147,7 +142,6 @@ export function openTraceStore(
         throw error;
       }
     }
-    // Unknown or incomplete schemas fail before accepting work.
     for (const table of ['runs', 'threads', 'spans', ...tables])
       database.prepare(`SELECT * FROM ${table} LIMIT 0`).all();
     let active = false;
@@ -156,13 +150,11 @@ export function openTraceStore(
       const input = structuredClone(raw) as TraceRecord | WeftRecord;
       let line: string;
       if (input?.schema === 'weave.trace@1') {
-        // Validate original JSONL as well as the redacted snapshot.
         if (!validateTrace(input)) throw new Error('input');
         line = serializeTrace(input, (r) => structuredClone(redactTrace(r)));
       } else {
         const validated = JSON.parse(serializeRecord(input as WeftRecord, redact)) as WeftRecord;
         const compare = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
-        // W6 omits optional null fields, but candidate weights are required nullable values.
         const fields = Object.fromEntries(Object.entries(validated.fields).filter(([, value]) => value !== null));
         line = serializeRecord(
           {
@@ -250,7 +242,6 @@ export function openTraceStore(
             }
             inserted++;
           }
-          // Yield to pending abort handlers and other importer calls, retaining the lock.
           await scheduler.yield();
         }
         if (signal?.aborted) return fail('cancelled');
@@ -267,9 +258,7 @@ export function openTraceStore(
             closed = true;
             try {
               database.close();
-            } catch {
-              /* Fail closed after rollback failure. */
-            }
+            } catch {}
           }
         }
         active = false;
@@ -327,9 +316,7 @@ export function openTraceStore(
   } catch (error) {
     try {
       db?.close();
-    } catch {
-      /* Opening failed; do not expose SQLite messages. */
-    }
+    } catch {}
     return storageFailure(error);
   }
 }

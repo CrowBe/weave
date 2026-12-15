@@ -1,12 +1,3 @@
-/**
- * Validator for Gauge's evaluation records (GAUGE-CONTRACT.md). It returns the
- * first applicable rejection reason in the contract's order, and recomputes
- * every constraint status and verdict instead of trusting the record's claim.
- *
- * A record that binds a criteria set, case set or result is checked against
- * the bound record from `context`. That bound record must itself validate:
- * an unknown or malformed one is a `binding` failure, never a crash.
- */
 import { KIND_FIELDS, isCode, isCount, isDigest, isId, isKind, isMetric, isRatio } from '@weave/weft';
 import { recordDigest } from './digest.js';
 import { difference } from './stats.js';
@@ -61,12 +52,9 @@ const evidenceShaped = (x: unknown, min: number, max: number): x is readonly Obj
   x.every((e) => oneOf(e.source, ...EVIDENCE_SOURCES) && typeof e.ref === 'string') &&
   unique(x, evidenceKey);
 
-/** Weft kinds a replay cannot measure: it never takes the actions they report. */
 export const OUTCOME_KINDS: ReadonlySet<string> = new Set(['outcome', 'capability.invoked', 'action.transition']);
-/** A measure sourced from an outcome kind, which a replay leaves unmeasured. */
 export const unmeasuredInReplay = (d: { readonly source: MeasureSource }): boolean =>
   'weft_kind' in d.source && OUTCOME_KINDS.has(d.source.weft_kind);
-/** Recomputation tolerance for deltas. */
 const EPSILON = 1e-9;
 
 export function validate(value: unknown, context: Context): Verdict {
@@ -97,8 +85,6 @@ export function validate(value: unknown, context: Context): Verdict {
   }
 }
 
-// gauge.criteria@1
-
 const AGGREGATES = ['rate', 'mean', 'sum', 'p95'];
 
 const sourceShaped = (s: unknown): boolean =>
@@ -106,7 +92,6 @@ const sourceShaped = (s: unknown): boolean =>
   ((hasExactly(s, ['weft_kind', 'field']) && isCode(s.weft_kind) && isCode(s.field)) ||
     (hasExactly(s, ['evidence']) && oneOf(s.evidence, 'check', 'held_out_report')));
 
-/** A Weft source names a v1 kind and one of its fields. */
 const sourceKnown = (s: Obj): boolean =>
   !Object.hasOwn(s, 'weft_kind') || (isKind(s.weft_kind) && KIND_FIELDS[s.weft_kind].includes(s.field as string));
 
@@ -170,8 +155,6 @@ function validateCriteria(r: Obj): Verdict {
   return OK;
 }
 
-// gauge.caseset@1
-
 function validateCaseSet(r: Obj): Verdict {
   if (!hasExactly(r, ['schema', 'caseset', 'workload', 'governed_by', 'splits'])) return reject('envelope');
   if (typeof r.caseset !== 'string' || typeof r.workload !== 'string' || !isGovernance(r.governed_by))
@@ -189,12 +172,9 @@ function validateCaseSet(r: Obj): Verdict {
 
   if (!isRev(r.caseset) || !isId(r.workload) || !isId((r.governed_by as Obj).ref)) return reject('ref');
   if (!splits.every((s) => isDigest(s.digest))) return reject('ref');
-  // A holdout that is the tune split is visible to whoever tunes.
   if (splits.length === 2 && splits[0]!.digest === splits[1]!.digest) return reject('holdout');
   return OK;
 }
-
-// gauge.revision@1
 
 const REVISION_KEYS = [
   'schema',
@@ -208,11 +188,9 @@ const REVISION_KEYS = [
 ];
 type SetKind = Revision['record'];
 
-/** An own entry of a context table, or undefined. A missing table holds nothing. */
 const entryOf = (table: unknown, key: string): unknown =>
   isObject(table) && Object.hasOwn(table, key) ? table[key] : undefined;
 
-/** A revision number a chain can hold: a positive integer without leading zeros. */
 function revisionNumber(rev: string): number | null {
   const m = /@([1-9][0-9]*)$/.exec(rev);
   return m === null ? null : Number(m[1]);
@@ -243,10 +221,6 @@ function revisionShape(r: Obj): Verdict {
   return OK;
 }
 
-/**
- * A criteria set (@1 or info-only @2) or case set filed under its own name that
- * validates. Recording is checked separately.
- */
 function governedSet(context: Context, kind: SetKind, name: string): CriteriaSet | InfoCriteriaSet | CaseSet | null {
   const set = entryOf(kind === 'criteria' ? context.criteria : context.casesets, name);
   if (!isObject(set)) return null;
@@ -260,7 +234,6 @@ function governedSet(context: Context, kind: SetKind, name: string): CriteriaSet
   return filed ? (set as unknown as CriteriaSet | InfoCriteriaSet | CaseSet) : null;
 }
 
-/** One link binds: its set is known with this digest, and it names the revision before it. */
 function linkBinds(r: Revision, context: Context): boolean {
   const set = governedSet(context, r.record, r.revision);
   const n = revisionNumber(r.revision);
@@ -272,7 +245,6 @@ function linkBinds(r: Revision, context: Context): boolean {
   );
 }
 
-/** Only the governor of the superseded set (for @1, of the set itself) issues a link, with evidence for a change. */
 function linkGoverned(r: Revision, context: Context): boolean {
   const governor = governedSet(context, r.record, r.supersedes ?? r.revision)!.governed_by;
   return (
@@ -282,13 +254,6 @@ function linkGoverned(r: Revision, context: Context): boolean {
   );
 }
 
-/**
- * Whether another revision in `context` cites the approval this link was issued
- * by. An approval is a single-use grant: it issues exactly one revision, so two
- * distinct revisions citing it both fail, whatever order they arrived in. The
- * identical revision (same canonical digest) is the link itself, so replaying it
- * passes. A policy is a standing authority and is never spent.
- */
 function approvalReused(r: Revision, context: Context): boolean {
   if (r.issued_by.kind !== 'approval' || !isObject(context.revisions)) return false;
   const own = recordDigest(r);
@@ -303,12 +268,6 @@ function approvalReused(r: Revision, context: Context): boolean {
   );
 }
 
-/**
- * Whether a revision in `context` records this set: every link back to @1
- * validates. Walked iteratively, so a long chain cannot exhaust the stack.
- * `spent: false` checks the chain's structure and governors only, so a
- * revision can report a reused approval as such rather than as `binding`.
- */
 function recorded(context: Context, kind: SetKind, name: string, spent = true): boolean {
   let rev: string | null = name;
   while (rev !== null) {
@@ -342,9 +301,6 @@ function validateRevision(r: Obj, context: Context): Verdict {
   return OK;
 }
 
-// gauge.result@1
-
-/** A result's measure entries, as a result or a preference entry carries them. */
 const measureEntriesShaped = (x: unknown): x is readonly Obj[] =>
   objects(x, 0, 32, ['measure', 'value', 'n', 'interval']) &&
   x.every(
@@ -370,21 +326,18 @@ const RESULT_KEYS = [
   'verdict',
 ];
 
-/** A criteria set is known only while a governed revision records it. Only @1 sets may be weighed. */
 export function boundCriteria(context: Context, name: unknown): CriteriaSet | null {
   if (typeof name !== 'string') return null;
   const set = governedSet(context, 'criteria', name);
   return set?.schema === 'gauge.criteria@1' && recorded(context, 'criteria', name) ? set : null;
 }
 
-/** A recorded info-only criteria set. */
 export function boundInfoCriteria(context: Context, name: unknown): InfoCriteriaSet | null {
   if (typeof name !== 'string') return null;
   const set = governedSet(context, 'criteria', name);
   return set?.schema === 'gauge.criteria@2' && recorded(context, 'criteria', name) ? set : null;
 }
 
-/** Whether `id` names a valid info-only result in `context`: one nothing may weigh. */
 export function isInfoResult(context: Context, id: unknown): boolean {
   if (typeof id !== 'string') return false;
   const result = entryOf(context.results, id);
@@ -396,7 +349,6 @@ export function isInfoResult(context: Context, id: unknown): boolean {
   );
 }
 
-/** A case set is known only while a governed revision records it. */
 export function boundCaseSet(context: Context, name: unknown): CaseSet | null {
   if (typeof name !== 'string') return null;
   const set = governedSet(context, 'caseset', name);
@@ -417,7 +369,6 @@ export function boundResult(context: Context, id: unknown): EvaluationResult | n
   return result as unknown as EvaluationResult;
 }
 
-/** Entries match the criteria set one-to-one by name. */
 function matchesOneToOne(entries: readonly Obj[], key: string, names: readonly string[]): boolean {
   const seen = new Set(entries.map((e) => e[key]));
   return seen.size === entries.length && entries.length === names.length && names.every((n) => seen.has(n));
@@ -441,7 +392,6 @@ export function resultVerdict(statuses: readonly ConstraintStatus[]): ResultVerd
 }
 
 function validateResult(r: Obj, context: Context): Verdict {
-  // 1. envelope
   if (!hasExactly(r, RESULT_KEYS)) return reject('envelope');
   const subject = r.subject;
   if (
@@ -474,16 +424,13 @@ function validateResult(r: Obj, context: Context): Verdict {
     return reject('envelope');
   }
 
-  // 2. ref
   if (!isId(r.result) || !isId(subject.ref) || !isRev(r.criteria) || !isRev(r.caseset) || !isDigest(r.caseset_digest)) {
     return reject('ref');
   }
   if (!r.evidence.every((e) => isId(e.ref))) return reject('ref');
 
-  // 3. info_only: a bar cannot be judged on measures that are never weighed.
   if (boundInfoCriteria(context, r.criteria) !== null) return reject('info_only');
 
-  // 4. binding
   const criteria = boundCriteria(context, r.criteria);
   const caseset = boundCaseSet(context, r.caseset);
   if (criteria === null || caseset === null || criteria.workload !== caseset.workload) return reject('binding');
@@ -506,7 +453,6 @@ function validateResult(r: Obj, context: Context): Verdict {
   )
     return reject('binding');
 
-  // 5. governance
   if (
     subject.kind === 'policy' &&
     [criteria.governed_by, caseset.governed_by].some((g) => g.kind === 'policy' && g.ref === subject.ref)
@@ -514,13 +460,11 @@ function validateResult(r: Obj, context: Context): Verdict {
     return reject('governance');
   }
 
-  // 6. holdout
   if (r.split === 'holdout' && !r.evidence.every((e) => e.source === 'held_out_report')) return reject('holdout');
 
   const entries = new Map((measures as unknown as EvaluationResult['measures']).map((e) => [e.measure, e] as const));
   const entry = (name: string) => entries.get(name)!;
 
-  // 7. mode
   if (r.mode === 'replay') {
     for (const d of criteria.measures) {
       if ('weft_kind' in d.source && OUTCOME_KINDS.has(d.source.weft_kind) && entry(d.measure).n !== 0)
@@ -528,7 +472,6 @@ function validateResult(r: Obj, context: Context): Verdict {
     }
   }
 
-  // 8. measure
   for (const d of criteria.measures) {
     const { value, n, interval } = entry(d.measure);
     if ((n === 0) !== (value === null)) return reject('measure');
@@ -540,25 +483,19 @@ function validateResult(r: Obj, context: Context): Verdict {
     if (d.aggregate === 'rate' && [value, ...(interval ?? [])].some((x) => x < 0 || x > 1)) return reject('measure');
   }
 
-  // 9. constraint
   const statuses = criteria.constraints.map((c) => constraintStatus(c, entry(c.measure), criteria.method.min_samples));
   const claimed = new Map(constraints.map((c) => [c.constraint, c.status]));
   if (!criteria.constraints.every((c, i) => claimed.get(c.constraint) === statuses[i])) return reject('constraint');
 
-  // 10. verdict
   if (r.verdict !== resultVerdict(statuses)) return reject('verdict');
   return OK;
 }
 
-// gauge.criteria@2 and gauge.result@2: info-only
-
 const INFO_AGGREGATES = [...AGGREGATES, 'p50_floor', 'p90_floor', 'ece10', 'auc'];
-/** Info aggregates whose value is a proportion. */
 const UNIT_AGGREGATES: ReadonlySet<string> = new Set(['rate', 'ece10', 'auc']);
 const inUnit = (x: number): boolean => x >= 0 && x <= 1;
 
 function validateInfoCriteria(r: Obj): Verdict {
-  // 1. envelope: no method and no constraints, since nothing here is weighed or gated.
   if (!hasExactly(r, ['schema', 'criteria', 'workload', 'governed_by', 'measures'])) return reject('envelope');
   if (typeof r.criteria !== 'string' || typeof r.workload !== 'string' || !isGovernance(r.governed_by))
     return reject('envelope');
@@ -576,10 +513,8 @@ function validateInfoCriteria(r: Obj): Verdict {
     return reject('envelope');
   }
 
-  // 2. ref
   if (!isRev(r.criteria) || !isId(r.workload) || !isId((r.governed_by as Obj).ref)) return reject('ref');
 
-  // 9. measure
   if (!measures.every((d) => sourceKnown(d.source as Obj))) return reject('measure');
   if (!unique(measures, (d) => d.measure as string)) return reject('measure');
   if (
@@ -605,7 +540,6 @@ const INFO_RESULT_KEYS = [
 ];
 
 function validateInfoResult(r: Obj, context: Context): Verdict {
-  // 1. envelope: an info-only measure carries no interval.
   if (!hasExactly(r, INFO_RESULT_KEYS)) return reject('envelope');
   const subject = r.subject;
   if (
@@ -636,13 +570,11 @@ function validateInfoResult(r: Obj, context: Context): Verdict {
     return reject('envelope');
   }
 
-  // 2. ref
   if (!isId(r.result) || !isId(subject.ref) || !isRev(r.criteria) || !isRev(r.caseset) || !isDigest(r.caseset_digest)) {
     return reject('ref');
   }
   if (!r.evidence.every((e) => isId(e.ref))) return reject('ref');
 
-  // 4. binding
   const criteria = boundInfoCriteria(context, r.criteria);
   const caseset = boundCaseSet(context, r.caseset);
   if (criteria === null || caseset === null || criteria.workload !== caseset.workload) return reject('binding');
@@ -657,7 +589,6 @@ function validateInfoResult(r: Obj, context: Context): Verdict {
   )
     return reject('binding');
 
-  // 5. governance
   if (
     subject.kind === 'policy' &&
     [criteria.governed_by, caseset.governed_by].some((g) => g.kind === 'policy' && g.ref === subject.ref)
@@ -665,31 +596,24 @@ function validateInfoResult(r: Obj, context: Context): Verdict {
     return reject('governance');
   }
 
-  // 7. holdout
   if (r.split === 'holdout' && !r.evidence.every((e) => e.source === 'held_out_report')) return reject('holdout');
 
   const entries = new Map((measures as unknown as InfoResult['measures']).map((e) => [e.measure, e] as const));
 
-  // 8. mode
   if (r.mode === 'replay' && criteria.measures.some((d) => unmeasuredInReplay(d) && entries.get(d.measure)!.n !== 0)) {
     return reject('mode');
   }
 
-  // 9. measure: an empty measure has its declared empty value, a measured one a number.
   for (const d of criteria.measures) {
     const { value, n } = entries.get(d.measure)!;
     if (n === 0 ? value !== d.empty : value === null) return reject('measure');
     if (value !== null && UNIT_AGGREGATES.has(d.aggregate) && !inUnit(value)) return reject('measure');
   }
 
-  // 11. verdict: no bar is declared, so none is met.
   if (r.verdict !== 'info_only') return reject('verdict');
   return OK;
 }
 
-// gauge.comparison@1
-
-/** Two results answer the same question: criteria set, case set, split, mode and subject kind. */
 export const sameQuestion = (a: EvaluationResult, b: EvaluationResult): boolean =>
   a.criteria === b.criteria &&
   a.caseset === b.caseset &&
@@ -698,7 +622,6 @@ export const sameQuestion = (a: EvaluationResult, b: EvaluationResult): boolean 
   a.subject.kind === b.subject.kind;
 
 function validateComparison(r: Obj, context: Context): Verdict {
-  // 1. envelope
   if (!hasExactly(r, ['schema', 'comparison', 'experiment', 'baseline', 'candidate', 'deltas', 'verdict'])) {
     return reject('envelope');
   }
@@ -722,7 +645,6 @@ function validateComparison(r: Obj, context: Context): Verdict {
     return reject('envelope');
   }
 
-  // 2. ref
   if (
     !isId(r.comparison) ||
     !(r.experiment === null || isId(r.experiment)) ||
@@ -732,16 +654,13 @@ function validateComparison(r: Obj, context: Context): Verdict {
     return reject('ref');
   }
 
-  // 3. info_only: an info-only measure is never compared.
   if (isInfoResult(context, r.baseline) || isInfoResult(context, r.candidate)) return reject('info_only');
 
-  // 4. binding
   if (r.baseline === r.candidate) return reject('binding');
   const baseline = boundResult(context, r.baseline);
   const candidate = boundResult(context, r.candidate);
   if (baseline === null || candidate === null) return reject('binding');
   if (!sameQuestion(baseline, candidate) || baseline.subject.ref === candidate.subject.ref) return reject('binding');
-  // A bound result validated, so its criteria set is known and valid.
   const criteria = boundCriteria(context, baseline.criteria)!;
   if (
     !matchesOneToOne(
@@ -752,7 +671,6 @@ function validateComparison(r: Obj, context: Context): Verdict {
   )
     return reject('binding');
 
-  // 8. measure
   const measureOf = (result: EvaluationResult, name: string) => result.measures.find((e) => e.measure === name)!;
   const byName = new Map(
     (deltas as unknown as { measure: string; delta: number | null; interval: Interval | null }[]).map(
@@ -781,16 +699,13 @@ function validateComparison(r: Obj, context: Context): Verdict {
     recomputed.set(d.measure, { delta: cand.value - base.value, interval: expected });
   }
 
-  // 10. verdict
   const expected = comparisonVerdict(baseline, candidate, criteria, recomputed);
   if (r.verdict !== expected) return reject('verdict');
   return OK;
 }
 
-/** An interval with width. A zero-width one (one sample, or all-equal samples) says nothing about spread. */
 const hasWidth = (interval: Interval | null): boolean => interval !== null && interval[0] < interval[1];
 
-/** A replay leaves outcome measures unmeasured, so those are skipped; no other measure may go unmeasured. */
 const unmeasuredByDesign = (mode: EvaluationResult['mode'], d: CriteriaSet['measures'][number]): boolean =>
   mode === 'replay' && 'weft_kind' in d.source && OUTCOME_KINDS.has(d.source.weft_kind);
 
@@ -804,7 +719,6 @@ export function comparisonVerdict(
     const { delta, interval } = deltas.get(d.measure)!;
     return delta === null || interval === null ? [] : [{ d, lo: interval[0], hi: interval[1] }];
   });
-  // min_samples applies to every compared measure, constrained or not, and every interval needs width.
   const evidenced = measured.every(
     ({ d, lo, hi }) =>
       lo < hi &&
@@ -813,7 +727,6 @@ export function comparisonVerdict(
         return e.n >= criteria.method.min_samples && hasWidth(e.interval);
       }),
   );
-  // A measure with no samples on either side is unweighed, so there is no verdict, outside the replay exemption.
   const unweighed = criteria.measures.some(
     (d) =>
       !unmeasuredByDesign(baseline.mode, d) &&
@@ -839,8 +752,6 @@ export function comparisonVerdict(
   return better ? 'candidate_better' : 'no_difference';
 }
 
-// gauge.attribution@1
-
 const SIGNALS: Readonly<Record<string, readonly string[]>> = {
   capability_gap: ['no_contract_matched'],
   implementation: ['contract_tests_failed', 'effect_violation', 'implementation_failed'],
@@ -849,7 +760,6 @@ const SIGNALS: Readonly<Record<string, readonly string[]>> = {
 };
 
 function validateAttribution(r: Obj, context: Context): Verdict {
-  // 1. envelope
   if (
     !hasExactly(r, ['schema', 'attribution', 'result', 'case', 'category', 'basis', 'signal', 'confidence', 'evidence'])
   ) {
@@ -868,21 +778,16 @@ function validateAttribution(r: Obj, context: Context): Verdict {
     return reject('envelope');
   }
 
-  // 2. ref
   if (!isId(r.attribution) || !isId(r.result) || !isId(r.case) || !r.evidence.every((e) => isId(e.ref)))
     return reject('ref');
 
-  // 3. info_only: an info-only result passes and misses no bar, so no case of it failed one.
   if (isInfoResult(context, r.result)) return reject('info_only');
 
-  // 4. binding
   const result = boundResult(context, r.result);
   if (result === null) return reject('binding');
 
-  // 6. holdout: attributing a held-out case would reveal which one failed.
   if (result.split !== 'tune') return reject('holdout');
 
-  // 11. attribution
   const hasEvidence = r.evidence.length > 0;
   switch (r.basis) {
     case 'deterministic':
@@ -899,8 +804,6 @@ function validateAttribution(r: Obj, context: Context): Verdict {
   }
 }
 
-// gauge.cost@1
-
 const COST_LINES = ['trial', 'evaluation', 'review'] as const;
 
 const isCostLine = (x: unknown): boolean =>
@@ -909,14 +812,12 @@ const isCostLine = (x: unknown): boolean =>
   oneOf(x.basis, 'measured', 'estimated', 'unknown') &&
   (x.micros === null || isMetric(x.micros));
 
-/** A total is unknown if any line is, else estimated if any line is, else measured. */
 function totalBasis(lines: readonly CostLine[]): CostLine['basis'] {
   if (lines.some((l) => l.basis === 'unknown')) return 'unknown';
   return lines.some((l) => l.basis === 'estimated') ? 'estimated' : 'measured';
 }
 
 function validateCost(r: Obj, context: Context): Verdict {
-  // 1. envelope: every line is required, so none can be left out.
   if (!hasExactly(r, ['schema', 'cost', 'result', 'trials', 'failed_trials', ...COST_LINES, 'total']))
     return reject('envelope');
   if (
@@ -929,18 +830,13 @@ function validateCost(r: Obj, context: Context): Verdict {
     return reject('envelope');
   }
 
-  // 2. ref
   if (!isId(r.cost) || !isId(r.result)) return reject('ref');
 
-  // 3. info_only: an info-only result is never weighed against what it cost.
   if (isInfoResult(context, r.result)) return reject('info_only');
 
-  // 4. binding
   const result = boundResult(context, r.result);
   if (result === null) return reject('binding');
 
-  // 12. cost: failed trials are among the trials, an unknown line has no amount
-  // (never zero), and the total is every line, as known as its least-known line.
   const cost = r as unknown as EvaluationCost;
   if (cost.failed_trials > cost.trials) return reject('cost');
   const lines = COST_LINES.map((line) => cost[line]);
@@ -951,18 +847,11 @@ function validateCost(r: Obj, context: Context): Verdict {
     if (Math.abs(cost.total.micros - sum) > EPSILON * Math.max(1, cost.total.micros)) return reject('cost');
   }
 
-  // 13. trial_count: every trial that did not fail gave the result one sample.
   const samples = Math.max(0, ...result.measures.map((m) => m.n));
   if (cost.trials - cost.failed_trials !== samples) return reject('trial_count');
   return OK;
 }
 
-/**
- * Whether a comparison can be weighed against what its results cost, the path
- * to a promotion decision. It cannot while either result's cost is unknown or
- * missing (`cost_unknown`); an estimated cost may be weighed, as an estimate.
- * Gauge weighs and promotes nothing itself.
- */
 export function costed(comparison: unknown, costs: readonly unknown[], context: Context): Verdict {
   if (!isObject(comparison) || comparison.schema !== 'gauge.comparison@1' || !Array.isArray(costs))
     return reject('envelope');
@@ -982,8 +871,6 @@ export function costed(comparison: unknown, costs: readonly unknown[], context: 
   return OK;
 }
 
-// gauge.preference@1
-
 const PREFERENCE_KEYS = [
   'schema',
   'preference',
@@ -1000,7 +887,6 @@ const sameInterval = (a: Interval | null, b: Interval | null): boolean =>
   a === null || b === null ? a === b : a[0] === b[0] && a[1] === b[1];
 
 function validatePreference(r: Obj, context: Context): Verdict {
-  // 1. envelope: closed keys, so an entry cannot carry a route field.
   if (!hasExactly(r, PREFERENCE_KEYS)) return reject('envelope');
   if (
     typeof r.preference !== 'string' ||
@@ -1028,7 +914,6 @@ function validatePreference(r: Obj, context: Context): Verdict {
     return reject('envelope');
   }
 
-  // 2. ref
   if (
     !isRev(r.preference) ||
     !isId(r.workload) ||
@@ -1039,12 +924,10 @@ function validatePreference(r: Obj, context: Context): Verdict {
     return reject('ref');
   }
 
-  // 3. info_only: an info-only measure is never routing evidence.
   if (boundInfoCriteria(context, r.criteria) !== null || entries.some((e) => isInfoResult(context, e.result))) {
     return reject('info_only');
   }
 
-  // 4. binding: every entry is a recorded result for its own routed unit on the set's question.
   const criteria = boundCriteria(context, r.criteria);
   const caseset = boundCaseSet(context, r.caseset);
   if (criteria === null || caseset === null || criteria.workload !== r.workload || caseset.workload !== r.workload) {
@@ -1069,7 +952,6 @@ function validatePreference(r: Obj, context: Context): Verdict {
     results.push(result);
   }
 
-  // 8. measure: the accept rate is a higher-is-better rate, and figures are copied, never asserted.
   const accept = criteria.measures.find((d) => d.measure === r.accept);
   if (accept === undefined || accept.aggregate !== 'rate' || accept.better !== 'higher') return reject('measure');
   for (const [i, e] of entries.entries()) {
@@ -1077,12 +959,10 @@ function validatePreference(r: Obj, context: Context): Verdict {
       const own = results[i]!.measures.find((x) => x.measure === m.measure)!;
       if (m.value !== own.value || m.n !== own.n || !sameInterval(m.interval, own.interval)) return reject('measure');
     }
-    // A zero-width accept interval is insufficient evidence, so a meets_bar entry cannot offer it as routing evidence.
     const rate = (e.measures as EvaluationResult['measures']).find((m) => m.measure === r.accept)!;
     if (e.verdict === 'meets_bar' && rate.interval !== null && !hasWidth(rate.interval)) return reject('measure');
   }
 
-  // 10. verdict
   if (!entries.every((e, i) => e.verdict === results[i]!.verdict)) return reject('verdict');
   return OK;
 }

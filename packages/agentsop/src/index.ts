@@ -1,10 +1,3 @@
-/**
- * AgentSOP — the capability contract layer.
- *
- * This package depends on neither Weave nor AgentFabric (M0-C1). It states what
- * a capability contract says and what a host must check; it executes nothing.
- */
-
 export { EFFECT_VOCABULARY_REVISION, EFFECTS, effectsConflict, isEffect, type Effect } from './effects.js';
 
 export {

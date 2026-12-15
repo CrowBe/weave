@@ -1,23 +1,4 @@
 #!/usr/bin/env node
-/**
- * No ambient environment in package source.
- *
- * Package code receives configuration, credentials and endpoints from its
- * caller. The process environment is read at the root (an example, a
- * benchmark runner, a CLI entry) and narrowed there before it is handed in.
- * Reviews kept finding the opposite: a key, base URL or model read deep inside
- * library code (#61, #63, #64, #109, #116, #117, #177). Each was moved to
- * the root by hand; this check keeps it there. Related: #203, which turns
- * recurring judgment findings into deterministic checks.
- *
- * The check scans package source (packages/<name>/src, not tests) for reads
- * of the process environment. ALLOWED lists exact expressions that are their
- * own root. An entry that no longer matches fails the check, so the list
- * cannot outlive the code it excuses.
- *
- * Usage: node checks/no-ambient-env.mjs [root]. The root defaults to the
- * repository; checks/test passes a fixture tree.
- */
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { blankComments } from './source-scan.mjs';
@@ -32,10 +13,7 @@ const FORBIDDEN = [
   [/\bimport\.meta\.env\b/, 'import.meta.env'],
 ];
 
-/** Exact expressions that read the environment as their own root. */
 const ALLOWED = [
-  // The isolate worker is a spawned process: it reports whether the canary the
-  // parent placed in its environment is visible, to prove isolation.
   { file: 'packages/agentfabric/src/isolate-worker.ts', expression: "process.env['WEAVE_ISOLATION_CANARY']" },
 ];
 const allowanceUses = new Map(ALLOWED.map((entry) => [entry, 0]));
@@ -62,9 +40,6 @@ for (const name of packages) {
     filesChecked += 1;
     const path = relative(root, file);
     const allowed = ALLOWED.filter((entry) => entry.file === path);
-    // Match whole-source constructs, so a formatter splitting an import or a
-    // destructuring across lines cannot hide it. Comments and allowed
-    // expressions are blanked with spaces, keeping offsets and line numbers.
     let code = blankComments(readFileSync(file, 'utf8'));
     for (const entry of allowed) {
       const parts = code.split(entry.expression);
@@ -83,7 +58,6 @@ for (const name of packages) {
 }
 
 for (const [entry, uses] of allowanceUses) {
-  // A fixture tree (checks/test) does not contain the excused files.
   if (uses === 0 && root === repository) {
     violations.push(`${entry.file}: unused allowance \`${entry.expression}\``);
   }

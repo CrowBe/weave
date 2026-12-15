@@ -1,9 +1,3 @@
-/**
- * Test-case shape and contract revision rules (M3).
- *
- * A corpus is evidence derived from a contract. Visible cases and held-out
- * cases are the same shape; access to the held-out split is not decided here.
- */
 import { isEffect, type Effect } from './effects.js';
 import { validateProcessEffectSelectors } from './process-effects.js';
 import { selectorsEqual, type EffectSelector } from './refs.js';
@@ -63,10 +57,6 @@ export function validateTestCases(cases: readonly TestCase[], contract: Capabili
   return { ok: true };
 }
 
-/**
- * Semantic contract changes require a new revision. An unchanged document may
- * keep its revision. The id is stable across revisions.
- */
 export function checkRevision(previous: CapabilityContract | null, next: CapabilityContract): CorpusCheck {
   const document = validateContractDocument(next);
   if (!document.ok) {
@@ -117,10 +107,6 @@ export function validateContractDocument(contract: CapabilityContract): CorpusCh
   return { ok: true };
 }
 
-/**
- * A later corpus may add cases. It may not drop or rewrite a held-out case:
- * deleting the case that failed is not a revision.
- */
 export function checkHeldOutRetained(previous: readonly TestCase[], next: readonly TestCase[]): CorpusCheck {
   for (const prior of previous) {
     if (prior.split !== 'held_out') {

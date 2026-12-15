@@ -7,10 +7,6 @@ export type CatalogueResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly code: 'INVALID_CATALOGUE'; readonly reason: string };
 
-/**
- * Catalogue graph rules: every dependency exists, the graph is acyclic, and a
- * contract's declared effect selectors equal its authorized effect selectors.
- */
 export function validateCatalogue(contracts: readonly CapabilityContract[]): CatalogueResult {
   const byId = new Map<string, CapabilityContract>();
   for (const contract of contracts) {

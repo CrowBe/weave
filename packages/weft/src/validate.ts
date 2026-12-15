@@ -1,9 +1,3 @@
-/**
- * Fail-closed validator for `weft.record@1` (WEFT-CONTRACT.md). It returns the
- * first applicable rejection reason in the contract's order. It sees one
- * record at a time: per-emitter sequence order and `(trace_id, record_id)`
- * idempotency are store rules.
- */
 import { createHash } from 'node:crypto';
 import { hasCredential } from './credential.js';
 import {
@@ -60,7 +54,6 @@ const isObject = (x: unknown): x is Obj => typeof x === 'object' && x !== null &
 const hasExactly = (o: Obj, keys: readonly string[], optional: readonly string[] = []): boolean =>
   keys.every((k) => Object.hasOwn(o, k)) && Object.keys(o).every((k) => keys.includes(k) || optional.includes(k));
 
-/** A content value in its default form: class, digest and optional ref, never text. */
 export function isContent(x: unknown): boolean {
   return (
     isObject(x) &&
@@ -73,7 +66,6 @@ export function isContent(x: unknown): boolean {
 
 const sha256 = (text: string): string => `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`;
 
-/** A content value, with text only where the policy permits it for this trace and class. */
 function contentHolds(x: unknown, traceId: unknown, inline: InlinePolicy | undefined): boolean {
   if (!isObject(x) || !Object.hasOwn(x, 'text')) return isContent(x);
   const { text, ...value } = x;
@@ -90,7 +82,6 @@ function contentHolds(x: unknown, traceId: unknown, inline: InlinePolicy | undef
   );
 }
 
-/** A malformed inline content policy is a configuration error, not a verdict. */
 export function assertInlinePolicy(inline: unknown): asserts inline is InlinePolicy {
   if (
     !(
@@ -126,15 +117,11 @@ export interface Field {
   readonly ok: Scalar;
   readonly disclosure: DisclosureClass;
   readonly required?: true;
-  /** Key order of an object value, or of each object in a list value, when serialized. */
   readonly keys?: readonly string[];
 }
-/** A measure: count, metric, ratio or flag. */
 const met = (ok: Scalar): Field => ({ ok, disclosure: 'metric' });
-/** A name or fingerprint: id, code or digest, or lists and objects of them (with any metrics beside). */
 const ref = (ok: Scalar, keys?: readonly string[]): Field =>
   keys === undefined ? { ok, disclosure: 'reference' } : { ok, disclosure: 'reference', keys };
-/** Goal content: a content value, checked by `contentHolds` under the inline policy. */
 const content: Field = { ok: isContent, disclosure: 'content', keys: CONTENT_KEYS };
 const req = (field: Field): Field => ({ ...field, required: true });
 
@@ -148,19 +135,16 @@ const CANDIDATE = {
 };
 const EXCLUSION = { routed_unit: isId, reason: isCode };
 const DECIDE_JUDGMENT = { name: isCode, probability: isRatio };
-/** A JSON-safe scalar a reader can compare; a string is an id, so no text rides in a fact. */
 const DECIDE_FACT = {
   name: isCode,
   value: (x: unknown) => x === null || typeof x === 'boolean' || Number.isFinite(x) || isId(x),
 };
 
-/** Decide-1 names a judgment or fact at most once per record. */
 const namesUnique = (items: unknown): boolean => {
   const names = (items as readonly Obj[]).map((item) => item.name);
   return new Set(names).size === names.length;
 };
 
-/** One disposition per path through Loom's cycle; see the `cycle.weighed` table. */
 function candidatePathHolds(c: Obj): boolean {
   if (c.disposition === 'policy_filtered') return c.eligibility !== 'allowed' && c.weight === null;
   return c.eligibility === 'allowed';
@@ -270,12 +254,10 @@ export const FIELDS: { readonly [K in Kind]: Readonly<Record<string, Field>> } =
   },
 };
 
-/** The fields each v1 kind may carry. Gauge reads this to bind a measure to a Weft source. */
 export const KIND_FIELDS: { readonly [K in Kind]: readonly string[] } = Object.fromEntries(
   Object.entries(FIELDS).map(([kind, fields]) => [kind, Object.freeze(Object.keys(fields))]),
 ) as { readonly [K in Kind]: readonly string[] };
 
-/** The disclosure class of every field of each v1 kind (WEFT-CONTRACT.md, Disclosure). */
 export const FIELD_DISCLOSURE: { readonly [K in Kind]: Readonly<Record<string, DisclosureClass>> } = Object.fromEntries(
   Object.entries(FIELDS).map(([kind, fields]) => [
     kind,
@@ -285,7 +267,6 @@ export const FIELD_DISCLOSURE: { readonly [K in Kind]: Readonly<Record<string, D
 
 export const isKind = (x: unknown): x is Kind => typeof x === 'string' && Object.hasOwn(FIELDS, x);
 
-/** Cross-field rules a single field's type cannot express. */
 function crossFieldHolds(kind: Kind, f: Obj): boolean {
   switch (kind) {
     case 'cycle.weighed':
@@ -304,19 +285,13 @@ function crossFieldHolds(kind: Kind, f: Obj): boolean {
   }
 }
 
-/** Transitions that name the other thread's record. */
 const REQUIRED_LINK: Readonly<Record<string, string>> = { joined: 'joins', superseded: 'supersedes' };
 
 const reject = (reason: Rejection): Verdict => ({ ok: false, reason });
 
-/**
- * Without `inline`, no record may carry content text. A malformed `inline`
- * throws: it is a configuration error, not a property of the record.
- */
 export function validateRecord(value: unknown, inline?: InlinePolicy): Verdict {
   if (inline !== undefined) assertInlinePolicy(inline);
 
-  // 1. envelope
   if (!isObject(value) || !hasExactly(value, ENVELOPE_KEYS)) return reject('envelope');
   const r = value;
   if (r.schema !== SCHEMA) return reject('envelope');
@@ -339,20 +314,16 @@ export function validateRecord(value: unknown, inline?: InlinePolicy): Verdict {
   }
   if (UTF8.encode(JSON.stringify(r)).length > MAX_BYTES) return reject('envelope');
 
-  // 2. id
   if (![r.trace_id, r.record_id, r.emitter.id].every(isId)) return reject('id');
   if (!(r.thread_id === null || isId(r.thread_id)) || !(r.parent_id === null || isId(r.parent_id))) return reject('id');
 
-  // 3. sequence
   if (!isCount(r.sequence)) return reject('sequence');
 
-  // 4. kind
   if (!isKind(r.kind)) return reject('kind');
   const kind = r.kind;
   if (kind === 'goal.intent' && r.thread_id !== null) return reject('kind');
   if (kind === 'thread.transition' && r.thread_id === null) return reject('kind');
 
-  // 5. link
   const links = r.links as readonly unknown[];
   if (links.length > MAX_LINKS) return reject('link');
   const linkPairs = new Set<string>();
@@ -369,7 +340,6 @@ export function validateRecord(value: unknown, inline?: InlinePolicy): Verdict {
     if (needed !== undefined && !links.some((l) => (l as Obj).rel === needed)) return reject('link');
   }
 
-  // 6. evidence
   const evidence = r.evidence as readonly unknown[];
   if (evidence.length > MAX_EVIDENCE) return reject('evidence');
   const evidencePairs = new Set<string>();
@@ -383,7 +353,6 @@ export function validateRecord(value: unknown, inline?: InlinePolicy): Verdict {
   if (r.emitter.kind === 'loom' && !evidence.some((e) => (e as Obj).source === 'observation'))
     return reject('evidence');
 
-  // 7. content
   const spec = FIELDS[kind];
   const fields = r.fields;
   for (const [name, field] of Object.entries(spec)) {
@@ -396,7 +365,6 @@ export function validateRecord(value: unknown, inline?: InlinePolicy): Verdict {
     }
   }
 
-  // 8. field
   for (const name of Object.keys(fields)) if (!Object.hasOwn(spec, name)) return reject('field');
   for (const [name, field] of Object.entries(spec)) {
     if (!Object.hasOwn(fields, name)) {

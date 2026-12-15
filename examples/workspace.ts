@@ -68,7 +68,6 @@ export function serve(path: string, key?: string, maxCalls = key ? liveCallLimit
           try {
             body = lines ? weftLines(ledger) : JSON.stringify(ledger);
           } catch {
-            // A failed trace validation must never disable the Outbox.
             return send(500, {});
           }
           res.writeHead(200, {

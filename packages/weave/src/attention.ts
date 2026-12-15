@@ -19,8 +19,6 @@ export function attentionLevel(facts: AttentionFacts): 'surface' | 'interrupt' |
   return 'converse';
 }
 
-// A retry can finish before its predecessor is delivered. Only a disclosed
-// failure counts, and every still-failing branch must have the same cause.
 function repeatedFailure(state: State, message: Message) {
   const scope = message.scope[0];
   if (message.topic !== 'blocker' || !scope) return false;

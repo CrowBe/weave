@@ -1,8 +1,3 @@
-/**
- * Types for `weft.record@1` (WEFT-CONTRACT.md). They describe the shape a
- * valid record has; `validateRecord` is the only thing that establishes it.
- */
-
 export const SCHEMA = 'weft.record@1';
 
 export type EmitterKind = 'loom' | 'gateway' | 'fabric' | 'external';
@@ -25,10 +20,8 @@ export interface Evidence {
   readonly ref: string;
 }
 
-/** What a field can reveal (WEFT-CONTRACT.md, Disclosure). Not a content class. */
 export type DisclosureClass = 'metric' | 'reference' | 'content';
 
-/** Names and fingerprints text held elsewhere; carries `text` only under an `InlinePolicy`. */
 export interface ContentValue {
   readonly content_class: ContentClass;
   readonly digest: string;
@@ -36,7 +29,6 @@ export interface ContentValue {
   readonly text?: string;
 }
 
-/** The composition root's permission to record text inline in one Weft trace, for these classes. Never the default. */
 export interface InlinePolicy {
   readonly trace_id: string;
   readonly classes: readonly ContentClass[];
@@ -65,13 +57,11 @@ export interface Exclusion {
   readonly reason: string;
 }
 
-/** One isolated Decide-1 judgment: its name and the probability it answered. */
 export interface DecideJudgment {
   readonly name: string;
   readonly probability: number;
 }
 
-/** One code-computed Decide-1 fact. A string value is an id, never text. */
 export interface DecideFact {
   readonly name: string;
   readonly value: string | number | boolean | null;
@@ -199,10 +189,8 @@ export type WeftRecord = {
   };
 }[Kind];
 
-/** Supplied by the composition root before serialization. Weft validates what it returns. */
 export type Redactor = (record: WeftRecord) => unknown;
 
-/** First applicable rejection reason, in the contract's order. */
 export type Rejection = 'envelope' | 'id' | 'sequence' | 'kind' | 'link' | 'evidence' | 'content' | 'field';
 
 export type Verdict = { readonly ok: true } | { readonly ok: false; readonly reason: Rejection };

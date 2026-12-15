@@ -1,8 +1,3 @@
-/**
- * The digest a governed revision records (GAUGE-CONTRACT.md `gauge.revision@1`):
- * `sha256:` and the lowercase hex SHA-256 of canonical JSON, with object keys
- * sorted recursively and no whitespace. Editing a set in place changes it.
- */
 import { createHash } from 'node:crypto';
 
 export function recordDigest(value: unknown): string {

@@ -1,7 +1,6 @@
 import type { DecisionLedger } from '@weave/weave';
 import { serializeRecord, type WeftRecord } from '@weave/weft';
 
-// Project only controlled identifiers and metrics. Missing provider prices stay unknown.
 export function weftLines(ledger: DecisionLedger) {
   const trace_id = ledger.trace_id;
   if (!trace_id) throw Error('Missing workspace trace identity');

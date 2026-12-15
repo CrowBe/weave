@@ -166,7 +166,6 @@ describe('AgentFabric source write journal', () => {
     let partial = true;
     let injected = false;
     mutableFs.writeSync = ((fd: number, data: Buffer, offset: number, length: number) => {
-      // The store tracks successful writeSync byte counts for append rollback.
       if (partial) {
         partial = false;
         return original(fd, data, offset, 5);

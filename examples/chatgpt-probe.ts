@@ -1,4 +1,3 @@
-/** Operator-invoked live evidence; never run as part of verify. */
 import { writeFile } from 'node:fs/promises';
 import { refreshCredentials, planUsageStatus, ChatGPTAuthError } from '@weave/auth-chatgpt';
 import { FileCredentialStore } from '@weave/auth-chatgpt/file-store';
@@ -26,7 +25,6 @@ async function main() {
         credentials = await refreshCredentials(credentials, { fetch, clock: { now: () => Date.now() } });
         await store.save({ ...saved, credentials });
       } catch (error) {
-        // Terminal refresh errors clear unusable tokens; temporary failures preserve them.
         if (
           error instanceof ChatGPTAuthError &&
           [
@@ -63,7 +61,6 @@ async function main() {
           ...(body === undefined ? {} : { body: JSON.stringify(body) }),
           signal: AbortSignal.timeout(120000),
         });
-        // Retain raw SSE as evidence; HTTP 200 alone is not inference success.
         let raw = '';
         let interrupted = false;
         if (response.body) {
@@ -111,9 +108,7 @@ async function main() {
             typeof m === 'object' && m !== null && m.visibility === 'list' && typeof m.slug === 'string',
         );
       }
-    } catch {
-      /* Preserve the raw error body above; do not invent model slugs. */
-    }
+    } catch {}
     console.log(
       JSON.stringify({
         count: models.length,

@@ -6,7 +6,6 @@ import { describe, it } from 'node:test';
 import { createGrantAuthority } from '@weave/agentsop';
 import { AgentFabricHost, FabricStore } from '@weave/agentfabric';
 
-// The fallback lets the complexity assertion demonstrate the old full-copy cost.
 function since(host: AgentFabricHost, cursor: number): readonly unknown[] {
   const incremental = host as AgentFabricHost & { conclusionsSince?: (cursor: number) => readonly unknown[] };
   return incremental.conclusionsSince?.(cursor) ?? host.conclusions();

@@ -239,7 +239,6 @@ describe('CLI cancellation before prepare', () => {
       assert.equal(consume.mock.callCount(), consumes ? 1 : 0, 'ordinary preparation pins consumption order');
       const pending = f.host.invokeCliGeneration(grant, inputs);
       assert.deepEqual(f.host.requestCancel(id), { acknowledged: true });
-      // Keep the legacy reconciliation gate closed when the startup check returns.
       f.gate.resolve();
       assert.deepEqual(await pending, expected);
       assert.equal(consume.mock.callCount(), consumes ? 2 : 0);
@@ -444,7 +443,6 @@ describe('CLI cancellation before prepare', () => {
       const pending = f.host.invokeCliGeneration(grant, f.request());
       assert.deepEqual(f.host.requestCancel(id), { acknowledged: true });
       f.resume();
-      // WV-040: a stopped record is superseded rather than replayed; pending cancellation wins first.
       assert.deepEqual(await pending, { kind: 'cancelled', invocation_id: id });
       assert.deepEqual(f.store.getInvocation(id), before);
       assert.deepEqual(f.store.supersededInvocations(id), []);
@@ -488,8 +486,6 @@ describe('CLI cancellation before prepare', () => {
       assert.equal(f.spawn.mock.callCount(), 0);
       assert.equal(f.store.getInvocation(id), undefined);
       assert.equal(f.host.coordinator.held().length, 0);
-      // An ordinary invocation bypasses the failed startup promise and proves
-      // that both the placeholder and its identity reservation were released.
       f.resume();
       const retry = f.host.invoke(f.grant(id), SHELL_RUN.id, f.request());
       assert.equal(retry.kind, 'handle');
@@ -531,7 +527,6 @@ describe('CLI cancellation before prepare', () => {
       for (const reopened of [false, true]) {
         if (reopened) await f.reopen();
         const retry = await f.host.invokeCliGeneration(grant, f.request());
-        // Drive a wrongly accepted retry to expose an actual unwanted spawn.
         if (retry.kind === 'handle') {
           f.host.release(id);
           await retry.result;
@@ -636,7 +631,6 @@ describe('CLI cancellation before prepare', () => {
       assert.equal(f.store.getInvocation(id), undefined);
       assert.equal(f.host.coordinator.held().length, 0);
       assert.equal(f.host.openCount(), 0);
-      // A new grant at the same identity proves that cleanup released the reservation.
       const fresh = await f.host.invokeCliGeneration(f.grant(id), f.request());
       assert.equal(fresh.kind, 'handle');
       if (fresh.kind !== 'handle') return;
@@ -679,8 +673,6 @@ describe('CLI cancellation before prepare', () => {
       assert.equal(remove.mock.callCount(), 1);
       assert.equal(remove.mock.calls[0]!.arguments[1], add.mock.calls[0]!.arguments[1]);
       const cancellations = cancel.mock.callCount();
-      // A cancelled, non-durable identity can be reused; a stale listener must
-      // not cancel it or mutate the record of an already completed invocation.
       const id = settlement === 'cancelled' ? 'shell-cli:0' : 'shell-cli:later';
       const later = await f.host.invokeCliGeneration(f.grant(id), f.request());
       assert.equal(later.kind, 'handle');
@@ -719,7 +711,6 @@ describe('CLI cancellation before prepare', () => {
         const canonical_id = f.store.lookupRef(f.cwd_ref)!.canonical_id;
         f.host.coordinator.acquire('other', [{ resource: f.cwd_ref, mode: 'write' }], () => canonical_id);
       }
-      // Retain the cancellation inside prepare, after its preflight cancel check.
       const method = rejection === 'DENIED' ? 'isValid' : 'markInvoked';
       const original = f.authority[method].bind(f.authority);
       t.mock.method(
@@ -849,8 +840,6 @@ describe('CLI cancellation before prepare', () => {
 });
 
 describe('CLI cancellation follow-ups (#296)', () => {
-  // Note 1 (revised by WV-040): a re-run supersedes a stopped record rather than
-  // writing over it. Cancellation during prepare seeds the fresh attempt only.
   it('applies cancellation during prepare of a stopped re-run to the fresh attempt only', async (t) => {
     const f = await fixture(t);
     const id = 'shell-cli:spawn-failed';
@@ -922,7 +911,6 @@ describe('CLI cancellation follow-ups (#296)', () => {
     assert.equal(f.store.getInvocation(id)?.cancel_requested, true);
   });
 
-  // Note 2: a recovery failure is a pre-consumption failure; it wins over a pending cancellation.
   for (const wait of ['recovery', 'startup check'] as const) {
     it(`surfaces a ${wait} failure over a pending cancellation without consuming the grant`, async (t) => {
       const f = await fixture(t, wait);
@@ -944,7 +932,6 @@ describe('CLI cancellation follow-ups (#296)', () => {
     });
   }
 
-  // Note 3: an identity with a durable record replays; the bridge must not release it.
   for (const status of ['uncertain', 'running', 'committed'] as const) {
     it(`returns a replayed ${status} record through the bridge without releasing or spawning`, async (t) => {
       const f = await fixture(t, undefined, status);

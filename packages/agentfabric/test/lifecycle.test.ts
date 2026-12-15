@@ -1,7 +1,3 @@
-/**
- * Lifecycle checks that belong to AgentFabric: corpus rules, isolation,
- * demonstrated red, held-out spending, and admission without a grant.
- */
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { createGrantAuthority, validateTestCases, type CapabilityContract, type TestCase } from '@weave/agentsop';

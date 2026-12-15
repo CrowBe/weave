@@ -1,8 +1,3 @@
-/**
- * shell.run@1 and the repo commands derived from it.
- * The canary is an environment value. It must not appear on argv, in traces,
- * in stored invocations, or in rejection reasons.
- */
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -69,10 +64,6 @@ function envPort(throwOn?: string): ShellHostOptions['env'] {
   };
 }
 
-/**
- * Real sleeps, except a sleep of exactly `timeout_ms`: that one resolves only
- * when the test calls `expire()`, so a timeout fires after an observed event.
- */
 function expiringTime(timeout_ms: number): ReturnType<typeof testTime> & { expire(): void } {
   const base = testTime();
   const pending: (() => void)[] = [];
@@ -201,7 +192,6 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** Blocks this thread, so the host's event loop cannot deliver stdin end-of-file meanwhile. */
 function holdEventLoop(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
@@ -222,10 +212,6 @@ async function waitForPid(file: string): Promise<number> {
   }
 }
 
-/**
- * True once the process is gone or is a zombie. A killed orphan stays a zombie
- * until init reaps it, which the host cannot do (and some container inits never do).
- */
 function terminated(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -250,7 +236,6 @@ async function waitDead(pid: number): Promise<void> {
   }
 }
 
-/** Settles with the invocation outcome, or fails if it takes longer than `ms` of real time. */
 async function within<T>(ms: number, pending: Promise<T>, label: string): Promise<T> {
   let deadline: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -391,7 +376,6 @@ describe('shell.run@1', () => {
     }
   });
 
-  // A loaded host can deliver stdin end-of-file after the child is already reading it (#301).
   it('reports the whole stdin when end-of-file arrives after the child starts reading', async () => {
     const world = hostFor(undefined);
     try {
@@ -568,7 +552,6 @@ describe('shell.run@1', () => {
       assert.equal(world.host.spawnRecords().length, 0);
       assert.equal(observed(world.host).includes(SHORT), false);
 
-      // Eight characters is the shortest value injected. It is refused on argv and redacted as a whole.
       const carried = asRejected(
         await invoke(
           world.host,
@@ -587,7 +570,6 @@ describe('shell.run@1', () => {
         ),
       );
       assert.equal(leaked.stdout_tail, '[redacted]');
-      // Fragments of the value and common short tokens are ordinary output, not redaction targets.
       const ordinary = succeeded(
         await invoke(
           world.host,
@@ -726,8 +708,6 @@ describe('shell.run@1', () => {
     }
   });
 
-  // A grandchild inherits stdout and stderr. In the process group the host terminates it.
-  // One that left the group (its own session) is only detached from the pipes; it is not signalled.
   for (const escape of [false, true]) {
     const holder = escape ? 'a grandchild outside the process group' : 'a grandchild';
     const subprocess = (pidFile: string, ...extra: string[]) => [
@@ -789,13 +769,10 @@ describe('shell.run@1', () => {
           );
           assert.equal(next.outcome, 'succeeded');
         } finally {
-          // Cleanup of the test's own grandchild; every assertion above has already run.
           if (grandchild !== undefined && !terminated(grandchild)) {
             try {
               process.kill(grandchild, 'SIGKILL');
-            } catch {
-              /* Already gone. */
-            }
+            } catch {}
           }
           rmSync(world.dir, { recursive: true, force: true });
         }
@@ -821,7 +798,6 @@ describe('shell.run@1', () => {
         const output = succeeded(await within(2500, handle.result, 'exit with a lingering grandchild'));
         assert.equal(output.exit, 5);
         assert.match(output.stdout_tail, /parent-done/);
-        // Detaching before end-of-file means stdout may be incomplete, so it is reported as truncated.
         assert.equal(output.stdout_truncated, escape);
         if (escape) {
           assert.equal(
@@ -848,9 +824,7 @@ describe('shell.run@1', () => {
         if (grandchild !== undefined && !terminated(grandchild)) {
           try {
             process.kill(grandchild, 'SIGKILL');
-          } catch {
-            /* Already gone. */
-          }
+          } catch {}
         }
         rmSync(world.dir, { recursive: true, force: true });
       }

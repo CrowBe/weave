@@ -25,6 +25,7 @@ test('Snap and Savant use separate endpoints, bounded structured choices and usa
         });
       }
       assert.equal(url, 'https://api.subq.ai/v1/chat/completions');
+      assert.equal('max_tokens' in body, false);
       assert.deepEqual(body.response_format.json_schema.schema.properties.choice.enum, ['inspect', 'ask']);
       return Response.json({
         choices: [{ finish_reason: 'stop', message: { content: '{"choice":"ask"}' } }],
@@ -36,21 +37,28 @@ test('Snap and Savant use separate endpoints, bounded structured choices and usa
   assert.equal((await gateway(question)).choice, 'inspect');
   assert.equal((await gateway({ ...question, role: 'orchestrator' })).outputTokens, 10);
 });
-test('refuses unconfigured roles, excessive input, unknown options and errors without disclosing response bodies', async () => {
+test('refuses unconfigured roles, unknown options and errors without disclosing response bodies, and allows large request contexts', async () => {
   let calls = 0;
   const gateway = subq(
     'test',
-    async () =>
-      ++calls === 1
+    async () => {
+      calls++;
+      if (calls === 1)
+        return Response.json({
+          answers: { route: { type: 'choice', choice: 'inspect' } },
+          usage: { input_tokens: 5, output_tokens: 0 },
+        });
+      return calls === 2
         ? Response.json({ answers: { route: { type: 'choice', choice: 'save' } }, usage: {} })
-        : new Response('secret', { status: 403 }),
+        : new Response('secret', { status: 403 });
+    },
     signal,
   );
   await assert.rejects(gateway({ ...question, role: 'action' }), /disabled/);
-  await assert.rejects(gateway({ ...question, state: 'a'.repeat(20000) }), /budget/);
+  assert.equal((await gateway({ ...question, state: 'a'.repeat(20000) })).choice, 'inspect');
   await assert.rejects(gateway(question), /Unknown choice/);
   await assert.rejects(gateway(question), { message: 'SubQ HTTP 403' });
-  assert.equal(calls, 2);
+  assert.equal(calls, 3);
 });
 
 test('a cancelled assignment aborts its live transport', async () => {

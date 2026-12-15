@@ -25,7 +25,6 @@ export function liveGateway(key: string) {
   return subq(key, fetch, () => AbortSignal.timeout(30000));
 }
 
-// Resolve only the six registered paths. A missing or changed file affects its own branch.
 function snapshot(root: string, file: string) {
   const path = resolve(root, file);
   if (realpathSync(path) !== path) throw Error('Unexpected source path');

@@ -156,7 +156,7 @@ UX priorities:
 
 ## 7. Package boundaries and subsystem reuse
 
-Keep package ownership strict and enforced by static checks (no ambient clock, no ambient entropy, no ambient env, strict import direction):
+Keep package ownership and repository hygiene strict and enforced by static checks (import direction, no ambient clock, no ambient entropy, no ambient env, no swallowed failures, no code comments, root docs only, and contract alignment):
 
 ### Preserved foundation packages
 
@@ -164,7 +164,7 @@ Keep package ownership strict and enforced by static checks (no ambient clock, n
 - **`packages/weft` & `packages/gauge`:** Fail-closed trace capture (`weft.record@1`), decision-ledger export (decision-time inputs strictly separated from later corrections/outcomes, redacted and local by default), and empirical evaluation with recomputed verdicts.
 - **`packages/auth-chatgpt`:** Standalone local credential management utility for provider adapters.
 
-### Fresh-start packages (built in vertical slices below)
+### Core runtime and presentation packages (vertical slices)
 
 - **`packages/gateway`:** Replaceable, provider-independent inference gateway serving the named inference roles (`interaction`, `fast_decision`, `orchestrator`, `action`) with deterministic routing, budgets, and privacy filters.
 - **`packages/weave` (Loom):** Single-writer Runtime Committer, Outbox/Inbox, immutable Packets, responsibility engine, baseline attention policy, Orchestrator/Decision/Interaction/Context/Action coordination, and replayable decision ledger.

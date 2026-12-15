@@ -1,24 +1,15 @@
-/**
- * Weft's sink for an emission port (WEFT-CONTRACT.md, Emission). Every record
- * is redacted and validated by `serializeRecord` before `write` sees it; a
- * record either step rejects is counted and dropped.
- */
 import { serializeRecord } from './serialize.js';
 import type { InlinePolicy, Redactor, WeftRecord } from './types.js';
 import { assertInlinePolicy } from './validate.js';
 
 export interface WeftSinkOptions {
-  /** The composition root's redactor. Required, as for `serializeRecord`. */
   readonly redact: Redactor;
   readonly inline?: InlinePolicy;
-  /** Receives one JSONL line per accepted record. */
   readonly write: (line: string) => unknown;
 }
 
 export interface WeftSink {
-  /** Assignable to the `emit` of Loom's, the gateway's and the Fabric host's `WeftPort`. */
   readonly emit: (record: unknown) => void;
-  /** Records the redactor or the validator rejected. None of them was written. */
   readonly rejected: number;
 }
 
@@ -37,7 +28,6 @@ export function createWeftSink(options: WeftSinkOptions): WeftSink {
         rejected += 1;
         return;
       }
-      // Delivery remains synchronous and unawaited, but async failures are observed.
       void Promise.resolve(write(line)).catch(() => {});
     },
     get rejected(): number {

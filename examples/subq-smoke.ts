@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
 import { liveGateway, workspace } from './inspection.ts';
 
-// Original synthetic smoke inputs. Only names, status and counts leave the process.
-// No benchmark data, file bodies, user conversations or credentials are logged.
 const key = process.env['SUBQ_API_KEY'];
 if (!key) throw new Error('Set SUBQ_API_KEY for the opt-in SubQ test');
 const gateway = liveGateway(key);

@@ -39,7 +39,6 @@ function jwt(overrides: Record<string, unknown> = {}, key = privateKey) {
   return `${data}.${sign('RSA-SHA256', Buffer.from(data), key).toString('base64url')}`;
 }
 const jwksRequests: string[] = [];
-/** Serves the key set only at the pinned JWKS URL; any other URL is a 404. */
 const fetchJwks: typeof fetch = async (url, init) => {
   jwksRequests.push(`${init?.method ?? 'GET'} ${String(url)}`);
   return String(url) === 'https://auth.openai.com/.well-known/jwks.json'

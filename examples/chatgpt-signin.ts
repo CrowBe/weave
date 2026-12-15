@@ -1,4 +1,3 @@
-/** Continue with ChatGPT. Run locally where the browser can reach 127.0.0.1. */
 import { createServer } from 'node:http';
 import {
   createAuthorizationAttempt,
@@ -13,7 +12,6 @@ import { FileCredentialStore } from '@weave/auth-chatgpt/file-store';
 import { cliOptions, withCredentialLock } from './chatgpt-local.ts';
 
 const OPTIONS_MESSAGE = 'Use --port 1..65535 and a positive --timeout-ms no greater than 2147483647.';
-/** Token-endpoint codes meaning the issued client registration itself is unusable. */
 const REJECTED_REGISTRATION = new Set(['invalid_client', 'registration_required']);
 
 async function main() {
@@ -45,7 +43,6 @@ async function main() {
       });
     });
     try {
-      // Start listening before creating the attempt or disclosing its authorize URL.
       const attempt = createAuthorizationAttempt({
         port,
         hostId,
@@ -79,7 +76,6 @@ async function main() {
             response
               .writeHead(400, { 'content-type': 'text/plain', 'cache-control': 'no-store' })
               .end('Sign-in callback rejected.');
-            // handleCallback fails only with fixed codes (state mismatch, access_denied, ...), never callback text.
             reject(error);
           }
         });
@@ -98,7 +94,6 @@ async function main() {
       try {
         record = await exchangeCode(attempt, callback, { fetch, clock: { now: () => Date.now() } });
       } catch (error) {
-        // Credentials bound to a rejected client are unusable too. Keep only the host ID so the next sign-in registers again.
         if (error instanceof ChatGPTAuthError && REJECTED_REGISTRATION.has(error.code))
           await store.save({ ext_agent_host_id: hostId });
         throw error;
@@ -122,7 +117,6 @@ async function main() {
     }
   });
 }
-// Top-level await: importing this module settles only after sign-in, lock release and diagnostics.
 await main().catch((error) => {
   const fixedMessages = new Set([
     'Sign-in timed out.',
@@ -131,7 +125,6 @@ await main().catch((error) => {
   ]);
   if (error instanceof ChatGPTAuthError) {
     console.error(`Sign-in failed: ${error.code}${error.status !== undefined ? ` (HTTP ${error.status})` : ''}`);
-    // Only exchangeCode yields these codes, and only after the registration was cleared above.
     if (REJECTED_REGISTRATION.has(error.code))
       console.error(
         'The saved client registration was rejected and has been cleared. Run sign-in again to register a new client.',

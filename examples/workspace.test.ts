@@ -870,14 +870,14 @@ test('a repository refresh updates dependency answers and isolates oversized or 
   await loom.run();
   assert.equal(card().status, 'failed');
   assert.equal(calls, 5);
-  assert.equal(host.invocations.length, 3); // The two unchanged sources used Fabric's read cache.
+  assert.equal(host.invocations.length, 3);
   assert.match(await query('unavailable'), /Inspect repository/);
   writeFileSync(gauge, Buffer.from([0xff]));
   port.write({ ...card(), kind: 'retry', key: 'bad' });
   await loom.run();
   assert.equal(card().status, 'failed');
   assert.equal(calls, 5);
-  assert.equal(host.invocations.length, 3); // The two unchanged sources used Fabric's read cache.
+  assert.equal(host.invocations.length, 3);
   manifest('gauge', { '@weave/agentsop': 'untrusted-version' });
   port.write({ ...card(), kind: 'retry', key: 'fixed' });
   await loom.run();
@@ -959,14 +959,13 @@ test('HTTP repository walkthrough resolves ambiguity, rechecks evidence, archive
   }
 });
 
-test('a large workspace keeps older targets in bounded Snap and Savant requests and compares all delivered evidence', async (t) => {
+test('a large workspace projects all reports to Snap and Savant without context window caps and compares all delivered evidence', async (t) => {
   const sent: {
     role: string;
     bytes: number;
     text: string;
     ids: number[];
     total: number;
-    omitted: number;
     assignment?: string;
   }[] = [];
   const gateway = subq(
@@ -983,7 +982,6 @@ test('a large workspace keeps older targets in bounded Snap and Savant requests 
         text: state.text,
         ids: state.objectives.map((o: { id: number }) => o.id),
         total: state.total,
-        omitted: state.omitted,
         assignment: state.assignment,
       });
       const choice = state.text.includes('instead')
@@ -1015,13 +1013,11 @@ test('a large workspace keeps older targets in bounded Snap and Savant requests 
   assert.equal(port.read().cards.length, 70);
   const firstPlan = sent.find((q) => q.assignment === 'Architecture')!;
   assert.ok(firstPlan.ids.includes(1));
-  assert.ok(firstPlan.ids.length <= 48);
-  assert.equal(firstPlan.omitted, firstPlan.total - firstPlan.ids.length);
+  assert.equal(firstPlan.ids.length, firstPlan.total);
   const finalPlan = sent.filter((q) => q.assignment).at(-1)!;
   assert.ok(finalPlan.ids.includes(70));
   assert.equal(finalPlan.total, 70);
-  assert.equal(finalPlan.ids.length, 48);
-  assert.equal(finalPlan.omitted, 70 - finalPlan.ids.length);
+  assert.equal(finalPlan.ids.length, 70);
   const reads = host.invocations.length;
   port.write({ kind: 'chat', key: 'compare', text: 'Which has the most lines?' + String.fromCharCode(1).repeat(465) });
   await loom.run();
@@ -1042,11 +1038,9 @@ test('a large workspace keeps older targets in bounded Snap and Savant requests 
   await loom.run();
   const redirect = sent.filter((q) => q.text.includes('instead'));
   assert.equal(redirect.length, 2);
-  assert.ok(redirect.every((q) => q.ids.includes(1)));
+  assert.ok(redirect.every((q) => q.ids.includes(1) && q.ids.length === 70));
   assert.equal(port.read().cards[0]?.source, 'Glossary');
-  assert.ok(sent.every((q) => q.ids.length <= (q.role === 'fast_decision' ? 12 : 48) && q.bytes <= 16384));
-  const last = port.decisions().snapshots.at(-1)!;
-  assert.equal(last.omitted, 70 - last.objectives.length);
+  assert.ok(sent.every((q) => q.ids.length === q.total));
 });
 
 test('numbered comparisons bind only the specified delivered reports and never guess a missing target', async (t) => {

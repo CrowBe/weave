@@ -1,21 +1,4 @@
 #!/usr/bin/env node
-// VERIFICATION SCAFFOLDING for the verify-gauge skill. Not product code.
-//
-// Drives @weave/gauge (packages/gauge) through its public entry point against the
-// package's own fixtures, and the offline failure-attribution harness
-// (benchmarks/failure-attribution) against its tune-only corpus. Records evidence.
-//
-//   gauge-verify.mjs launch [--run ID]   build packages/gauge (+ weft reference), create scratch + evidence dirs
-//   gauge-verify.mjs doctor              read-only: is this checkout/run worth driving?
-//   gauge-verify.mjs drive <feature>     record-contract | evaluate | compare-track | info-only | failure-attribution
-//   gauge-verify.mjs test                npm run test:gauge-contract and npm run test:failure-attribution, transcripts into evidence
-//   gauge-verify.mjs checks              every checks/*.mjs plus checks/test, results into evidence
-//   gauge-verify.mjs cleanup             delete this run's scratch dir; never the evidence
-//
-// The run is chosen by --run ID or GAUGE_VERIFY_RUN. Run from anywhere; paths resolve
-// from this file to the repo root. Imports only node: built-ins, @weave/gauge and, for the
-// failure-attribution drive, the harness's own exported .ts entry points. No model, no
-// provider, no network.
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -32,7 +15,6 @@ const LEAF = join(ROOT, 'benchmarks/failure-attribution');
 const EVIDENCE_ROOT = join(ROOT, '.local/verify-gauge');
 const SCRATCH_ROOT = join(tmpdir(), 'gauge-verify');
 const FEATURES = ['record-contract', 'evaluate', 'compare-track', 'info-only', 'failure-attribution'];
-// The flags `npm run test:failure-attribution` runs the harness under.
 const HARNESS_FLAGS = ['--experimental-strip-types', '--disallow-code-generation-from-strings'];
 
 const [cmd, ...rest] = process.argv.slice(2);
@@ -67,7 +49,6 @@ function loadState(run) {
   return JSON.parse(readFileSync(path, 'utf8'));
 }
 
-// ---------- launch ----------
 function launch() {
   const run =
     RUN ?? `gauge-${new Date().toISOString().replace(/[-:]/g, '').slice(0, 15)}-${randomBytes(3).toString('hex')}`;
@@ -79,7 +60,6 @@ function launch() {
   if (existsSync(evidence)) die(`Evidence dir ${evidence} already exists: pick a new --run id.`);
   mkdirSync(scratch, { recursive: true });
   mkdirSync(evidence, { recursive: true });
-  // Gauge references only ../weft, so this builds packages/weft/dist and packages/gauge/dist and nothing else.
   const build = spawnSync('npx', ['tsc', '-b', 'packages/gauge/tsconfig.json'], { cwd: ROOT, encoding: 'utf8' });
   writeFileSync(
     join(evidence, 'build.log'),
@@ -103,7 +83,6 @@ function launch() {
   console.log('READY: packages/gauge built; run doctor next.');
 }
 
-// ---------- doctor ----------
 function newestMtime(dir, ext) {
   let newest = 0;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -188,7 +167,6 @@ async function doctor() {
   process.exit(ok ? 0 : 1);
 }
 
-// ---------- drive ----------
 function makeRecorder(run, feature) {
   const dir = join(evidenceDir(run), feature);
   mkdirSync(dir, { recursive: true });
@@ -232,14 +210,12 @@ function makeRecorder(run, feature) {
 }
 const fixtures = () => JSON.parse(readFileSync(FIXTURE, 'utf8'));
 const verdictOf = (v) => (v.ok ? 'ok' : v.reason);
-/** Write a value into scratch, read it back from disk: the second view of a produced record. */
 function roundTrip(state, name, value) {
   const path = join(state.scratch, name);
   writeFileSync(path, json(value));
   return { path, back: JSON.parse(readFileSync(path, 'utf8')) };
 }
 const rates = (successes, n) => Array.from({ length: n }, (_, i) => (i < successes ? 1 : 0));
-/** An even count of costs whose mean is exactly `centre` (the shape experiment.test.ts uses). */
 const costs = (centre, n) => Array.from({ length: n }, (_, i) => centre + (i % 2 === 0 ? -5 : 5));
 const C1 = 'decision-sites.criteria@1';
 const CASES = 'decision-sites.cases@1';
@@ -257,7 +233,6 @@ const baseRun = (overrides = {}) => ({
 });
 
 const drives = {
-  // validate over every records.json case: the user path of contract.test.ts, recorded per case.
   async 'record-contract'(rec, state) {
     const { validate } = await import('@weave/gauge');
     const before = sha256(FIXTURE);
@@ -279,7 +254,6 @@ const drives = {
       wrong.filter((v) => v.set === 'invalid'),
       [],
     );
-    // Context entries are known only if they validate themselves (GAUGE-CONTRACT "Rejection reasons").
     const ctxBad = [];
     for (const [kind, entries] of Object.entries(f.context))
       for (const [key, record] of Object.entries(entries)) {
@@ -287,7 +261,6 @@ const drives = {
         if (v !== 'ok') ctxBad.push({ kind, key, verdict: v });
       }
     rec.save('context-verdicts.json', ctxBad);
-    // decision-sites.edited@1 / unrecorded@1 exist in the fixture context precisely to fail binding.
     rec.expect(
       'context entries that do not validate are only the deliberate unrecorded/edited criteria',
       ctxBad.map((b) => b.key).filter((k) => !/edited|unrecorded/.test(k)),
@@ -295,7 +268,6 @@ const drives = {
     );
     rec.expect('non-object input is envelope', verdictOf(validate('not a record', f.context)), 'envelope');
     rec.expect('unknown schema is envelope', verdictOf(validate({ schema: 'gauge.nope@1' }, f.context)), 'envelope');
-    // A subject cannot assert it won: flip a fixture result's verdict and the validator recomputes and rejects it.
     const asserted = { ...f.context.results['res-base'], result: 'res-asserted', verdict: 'misses_bar' };
     rec.expect(
       'a result asserting a verdict that does not recompute is rejected',
@@ -306,7 +278,6 @@ const drives = {
     rec.finish({ fixture: relative(ROOT, FIXTURE), fixtureDigest: before, cases: verdicts.length });
   },
 
-  // evaluate: samples -> gauge.result@1, re-validated from disk; empty/short/binding/replay/holdout rules.
   async evaluate(rec, state) {
     const { evaluate, validate, recordDigest } = await import('@weave/gauge');
     const before = sha256(FIXTURE);
@@ -319,7 +290,6 @@ const drives = {
     const r = out.record;
     const m = Object.fromEntries(r.measures.map((x) => [x.measure, x]));
     rec.expect('schema is gauge.result@1', r.schema, 'gauge.result@1');
-    // Hand-computed from the samples: 108/120, mean of 150±5, 84/120.
     rec.expect('accuracy value = 108/120', [m.accuracy.value, m.accuracy.n], [0.9, 120]);
     rec.expect('cost value = mean 150', [m.cost.value, m.cost.n], [150, 120]);
     rec.expect('completion value = 84/120', [m.completion.value, m.completion.n], [0.7, 120]);
@@ -430,7 +400,6 @@ const drives = {
     rec.finish({ scratchRecord: path, recordDigest: recordDigest(r) });
   },
 
-  // compare and track over the fixture results: verdicts, deltas with intervals, regression steps.
   async 'compare-track'(rec, state) {
     const { compare, track, validate } = await import('@weave/gauge');
     const before = sha256(FIXTURE);
@@ -443,7 +412,6 @@ const drives = {
       candidate,
       ...extra,
     });
-    // Expected verdicts are the ones experiment.test.ts pins for these fixture results.
     const expected = {
       'res-cand': 'candidate_better',
       'res-cheap': 'bar_missed',
@@ -514,7 +482,6 @@ const drives = {
     rec.finish();
   },
 
-  // evaluateInfo: a governed gauge.criteria@2 report set, never a bar; refused by every judging producer.
   async 'info-only'(rec, state) {
     const { compare, evaluate, evaluateInfo, recordDigest, track, validate } = await import('@weave/gauge');
     const base = fixtures().context;
@@ -618,7 +585,6 @@ const drives = {
     rec.finish({ scratchRecord: path });
   },
 
-  // The offline failure-attribution harness over its tune-only corpus. Runs under the harness's own flags.
   async 'failure-attribution'(rec, state) {
     const fx = join(LEAF, 'fixtures');
     const before = treeDigests(fx);
@@ -626,7 +592,6 @@ const drives = {
     const h = await imp('label-harness.ts');
     const { readSealedInputs } = await imp('reader.ts');
 
-    // Second view of the byte pins: hash every manifest entry ourselves, and the manifest against reader.ts's anchor.
     const manifestPath = join(fx, 'manifest.json');
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
     const anchor = readFileSync(join(LEAF, 'reader.ts'), 'utf8').match(/'(sha256:[0-9a-f]{64})'/)?.[1];
@@ -760,7 +725,6 @@ async function drive() {
   if (!feature) die(`drive needs a feature: ${FEATURES.join(' | ')}`);
   const state = loadState(run);
   if (feature === 'failure-attribution' && !HARNESS_FLAGS.every((f) => process.execArgv.includes(f))) {
-    // Re-run under the exact flags the package script uses, so the harness sees the same runtime.
     const child = spawnSync(process.execPath, [...HARNESS_FLAGS, SELF, 'drive', feature, '--run', run], {
       cwd: ROOT,
       stdio: 'inherit',
@@ -770,7 +734,6 @@ async function drive() {
   await drives[feature](makeRecorder(run, feature), state);
 }
 
-// ---------- test / checks ----------
 function runLogged(file, label, command, args) {
   const r = spawnSync(command, args, { cwd: ROOT, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
   writeFileSync(file, `$ ${label}\n${r.stdout}${r.stderr}exit=${r.status}\n`);
@@ -785,7 +748,6 @@ function packageTest() {
     const file = join(evidenceDir(run), `${script.replace(':', '-')}.log`);
     const exit = runLogged(file, `npm run ${script}`, 'npm', ['run', script]);
     const lines = readFileSync(file, 'utf8').split('\n');
-    // TAP (`# fail 0`, Node 22 when piped) or spec (`ℹ fail 0`, Node >= 23) summary lines.
     const summary = lines.filter((l) => /^(#|ℹ) (tests|pass|fail|cancelled|skipped) /.test(l));
     const failing = [...new Set(lines.filter((l) => /^(✖ |not ok )/.test(l) && !/failing tests/.test(l)))];
     console.log(summary.join('\n'));
@@ -823,12 +785,10 @@ function checks() {
   process.exitCode = ok ? 0 : 1;
 }
 
-// ---------- cleanup ----------
 function cleanup() {
   const run = runId();
   const scratch = scratchDir(run);
   const evidence = evidenceDir(run);
-  // Only ever delete the run's own directory under $TMPDIR/gauge-verify/.
   if (!scratch.startsWith(SCRATCH_ROOT + sep) || relative(SCRATCH_ROOT, scratch) !== run)
     die(`Refusing to delete ${scratch}`);
   const existed = existsSync(scratch);

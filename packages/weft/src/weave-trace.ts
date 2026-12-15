@@ -1,7 +1,3 @@
-/**
- * `weave.trace@1`, the P9 trace envelope. Weft keeps it as a supported version
- * beside `weft.record@1` rather than converting it (WEFT-CONTRACT.md).
- */
 import { hasCredential } from './credential.js';
 
 export type TraceKind = 'decision' | 'implement' | 'audit' | 'shell' | 'budget' | 'error';
@@ -28,9 +24,7 @@ export type TraceWriteResult =
       readonly reason: 'input' | 'config' | 'disclosure' | 'conflict' | 'cancelled' | 'busy' | 'storage' | 'schema';
     };
 export interface TraceImportPort {
-  /** Identical canonical content is a no-op; different content must conflict. */
   upsert(record: TraceRecord): Promise<void | TraceWriteResult>;
-  /** Transactional adapters validate and commit the entire batch atomically. */
   upsertBatch?(records: readonly TraceRecord[], signal?: AbortSignal): Promise<TraceWriteResult>;
 }
 const keys = ['schema', 'id', 'parentId', 'run_id', 'kind', 'sequence', 'payload'];
@@ -60,9 +54,7 @@ export function validateTrace(value: unknown): value is TraceRecord {
         : typeof v === 'number' && Number.isFinite(v) && v >= 0 && (k !== 'confidence' || v <= 1)),
   );
 }
-/** Caller must remove secrets at the composition boundary, even for opaque ids. */
 export function serializeTrace(record: TraceRecord, redact: (record: TraceRecord) => unknown): string {
-  // Validate and serialize the same snapshot, including nested metric getters.
   const clean: unknown = structuredClone(redact(record));
   if (!validateTrace(clean)) throw new Error('Invalid trace record');
   const payload: Record<string, number | boolean> = {};
@@ -83,7 +75,6 @@ export function serializeTrace(record: TraceRecord, redact: (record: TraceRecord
   );
 }
 export async function importTraceLines(jsonl: string, port: TraceImportPort): Promise<void> {
-  // Validate the whole batch before any database mutation.
   const rows: TraceRecord[] = [];
   for (const line of jsonl.split('\n')) {
     if (!line.trim()) continue;

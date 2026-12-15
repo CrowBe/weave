@@ -40,7 +40,6 @@ test('ordinary ids that start with bearer are not credentials; real token marker
   for (const id of ['Bearer abc', 'bearer\tabc', 'x:Bearer abc', 'sk-abc', 'ghp_abc', 'github_pat_abc'])
     assert.equal(validateTrace({ ...record, id }), false, id);
 });
-// weave.trace@1 JSONL in the form serializeTrace writes. It is a fixture, not live evidence.
 const fixture = readFileSync(new URL('../../fixtures/weave-trace-v1.jsonl', import.meta.url), 'utf8');
 const memoryPort = () => {
   const rows = new Map<string, TraceRecord>();

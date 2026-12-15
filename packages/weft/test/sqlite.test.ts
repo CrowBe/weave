@@ -130,8 +130,6 @@ for (const version of [1, 99]) {
     const path = join(dir, 'trace.db');
     const exec = DatabaseSync.prototype.exec;
     let competed = false;
-    // Deterministically interleave another real connection after the version read,
-    // immediately before this opener acquires its schema transaction.
     t.mock.method(DatabaseSync.prototype, 'exec', function (this: DatabaseSync, sql: string) {
       if (sql === 'BEGIN IMMEDIATE' && !competed) {
         competed = true;
