@@ -33,6 +33,7 @@ export interface ShellHostOptions {
   readonly timer: ShellTimer;
   readonly repo?: RepoCommands;
   readonly tail_chars?: number;
+  readonly baseEnv?: Readonly<Record<string, string>>;
 }
 
 export interface ParsedShellCall {
@@ -82,6 +83,27 @@ export function freezeRepoCommands(repo: RepoCommands): RepoCommands {
     lint: freezeArgv(repo.lint, 'repo.lint'),
     build: freezeArgv(repo.build, 'repo.build'),
   };
+}
+
+export function freezeBaseEnv(baseEnv: Readonly<Record<string, string>> | undefined): Readonly<Record<string, string>> {
+  if (baseEnv === undefined) {
+    return Object.freeze({});
+  }
+  if (typeof baseEnv !== 'object' || baseEnv === null || Array.isArray(baseEnv)) {
+    throw new Error('shell baseEnv is invalid');
+  }
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (
+      key.length === 0 ||
+      key.length > 128 ||
+      !ENV_NAME.test(key) ||
+      typeof value !== 'string' ||
+      value.includes('\0')
+    ) {
+      throw new Error('shell baseEnv is invalid');
+    }
+  }
+  return Object.freeze({ ...baseEnv });
 }
 
 export function parseShellCall(

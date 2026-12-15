@@ -12,6 +12,7 @@ import { decisionLedger, type DecisionLedger } from './ledger.js';
 import { dependencies } from './manifest.js';
 import {
   State,
+  active,
   cardActions,
   objectiveStatus,
   packetsFor,
@@ -31,13 +32,16 @@ import {
   type ReadScope,
   type ReadSource,
   type Receipt,
+  type RequestRecord,
   type Scope,
   type Settlement,
   type Task,
 } from './state.js';
+import { LoomWeft, type WeftPort } from './weft.js';
 
 export { attentionLevel, type AttentionFacts } from './attention.js';
 export type { DecisionLedger } from './ledger.js';
+export type { WeftPort, WeftRecordShape } from './weft.js';
 export {
   branchMove,
   cardActions,
@@ -60,11 +64,14 @@ export interface ArchivePort {
 export interface Ports {
   traceId?: string;
   maxCalls?: number;
+  fastContextBytes?: number;
+  minFastConfidence?: number;
+  weft?: WeftPort;
   disclosedModels?: readonly string[];
   archive?: ArchivePort;
   gateway: Gateway;
   now: () => number;
-  deadline: (kind: Task['kind'] | 'action') => AbortSignal;
+  deadline: (kind: Task['kind'] | 'action', disclosedBytes?: number) => AbortSignal;
   host: Pick<CapabilityHost, 'invoke'>;
   authority: GrantAuthority;
   manifestText?: (ref: string) => string | undefined;
@@ -87,34 +94,90 @@ const simpleCardActions = {
   reopen: 'canReopen',
 } as const;
 
-function project(reports: readonly Objective[], text: string, task: Task) {
-  const selected = task.kind === 'read_inference' ? new Set(task.scope.map((s) => s.id)) : undefined;
+function projectObjective(o: Objective, task: Task, selected?: Set<number>) {
+  const status = objectiveStatus(o);
+  const disclosed = status !== 'queued' && status !== 'cancelled';
   return {
-    text,
+    ...scope(o),
+    source: o.source,
+    status,
+    ...(selected ? { selected: selected.has(o.id) } : {}),
+    ...(disclosed && o.evidence ? { lines: o.evidence.lines, digest: o.evidence.digest } : {}),
+    ...(disclosed && o.changes ? { changes: o.changes } : {}),
+    ...(task.kind === 'read_inference' && disclosed
+      ? {
+          branches: o.branches.map((b) => ({
+            source: b.source,
+            status: b.status,
+            ...(b.evidence
+              ? { lines: b.evidence.lines, digest: b.evidence.digest, dependencies: b.evidence.dependencies }
+              : {}),
+          })),
+        }
+      : {}),
+  };
+}
+
+function project(
+  reports: readonly Objective[],
+  text: string,
+  task: Task,
+  role: Question['role'],
+  fastContextBytes: number,
+) {
+  const selected = task.kind === 'read_inference' ? new Set(task.scope.map((s) => s.id)) : undefined;
+  const projected = reports.map((o) => ({ o, item: projectObjective(o, task, selected) }));
+  const full = {
     total: reports.length,
-    objectives: reports.map((o) => {
-      const status = objectiveStatus(o);
-      const disclosed = status !== 'queued' && status !== 'cancelled';
+    objectives: projected.map((p) => p.item),
+    text,
+  };
+  const fullBytes = Buffer.byteLength(JSON.stringify(full));
+  if (role !== 'fast_decision' || fullBytes <= fastContextBytes) {
+    return { state: full, disclosedBytes: fullBytes, omitted: 0, includedIds: undefined as number[] | undefined };
+  }
+  const rank = (a: (typeof projected)[number], b: (typeof projected)[number]) =>
+    b.o.watermark - a.o.watermark || b.o.id - a.o.id;
+  const ordered = [
+    ...projected.filter((p) => active(p.o)).sort(rank),
+    ...projected.filter((p) => !active(p.o)).sort(rank),
+  ];
+  let used = Buffer.byteLength(
+    JSON.stringify({ total: reports.length, omitted: reports.length, objectives: [], text }),
+  );
+  const kept: (typeof projected)[number][] = [];
+  for (const entry of ordered) {
+    const entryBytes = Buffer.byteLength(JSON.stringify(entry.item)) + (kept.length > 0 ? 1 : 0);
+    if (used + entryBytes > fastContextBytes) continue;
+    kept.push(entry);
+    used += entryBytes;
+  }
+  while (kept.length > 0) {
+    const sorted = [...kept].sort((a, b) => a.o.id - b.o.id);
+    const omitted = reports.length - sorted.length;
+    const candidate = {
+      total: reports.length,
+      ...(omitted ? { omitted } : {}),
+      objectives: sorted.map((p) => p.item),
+      text,
+    };
+    const bytes = Buffer.byteLength(JSON.stringify(candidate));
+    if (bytes <= fastContextBytes) {
       return {
-        ...scope(o),
-        source: o.source,
-        status,
-        ...(selected ? { selected: selected.has(o.id) } : {}),
-        ...(disclosed && o.evidence ? { lines: o.evidence.lines, digest: o.evidence.digest } : {}),
-        ...(disclosed && o.changes ? { changes: o.changes } : {}),
-        ...(task.kind === 'read_inference' && disclosed
-          ? {
-              branches: o.branches.map((b) => ({
-                source: b.source,
-                status: b.status,
-                ...(b.evidence
-                  ? { lines: b.evidence.lines, digest: b.evidence.digest, dependencies: b.evidence.dependencies }
-                  : {}),
-              })),
-            }
-          : {}),
+        state: candidate,
+        disclosedBytes: bytes,
+        omitted,
+        includedIds: sorted.map((p) => p.o.id),
       };
-    }),
+    }
+    kept.pop();
+  }
+  const empty = { total: reports.length, omitted: reports.length, objectives: [], text };
+  return {
+    state: empty,
+    disclosedBytes: Buffer.byteLength(JSON.stringify(empty)),
+    omitted: reports.length,
+    includedIds: [] as number[],
   };
 }
 
@@ -126,9 +189,11 @@ function interaction(s: State, text: string): Input['interaction'] {
     return { kind: 'cancel', id, ...(o ? { expected: scope(o) } : {}) };
   }
   if (
-    /\b(?:stop|cancel|pause|hold on|wait|never ?mind|don['’]t (?:save|write|archive)|do not (?:save|write|archive))\b/i.test(
+    !text.endsWith('?') &&
+    (/^(?:please\s+)?(?:stop|cancel|pause|hold on|wait|never ?mind)(?:\s+(?:everything|all|pending|approvals?|archives?|writes?|saving|archiving|it|that))?[.!]?$/i.test(
       text,
-    )
+    ) ||
+      /^(?:please\s+)?(?:don['’]t|do not)\s+(?:save|write|archive)\b[^?]*$/i.test(text))
   )
     return { kind: 'stop', approvals: s.objectives.filter((o) => o.effect?.state === 'authorized').map(scope) };
   if (s.fenced && statusQuestion(text)) {
@@ -142,7 +207,7 @@ function valid(command: Command) {
   if (command.kind === 'attention')
     return ['normal', 'quiet'].includes(command.mode) && Number.isSafeInteger(command.rev) && command.rev > 0;
   if (command.kind === 'chat')
-    return typeof command.text === 'string' && command.text.trim().length > 0 && command.text.length <= 500;
+    return typeof command.text === 'string' && command.text.trim().length > 0 && command.text.length <= 4000;
   if (command.kind === 'withdraw') return Number.isSafeInteger(command.seq) && command.seq > 0;
   return (
     (['save', 'cancel', 'seen', 'defer', 'reopen', 'retry', 'refresh', 'archive', 'reconcile'].includes(command.kind) ||
@@ -201,6 +266,8 @@ function issueGrant(
 
 class RuntimeCommitter {
   private readonly db: DatabaseSync;
+  private readonly insertEvent: ReturnType<DatabaseSync['prepare']>;
+  private readonly weft: LoomWeft | undefined;
   readonly state = new State();
 
   constructor(
@@ -209,16 +276,24 @@ class RuntimeCommitter {
     traceId: string | undefined,
     private readonly now: () => number,
     private readonly maxCalls: number | undefined,
+    weft?: WeftPort,
+    disclosedModels?: readonly string[],
   ) {
     if (maxCalls !== undefined && (!Number.isSafeInteger(maxCalls) || maxCalls < 0))
       throw Error('Invalid inference call limit');
+    this.weft = weft ? new LoomWeft(weft, disclosedModels ?? []) : undefined;
     this.db = new DatabaseSync(path);
     try {
       this.db.exec(
         'PRAGMA locking_mode=EXCLUSIVE; PRAGMA synchronous=FULL; BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, body TEXT NOT NULL); COMMIT',
       );
-      for (const row of this.db.prepare('SELECT body FROM events ORDER BY id').iterate())
-        this.state.apply(JSON.parse(String(row.body)));
+      this.insertEvent = this.db.prepare('INSERT INTO events(body) VALUES (?)');
+      for (const row of this.db.prepare('SELECT body FROM events ORDER BY id').iterate()) {
+        const event = JSON.parse(String(row.body)) as Event;
+        this.state.apply(event);
+        this.weft?.onEvent(event, this.state);
+      }
+      this.weft?.enable();
       if (traceId && !this.state.traceId) this.commit({ kind: 'trace', id: traceId });
       for (const o of this.state.objectives) {
         if (o.effect?.state === 'authorized' || o.effect?.state === 'dispatched')
@@ -244,7 +319,11 @@ class RuntimeCommitter {
     return { limit: this.maxCalls, reserved, remaining: Math.max(0, this.maxCalls - reserved) };
   }
 
-  reserve(task: Task, question: Question) {
+  reserve(
+    task: Task,
+    question: Question,
+    meta?: { includedIds?: number[]; omitted?: number; disclosedBytes?: number },
+  ) {
     const at = this.now();
     const budget = this.budget;
     if (budget?.remaining === 0) {
@@ -255,9 +334,13 @@ class RuntimeCommitter {
     this.commit({
       kind: 'asked',
       task,
-      question,
+      role: question.role,
+      ...(question.options ? { options: Object.keys(question.options) } : {}),
+      ...(meta?.includedIds ? { includedIds: meta.includedIds } : {}),
+      ...(meta?.omitted ? { omitted: meta.omitted } : {}),
+      ...(meta?.disclosedBytes !== undefined ? { disclosedBytes: meta.disclosedBytes } : {}),
       at,
-      policy: 'inspection-v3',
+      policy: 'inspection-v4',
       attempt: this.state.attempts(task) + 1,
       ...(budget ? { remaining: budget.remaining - 1 } : {}),
     });
@@ -279,8 +362,9 @@ class RuntimeCommitter {
   }
 
   commit(event: Event) {
-    this.db.prepare('INSERT INTO events(body) VALUES (?)').run(JSON.stringify(event));
+    this.insertEvent.run(JSON.stringify(event));
     this.state.apply(event);
+    this.weft?.onEvent(event, this.state);
   }
 
   bindClassified() {
@@ -293,11 +377,17 @@ class RuntimeCommitter {
         this.commit({ kind: 'ambiguous', seq: input.seq });
         break;
       }
-      const route = packets.length
-        ? s.requests.filter((r) => r.task.kind === 'route' && r.task.seq === input.seq).at(-1)
-        : undefined;
-      const chat =
-        route && input.command.kind === 'chat' ? { text: input.command.text, role: route.question.role } : undefined;
+      let route: RequestRecord | undefined;
+      if (packets.length) {
+        for (let i = s.requests.length - 1; i >= 0; i--) {
+          const r = s.requests[i]!;
+          if (r.task.kind === 'route' && r.task.seq === input.seq) {
+            route = r;
+            break;
+          }
+        }
+      }
+      const chat = route && input.command.kind === 'chat' ? { text: input.command.text, role: route.role } : undefined;
       const cancel = input.interaction?.kind === 'cancel' ? s.objectives[input.interaction.id - 1] : undefined;
       let queryScope: { ids: number[]; targeted: boolean } | undefined;
       if (input.route === 'read_inference' && input.command.kind === 'chat') {
@@ -320,7 +410,8 @@ class RuntimeCommitter {
   deliver() {
     const s = this.state;
     if (s.fenced) return;
-    for (const [index, m] of s.messages.entries()) {
+    for (let index = s.firstQueuedMessage; index < s.messages.length; index++) {
+      const m = s.messages[index]!;
       if (m.state !== 'queued' || !m.scope.every((v) => s.current(v))) continue;
       const attention = assessAttention(s, m, this.now());
       this.commit({ kind: 'delivered', index, ...(attention ? { attention } : {}) });
@@ -357,7 +448,7 @@ class RuntimeCommitter {
   submit(raw: Command): Receipt {
     const command = canonical(raw);
     const s = this.state;
-    const prior = s.outbox.find((i) => i.command.key === command.key);
+    const prior = s.outboxByKey.get(command.key);
     if (prior) {
       if (JSON.stringify(prior.command) !== JSON.stringify(command)) throw new Error('Conflicting idempotency key');
       return { seq: prior.seq, accepted: prior.accepted };
@@ -474,6 +565,18 @@ async function invokeBounded(
   }
 }
 
+const validCount = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+const validUnit = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
+
+function validProbabilities(value: unknown): Record<string, number> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (!entries.every(([, entry]) => validUnit(entry))) return undefined;
+  return Object.fromEntries(entries) as Record<string, number>;
+}
+
 const concurrency = { route: 4, read_inference: 2, action: 6 } as const;
 
 export class Loom {
@@ -489,12 +592,23 @@ export class Loom {
     path: string,
     private readonly ports: Ports,
   ) {
-    this.writer = new RuntimeCommitter(path, ports.archive, ports.traceId, ports.now, ports.maxCalls);
+    this.writer = new RuntimeCommitter(
+      path,
+      ports.archive,
+      ports.traceId,
+      ports.now,
+      ports.maxCalls,
+      ports.weft,
+      ports.disclosedModels,
+    );
     this.ports = { ...ports, reads: { ...ports.reads } };
   }
 
   private get state() {
     return this.writer.state;
+  }
+  stateVersion(): number {
+    return this.state.version;
   }
   submit(command: Command) {
     const receipt = this.writer.submit(command);
@@ -516,39 +630,73 @@ export class Loom {
     this.writer.close();
   }
 
-  private question(task: Task): Question {
+  private question(task: Task): {
+    question: Question;
+    includedIds?: number[];
+    omitted?: number;
+    disclosedBytes: number;
+  } {
     const s = this.state;
     const command = s.outbox[task.seq - 1]!.command;
     if (command.kind !== 'chat') throw new Error('Expected chat');
-    const state = project(s.objectives, command.text, task);
+    const fastContextBytes = this.ports.fastContextBytes ?? 786_432;
     if (task.kind === 'route') {
-      const fast = s.attempts(task) < 2;
+      const fast = s.attempts(task) < 2 && !s.escalatedRoutes.has(task.seq);
+      const role: Question['role'] = fast ? 'fast_decision' : 'orchestrator';
+      const { state, disclosedBytes, omitted, includedIds } = project(
+        s.objectives,
+        command.text,
+        task,
+        role,
+        fastContextBytes,
+      );
       return {
-        role: fast ? 'fast_decision' : 'orchestrator',
-        options: routing,
-        instructions:
-          'Classify this chat message. A redirect names one or more existing reports. Never authorize an effect.',
-        state,
+        question: {
+          role,
+          options: routing,
+          instructions:
+            'Classify this chat message. A redirect names one or more existing reports. Never authorize an effect.',
+          state,
+        },
+        ...(includedIds ? { includedIds } : {}),
+        ...(omitted ? { omitted } : {}),
+        disclosedBytes,
       };
     }
+    const { state, disclosedBytes } = project(s.objectives, command.text, task, 'orchestrator', fastContextBytes);
     return {
-      role: 'orchestrator',
-      instructions:
-        'Answer the user question concisely using only the disclosed objective state, evidence, branch dependencies, and recorded changes. Do not invent facts or authorize actions.',
-      state,
+      question: {
+        role: 'orchestrator',
+        instructions:
+          'Answer the user question concisely using only the disclosed objective state, evidence, branch dependencies, and recorded changes. Do not invent facts or authorize actions.',
+        state,
+      },
+      disclosedBytes,
     };
   }
 
   private async decide(task: Task, signal: AbortSignal) {
-    const question = this.question(task);
-    const reservation = this.writer.reserve(task, question);
+    const { question, includedIds, omitted, disclosedBytes } = this.question(task);
+    const reservation = this.writer.reserve(task, question, {
+      ...(includedIds ? { includedIds } : {}),
+      ...(omitted ? { omitted } : {}),
+      disclosedBytes,
+    });
     if (!reservation) return;
     const { request, at } = reservation;
+    const callSignal = AbortSignal.any([signal, this.ports.deadline(task.kind, disclosedBytes)]);
     let decision: Decision | null = null;
     try {
-      const result = await bounded(signal, () => this.ports.gateway(structuredClone(question), signal));
+      const result = await bounded(callSignal, () => this.ports.gateway(structuredClone(question), callSignal));
       const validTokens = [result.inputTokens, result.outputTokens].every((n) => Number.isSafeInteger(n) && n >= 0);
       if (typeof result.model === 'string' && validTokens) {
+        const probabilities = validProbabilities(result.probabilities);
+        const extras: Partial<Decision> = {
+          ...(validCount(result.cachedTokens) ? { cachedTokens: result.cachedTokens } : {}),
+          ...(validCount(result.reasoningTokens) ? { reasoningTokens: result.reasoningTokens } : {}),
+          ...(validUnit(result.confidence) ? { confidence: result.confidence } : {}),
+          ...(probabilities !== undefined ? { probabilities } : {}),
+        };
         if (question.options) {
           if (typeof result.choice === 'string' && Object.hasOwn(question.options, result.choice))
             decision = {
@@ -556,6 +704,7 @@ export class Loom {
               model: result.model,
               inputTokens: result.inputTokens,
               outputTokens: result.outputTokens,
+              ...extras,
             };
         } else if (typeof result.answer === 'string' && result.answer.trim()) {
           decision = {
@@ -563,12 +712,24 @@ export class Loom {
             model: result.model,
             inputTokens: result.inputTokens,
             outputTokens: result.outputTokens,
+            ...extras,
           };
         }
       }
     } catch {}
+    const lowConfidence =
+      question.role === 'fast_decision' &&
+      decision !== null &&
+      typeof decision.confidence === 'number' &&
+      decision.confidence < (this.ports.minFastConfidence ?? 0.45);
     if (!this.closed)
-      this.writer.commit({ kind: 'decided', request, decision, elapsed: Math.max(0, this.ports.now() - at) });
+      this.writer.commit({
+        kind: 'decided',
+        request,
+        decision,
+        elapsed: Math.max(0, this.ports.now() - at),
+        ...(lowConfidence ? { lowConfidence: true } : {}),
+      });
   }
 
   private async inspect(expected: ReadScope, signal: AbortSignal) {
@@ -693,7 +854,13 @@ export class Loom {
     if (activeCount >= concurrency[kind]) return;
     const controller = new AbortController();
     const promise = Promise.resolve()
-      .then(() => (this.closed ? undefined : work(AbortSignal.any([controller.signal, this.ports.deadline(kind)]))))
+      .then(() =>
+        this.closed
+          ? undefined
+          : work(
+              kind === 'action' ? AbortSignal.any([controller.signal, this.ports.deadline(kind)]) : controller.signal,
+            ),
+      )
       .finally(() => {
         this.tasks.delete(key);
       });
@@ -702,7 +869,8 @@ export class Loom {
 
   private schedule(deliver: boolean) {
     const s = this.state;
-    for (const input of s.outbox) {
+    for (let i = s.firstUnboundOutbox; i < s.outbox.length; i++) {
+      const input = s.outbox[i]!;
       if (input.bound || input.route || input.stalled) continue;
       const task = { kind: 'route', seq: input.seq } as const;
       this.launch('route' + input.seq, task.kind, [], (signal) => this.decide(task, signal));

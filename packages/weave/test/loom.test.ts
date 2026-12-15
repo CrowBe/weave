@@ -467,3 +467,150 @@ test('read authority cannot substitute a write effect and grant faults stay bran
   assert.doesNotMatch(o.failure ?? '', /sensitive/);
   assert.match(o.failure ?? '', /grant/i);
 });
+
+test('prefix-first project key order and fastContextBytes compaction prioritize active reports while orchestrator sees all', async (t) => {
+  const seen: { role: string; serialized: string; total: number; omitted?: number | undefined; ids: number[] }[] = [];
+  const loom = runtime({
+    fastContextBytes: 520,
+    gateway: async (q) => {
+      const serialized = JSON.stringify(q.state);
+      const state = q.state as { total: number; omitted?: number; objectives: { id: number }[]; text: string };
+      seen.push({
+        role: q.role,
+        serialized,
+        total: state.total,
+        omitted: state.omitted,
+        ids: state.objectives.map((o) => o.id),
+      });
+      return auto(q);
+    },
+  });
+  t.after(() => loom.close());
+  for (let i = 1; i <= 5; i++) {
+    loom.submit({ kind: 'chat', key: 'i' + i, text: 'Inspect Vision' });
+    await loom.run();
+  }
+  const first = loom.snapshot().objectives[0]!;
+  const second = loom.snapshot().objectives[1]!;
+  const fourth = loom.snapshot().objectives[3]!;
+  loom.submit({ kind: 'save', key: 's1', id: first.id, rev: first.rev, watermark: first.watermark });
+  loom.submit({ kind: 'cancel', key: 'c2', id: second.id, rev: second.rev, watermark: second.watermark });
+  loom.submit({ kind: 'save', key: 's4', id: fourth.id, rev: fourth.rev, watermark: fourth.watermark });
+
+  loom.submit({ kind: 'chat', key: 'q', text: 'Which has the most lines?' });
+  await loom.run();
+
+  const fastCall = seen.find((s) => s.role === 'fast_decision' && s.total === 5)!;
+  const orchCall = seen.find((s) => s.role === 'orchestrator' && s.total === 5)!;
+  assert.ok(fastCall.serialized.startsWith('{"total":'));
+  assert.ok(fastCall.serialized.includes('"text":"Which has the most lines?"}'));
+  assert.ok((fastCall.omitted ?? 0) > 0);
+  assert.equal(fastCall.ids.length + fastCall.omitted!, 5);
+  assert.deepEqual(
+    fastCall.ids,
+    [...fastCall.ids].sort((a, b) => a - b),
+  );
+  assert.ok(fastCall.ids.includes(3));
+  assert.ok(fastCall.ids.includes(5));
+  assert.equal(orchCall.ids.length, 5);
+  assert.equal(orchCall.omitted, undefined);
+});
+
+test('low-confidence fast_decision marks result unaccepted and escalates attempt 2 to orchestrator', async (t) => {
+  const roles: string[] = [];
+  const loom = runtime({
+    disclosedModels: ['fast-m', 'orch-m'],
+    gateway: async (q) => {
+      roles.push(q.role);
+      if (q.role === 'fast_decision') {
+        return { choice: 'clarify', model: 'fast-m', inputTokens: 4, outputTokens: 2, confidence: 0.36 };
+      }
+      return { choice: 'inspect', model: 'orch-m', inputTokens: 8, outputTokens: 3, cachedTokens: 5 };
+    },
+  });
+  t.after(() => loom.close());
+  loom.submit({ kind: 'chat', key: '1', text: 'Inspect Vision' });
+  await loom.run();
+  assert.deepEqual(roles, ['fast_decision', 'orchestrator']);
+  assert.equal(loom.snapshot().objectives[0]?.source, 'Vision');
+  const ledger = loom.decisions();
+  assert.equal(ledger.results[0]?.disposition, 'unaccepted');
+  assert.equal(ledger.results[0]?.confidence, 0.36);
+  assert.equal(ledger.results[1]?.disposition, 'accepted');
+  assert.equal(ledger.results[1]?.cached_tokens, 5);
+});
+
+test('transient read_inference failure retries once before succeeding or surfacing blocker', async (t) => {
+  let queryCalls = 0;
+  let alwaysFail = false;
+  const loom = runtime({
+    gateway: async (q) => {
+      if (!q.options) {
+        queryCalls++;
+        if (alwaysFail || queryCalls === 1) throw new Error('transient failure');
+        return answer('Recovered answer');
+      }
+      return auto(q);
+    },
+  });
+  t.after(() => loom.close());
+  loom.submit({ kind: 'chat', key: '1', text: 'Inspect Vision' });
+  await loom.run();
+  loom.submit({ kind: 'chat', key: '2', text: 'Which has the most lines?' });
+  await loom.run();
+  assert.equal(queryCalls, 2);
+  assert.equal(loom.snapshot().messages.at(-1)?.text, 'Recovered answer');
+
+  alwaysFail = true;
+  queryCalls = 0;
+  loom.submit({ kind: 'chat', key: '3', text: 'Which has the fewest lines?' });
+  await loom.run();
+  assert.equal(queryCalls, 2);
+  const last = loom.snapshot().messages.at(-1)!;
+  assert.equal(last.topic, 'blocker');
+  assert.match(last.text, /Could not answer right now/);
+});
+
+test('questions with stop words route normally, negative directives revoke approvals, and ordinals fourth..tenth and Nth report bind', async (t) => {
+  const loom = runtime({
+    archive: { destination: 'dest:archive', check: () => 'unknown' },
+    gateway: async (q) => {
+      const text = (q.state as { text: string }).text;
+      if (!q.options) return answer('Grounded answer for: ' + text);
+      if (/which|most|fewest|depend|changed/i.test(text)) return decision('read_inference');
+      if (/instead/i.test(text) || text.includes('#')) return decision('redirect');
+      return decision('inspect');
+    },
+  });
+  t.after(() => loom.close());
+  for (let i = 1; i <= 5; i++) {
+    loom.submit({ kind: 'chat', key: 'init' + i, text: 'Inspect Vision' });
+    await loom.run();
+  }
+  const o1 = loom.snapshot().objectives[0]!;
+  loom.submit({ kind: 'archive', key: 'arch1', id: o1.id, rev: o1.rev, watermark: o1.watermark });
+  assert.equal(objectiveStatus(loom.snapshot().objectives[0]!), 'authorized');
+
+  loom.submit({
+    kind: 'chat',
+    key: 'q-wait',
+    text: 'Should we wait before comparing which of #1 and #2 has most lines?',
+  });
+  assert.equal(objectiveStatus(loom.snapshot().objectives[0]!), 'authorized');
+  await loom.run();
+  assert.match(loom.snapshot().messages.at(-1)!.text, /Grounded answer for: Should we wait/);
+
+  const o2 = loom.snapshot().objectives[1]!;
+  loom.submit({ kind: 'archive', key: 'arch2', id: o2.id, rev: o2.rev, watermark: o2.watermark });
+  assert.equal(objectiveStatus(loom.snapshot().objectives[1]!), 'authorized');
+  loom.submit({ kind: 'chat', key: 'no-arch', text: "Don't archive" });
+  assert.equal(objectiveStatus(loom.snapshot().objectives[1]!), 'ready');
+
+  loom.submit({ kind: 'chat', key: 'r4', text: 'Use Architecture for the fourth report instead' });
+  await loom.run();
+  assert.equal(loom.snapshot().objectives[3]?.source, 'Architecture');
+
+  loom.submit({ kind: 'chat', key: 'r5', text: 'Use Glossary for 5th report instead' });
+  await loom.run();
+  assert.equal(loom.snapshot().objectives[4]?.source, 'Glossary');
+});

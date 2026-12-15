@@ -1,8 +1,10 @@
 import { weftLines } from './decisions.ts';
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import type { Gateway } from '@weave/gateway';
 import { liveGateway, workspace, fixture } from './inspection.ts';
 
 const assets = new Map([
@@ -19,12 +21,15 @@ export function liveCallLimit(value: string | undefined) {
 }
 
 export function serve(path: string, key?: string, maxCalls = key ? liveCallLimit(undefined) : undefined) {
-  const { loom, port } = workspace(
-    path,
-    key ? liveGateway(key) : fixture,
-    undefined,
-    maxCalls === undefined ? {} : { maxCalls },
-  );
+  if (key !== undefined && !key.trim()) throw new Error('Missing SubQ key');
+  const traceId = randomUUID();
+  let activeGateway: Gateway = fixture;
+  const { loom, port } = workspace(path, (question, signal) => activeGateway(question, signal), undefined, {
+    traceId,
+    ...(maxCalls === undefined ? {} : { maxCalls }),
+  });
+  const sessionId = port.decisions().trace_id ?? traceId;
+  if (key) activeGateway = liveGateway(key, sessionId);
   let failed = false;
   function wake() {
     void loom.run().catch(() => {
@@ -103,7 +108,7 @@ export function serve(path: string, key?: string, maxCalls = key ? liveCallLimit
       let size = 0;
       for await (const chunk of req) {
         size += chunk.length;
-        if (size > 4096) return send(413, {});
+        if (size > 16384) return send(413, {});
         chunks.push(chunk);
       }
       const receipt = port.write(JSON.parse(Buffer.concat(chunks).toString('utf8')));

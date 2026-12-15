@@ -3,10 +3,12 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { subq } from '@weave/gateway';
 import { validateRecord, type WeftRecord } from '@weave/weft';
 import type { Workspace } from '@weave/tapestry';
+import type { WeftPort, WeftRecordShape } from '@weave/weave';
 import { evaluateAttention } from './attention-eval.ts';
 import { weftLines } from './decisions.ts';
 import { fixture, workspace } from './inspection.ts';
@@ -366,4 +368,129 @@ test('archive reconciliation settles exact copies and refuses missing-file non-c
   assert.equal(existsSync(archiveFile), true);
   const parsed = JSON.parse(readFileSync(archiveFile, 'utf8'));
   assert.equal(parsed.source, 'Vision');
+});
+
+test('compact asked SQLite rows exclude prompts and objectives while preserving identical /decisions.json across restart, and >500-char chat succeeds', async (t) => {
+  const dir = tempDir(t);
+  const db = join(dir, 'compact.sqlite');
+  const app = await startServer(t, db, 6);
+  const longText = 'Inspect Vision ' + 'x'.repeat(1200);
+  assert.equal((await app.post({ kind: 'chat', key: 'long-1', text: longText })).status, 202);
+  let state = await app.waitState((s) => s.cards.length === 1 && s.cards[0]!.canSave);
+  assert.equal(state.cards[0]!.source, 'Vision');
+
+  assert.equal((await app.post({ kind: 'chat', key: 'q-long', text: 'Which has the most lines?' })).status, 202);
+  state = await app.waitState((s) => s.chat.at(-1)?.from === 'loom' && /most lines/i.test(s.chat.at(-1)!.text));
+
+  const decisionsBefore = await (await app.get('/decisions.json')).json();
+  await app.close();
+
+  const rawDb = new DatabaseSync(db, { readOnly: true });
+  try {
+    const rows = rawDb.prepare('SELECT body FROM events ORDER BY id').all() as { body: string }[];
+    const askedRows = rows.map((r) => JSON.parse(r.body)).filter((e) => e.kind === 'asked');
+    assert.equal(askedRows.length, 3);
+    for (const row of askedRows) {
+      assert.equal('question' in row, false);
+      assert.equal('instructions' in row, false);
+      assert.equal('objectives' in row, false);
+      const serialized = JSON.stringify(row);
+      assert.equal(serialized.includes('xxxx'), false);
+      assert.equal(row.policy, 'inspection-v4');
+    }
+  } finally {
+    rawDb.close();
+  }
+
+  const restarted = await startServer(t, db, 6);
+  const decisionsAfter = await (await restarted.get('/decisions.json')).json();
+  assert.deepEqual(decisionsAfter, decisionsBefore);
+});
+
+test('live WeftPort validates emitted records, suppresses SQLite replay, resumes monotonic sequences on recovery, and enriches weftLines', async (t) => {
+  const dir = tempDir(t);
+  const db = join(dir, 'weft-live.sqlite');
+  const firstRecords: WeftRecordShape[] = [];
+  let throwOnce = true;
+  const firstPort: WeftPort = {
+    trace_id: 'trace-live-1',
+    emitter_id: 'loom-main',
+    emit(record) {
+      if (throwOnce) {
+        throwOnce = false;
+        throw new Error('sink hiccup');
+      }
+      firstRecords.push(record);
+      return Promise.reject(new Error('async sink error'));
+    },
+  };
+
+  let calls = 0;
+  const first = workspace(
+    db,
+    async (q) => {
+      calls++;
+      if (calls === 1) {
+        return {
+          choice: 'clarify',
+          model: 'subq-snap-1.3',
+          inputTokens: 4,
+          outputTokens: 2,
+          confidence: 0.3,
+          cachedTokens: 3,
+        };
+      }
+      if (calls === 2) throw new Error('temporary failure');
+      return { ...(await fixture(q)), model: 'subq-savant-1.4', cachedTokens: 6 };
+    },
+    () => 100,
+    { traceId: 'trace-live-1', maxCalls: 8, weft: firstPort },
+  );
+  first.port.write({ kind: 'chat', key: '1', text: 'Inspect Vision' });
+  await first.loom.run();
+  const ready = first.port.read().cards[0]!;
+  first.port.write({ kind: 'archive', key: 'arch', id: ready.id, rev: ready.rev, watermark: ready.watermark });
+
+  const ledger = first.port.decisions();
+  const lines = weftLines(ledger).trim().split('\n');
+  const parsedLines = lines.map((line) => JSON.parse(line) as WeftRecord);
+  assert.ok(parsedLines.every((r) => validateRecord(r).ok));
+  assert.ok(parsedLines.some((r) => r.kind === 'route.selected' && r.fields.prefix_cache === 'hit'));
+  assert.ok(parsedLines.some((r) => r.kind === 'judgment' && r.fields.accepted === false));
+
+  assert.ok(firstRecords.length >= 6);
+  for (const r of firstRecords) {
+    assert.equal(validateRecord(r).ok, true);
+  }
+  assert.ok(firstRecords.some((r) => r.kind === 'context.assembled'));
+  assert.ok(firstRecords.some((r) => r.kind === 'budget'));
+  assert.ok(firstRecords.some((r) => r.kind === 'route.selected' && r.fields.prefix_cache === 'hit'));
+  assert.ok(firstRecords.some((r) => r.kind === 'judgment' && r.fields.accepted === false));
+  assert.ok(firstRecords.some((r) => r.kind === 'error' && r.fields.code === 'decision_unavailable'));
+  assert.ok(firstRecords.some((r) => r.kind === 'action.transition' && r.fields.operation === 'source.inspect'));
+
+  first.loom.close();
+
+  const recoveryRecords: WeftRecordShape[] = [];
+  const secondPort: WeftPort = {
+    trace_id: 'trace-live-1',
+    emitter_id: 'loom-main',
+    emit(record) {
+      recoveryRecords.push(record);
+    },
+  };
+  const second = workspace(db, fixture, () => 200, { traceId: 'trace-live-1', maxCalls: 8, weft: secondPort });
+  t.after(() => second.loom.close());
+  assert.equal(recoveryRecords.length, 1);
+  assert.equal(recoveryRecords[0]!.sequence, 0);
+  assert.equal(recoveryRecords[0]!.kind, 'action.transition');
+  assert.equal(recoveryRecords[0]!.fields.operation, 'report.archive');
+  assert.equal(recoveryRecords[0]!.fields.state, 'cancelled');
+  assert.equal(validateRecord(recoveryRecords[0]!).ok, true);
+
+  const v1 = second.loom.stateVersion();
+  const read1 = second.port.read();
+  const read2 = second.port.read();
+  assert.equal(second.loom.stateVersion(), v1);
+  assert.deepEqual(read1, read2);
 });

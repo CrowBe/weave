@@ -142,13 +142,57 @@ export type Task =
   | { kind: 'route'; seq: number }
   | { kind: 'read_inference'; seq: number; scope: Scope[]; targeted: boolean };
 
+export interface RequestObjectiveSummary {
+  id: number;
+  rev: number;
+  watermark: number;
+  source: Source;
+  status: ObjectiveStatus;
+  selected?: boolean;
+  lines?: number;
+}
+
+export interface RequestRecord {
+  task: Task;
+  role: Question['role'];
+  options: string[];
+  at: number;
+  policy?: string;
+  attempt?: number;
+  remaining?: number;
+  total: number;
+  omitted?: number;
+  disclosedBytes?: number;
+  objectives: RequestObjectiveSummary[];
+}
+
 export type Event =
   | { kind: 'received'; input: Input }
   | { kind: 'ambiguous'; seq: number }
   | { kind: 'trace'; id: string }
   | { kind: 'limited'; task: Task; at: number; limit: number }
-  | { kind: 'asked'; task: Task; question: Question; at: number; policy?: string; attempt?: number; remaining?: number }
-  | { kind: 'decided'; request: number; decision: Decision | null; elapsed: number; interrupted?: boolean }
+  | {
+      kind: 'asked';
+      task: Task;
+      role?: Question['role'];
+      options?: string[];
+      includedIds?: number[];
+      omitted?: number;
+      disclosedBytes?: number;
+      question?: Question;
+      at: number;
+      policy?: string;
+      attempt?: number;
+      remaining?: number;
+    }
+  | {
+      kind: 'decided';
+      request: number;
+      decision: Decision | null;
+      elapsed: number;
+      interrupted?: boolean;
+      lowConfidence?: boolean;
+    }
   | {
       kind: 'bound';
       seq: number;
@@ -165,9 +209,15 @@ export type Event =
 export const statusQuestion = (text: string) =>
   /^(status|what (?:is|are) (?:you|we) (?:doing|working on)|what['’]s happening)\??$/i.test(text.trim());
 
+const ordinals = ['first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth'];
+
 export function reportNumbers(text: string) {
-  return [...text.matchAll(/#(\d+)\b|\b(first|second|third)\b/gi)].map((match) =>
-    match[1] ? Number(match[1]) : ['first', 'second', 'third'].indexOf(match[2]!.toLowerCase()) + 1,
+  return [
+    ...text.matchAll(
+      /#([1-9]\d*)\b|\b([1-9]\d*)(?:st|nd|rd|th)\s+report\b|\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\b/gi,
+    ),
+  ].map((match) =>
+    match[1] ? Number(match[1]) : match[2] ? Number(match[2]) : ordinals.indexOf(match[3]!.toLowerCase()) + 1,
   );
 }
 
@@ -362,19 +412,27 @@ function summarizeChanges(previous: DeliveredReport, current: DeliveredReport) {
 }
 
 export class State {
+  version = 0;
   attention: { mode: Mode; rev: number } = { mode: 'normal', rev: 1 };
   readonly outbox: Input[] = [];
+  readonly outboxByKey = new Map<string, Input>();
   readonly objectives: Objective[] = [];
   readonly packets: Packet[] = [];
+  readonly latestPacketById = new Map<number, Packet>();
   readonly deliveredEvidence: DeliveredReport[] = [];
+  readonly deliveredByReport = new Map<number, DeliveredReport[]>();
   readonly messages: Message[] = [];
   readonly limits: Extract<Event, { kind: 'limited' }>[] = [];
-  readonly requests: Extract<Event, { kind: 'asked' }>[] = [];
+  readonly requests: RequestRecord[] = [];
+  readonly attemptCounts = new Map<string, number>();
   readonly results: (Extract<Event, { kind: 'decided' }> & { obsolete: boolean })[] = [];
   readonly unsettled = new Set<number>();
+  readonly escalatedRoutes = new Set<number>();
   readonly pendingQueries = new Map<number, { ids: number[]; targeted: boolean; wait: number[] }>();
   traceId?: string;
   classifiedThrough = 0;
+  firstUnboundOutbox = 0;
+  firstQueuedMessage = 0;
 
   current(s: Scope) {
     const o = this.objectives[s.id - 1];
@@ -384,10 +442,10 @@ export class State {
     return this.classifiedThrough < this.outbox.length;
   }
   latestPacket(id: number) {
-    return this.packets.filter((p) => p.id === id).at(-1)!;
+    return this.latestPacketById.get(id)!;
   }
   attempts(task: Task) {
-    return this.requests.filter(({ task: prior }) => prior.kind === task.kind && prior.seq === task.seq).length;
+    return this.attemptCounts.get(task.kind + '-' + task.seq) ?? 0;
   }
 
   private say(seq: number, text: string, scope: Scope[] = [], corrects?: number, topic?: AttentionFacts['topic']) {
@@ -404,7 +462,9 @@ export class State {
   }
 
   private invalidate(id: number, seq: number, correct = true) {
-    for (const [i, m] of this.messages.entries()) {
+    const start = correct ? 0 : this.firstQueuedMessage;
+    for (let i = start; i < this.messages.length; i++) {
+      const m = this.messages[i]!;
       if (!m.scope.some((s) => s.id === id)) continue;
       if (m.state === 'queued') m.state = 'withdrawn';
       else if (correct && m.state === 'delivered' && !this.messages.some((other) => other.corrects === i))
@@ -421,6 +481,7 @@ export class State {
     if (packet.previous !== null)
       this.invalidate(packet.id, packet.watermark, packet.basis?.interpretation !== 'inspect');
     this.packets.push(packet);
+    this.latestPacketById.set(packet.id, packet);
     this.objectives[packet.id - 1] = {
       ...scope(packet),
       source: packet.source,
@@ -495,10 +556,11 @@ export class State {
     return (!task.targeted && task.scope.length !== this.objectives.length) || task.scope.some((s) => !this.current(s));
   }
 
-  private settle(task: Task, decision: Decision | null) {
+  private settle(task: Task, decision: Decision | null, lowConfidence = false) {
     if (task.kind === 'route') {
       const input = this.outbox[task.seq - 1]!;
-      if (decision?.choice) input.route = decision.choice as Route;
+      if (lowConfidence) this.escalatedRoutes.add(task.seq);
+      else if (decision?.choice) input.route = decision.choice as Route;
       else if (this.attempts(task) >= 3) this.stall(task.seq);
       return;
     }
@@ -511,8 +573,9 @@ export class State {
       }
       return;
     }
-    this.pendingQueries.delete(task.seq);
     if (!decision?.answer) {
+      if (this.attempts(task) < 2) return;
+      this.pendingQueries.delete(task.seq);
       this.say(
         task.seq,
         'Could not answer right now. Ask again or review the Attention Deck.',
@@ -522,15 +585,18 @@ export class State {
       );
       return;
     }
+    this.pendingQueries.delete(task.seq);
     this.say(task.seq, decision.answer, task.scope);
   }
 
   apply(event: Event) {
+    this.version++;
     switch (event.kind) {
       case 'received': {
         const { input } = event;
         const { command: c, seq } = input;
         this.outbox.push(input);
+        this.outboxByKey.set(input.command.key, input);
         if (!input.accepted) break;
         if (c.kind === 'chat') {
           this.messages.push({ seq, text: c.text, from: 'user', state: 'delivered', scope: [] });
@@ -646,16 +712,79 @@ export class State {
         }
         break;
       }
-      case 'asked':
+      case 'asked': {
         this.unsettled.add(this.requests.length);
-        this.requests.push(event);
+        const key = event.task.kind + '-' + event.task.seq;
+        this.attemptCounts.set(key, (this.attemptCounts.get(key) ?? 0) + 1);
+        if (event.question) {
+          const legacy = event.question.state as {
+            total?: number;
+            omitted?: number;
+            objectives: (Pick<Objective, 'id' | 'rev' | 'watermark' | 'source'> & {
+              status?: ObjectiveStatus;
+              phase?: ObjectiveStatus;
+              lines?: number;
+              selected?: boolean;
+            })[];
+          };
+          this.requests.push({
+            task: event.task,
+            role: event.question.role,
+            options: event.question.options ? Object.keys(event.question.options) : [],
+            at: event.at,
+            ...(event.policy !== undefined ? { policy: event.policy } : {}),
+            ...(event.attempt !== undefined ? { attempt: event.attempt } : {}),
+            ...(event.remaining !== undefined ? { remaining: event.remaining } : {}),
+            total: legacy.total ?? legacy.objectives.length,
+            ...(legacy.omitted !== undefined ? { omitted: legacy.omitted } : {}),
+            ...(event.disclosedBytes !== undefined ? { disclosedBytes: event.disclosedBytes } : {}),
+            objectives: legacy.objectives.map(({ id, rev, watermark, source, status, phase, lines, selected }) => ({
+              id,
+              rev,
+              watermark,
+              source,
+              status: (status ?? phase)!,
+              ...(selected !== undefined ? { selected } : {}),
+              ...(lines !== undefined ? { lines } : {}),
+            })),
+          });
+        } else {
+          const included = event.includedIds ? new Set(event.includedIds) : undefined;
+          const selected =
+            event.task.kind === 'read_inference' ? new Set(event.task.scope.map((s) => s.id)) : undefined;
+          const pool = included ? this.objectives.filter((o) => included.has(o.id)) : this.objectives;
+          this.requests.push({
+            task: event.task,
+            role: event.role!,
+            options: event.options ?? [],
+            at: event.at,
+            ...(event.policy !== undefined ? { policy: event.policy } : {}),
+            ...(event.attempt !== undefined ? { attempt: event.attempt } : {}),
+            ...(event.remaining !== undefined ? { remaining: event.remaining } : {}),
+            total: this.objectives.length,
+            ...(event.omitted !== undefined ? { omitted: event.omitted } : {}),
+            ...(event.disclosedBytes !== undefined ? { disclosedBytes: event.disclosedBytes } : {}),
+            objectives: pool.map((o) => {
+              const status = objectiveStatus(o);
+              const disclosed = status !== 'queued' && status !== 'cancelled';
+              return {
+                ...scope(o),
+                source: o.source,
+                status,
+                ...(selected ? { selected: selected.has(o.id) } : {}),
+                ...(disclosed && o.evidence ? { lines: o.evidence.lines } : {}),
+              };
+            }),
+          });
+        }
         break;
+      }
       case 'decided': {
         this.unsettled.delete(event.request);
         const { task } = this.requests[event.request]!;
-        const obsolete = task.kind === 'read_inference' && this.staleQuery(task);
+        const obsolete = (task.kind === 'read_inference' && this.staleQuery(task)) || !!event.lowConfidence;
         this.results.push({ ...event, obsolete });
-        this.settle(task, event.decision);
+        this.settle(task, event.decision, !!event.lowConfidence);
         break;
       }
       case 'bound': {
@@ -782,7 +911,8 @@ export class State {
         for (const s of m.scope) {
           const o = this.current(s);
           if (o?.phase === 'queued' && m.seq === o.watermark) {
-            const previous = this.deliveredEvidence.filter((item) => item.report === o.id).at(-1);
+            const byReport = this.deliveredByReport.get(o.id);
+            const previous = byReport?.at(-1);
             const current: DeliveredReport = {
               report: o.id,
               packet: this.latestPacket(o.id).watermark,
@@ -793,6 +923,8 @@ export class State {
             const changes = previous && summarizeChanges(previous, current);
             if (changes) o.changes = changes;
             this.deliveredEvidence.push(current);
+            if (byReport) byReport.push(current);
+            else this.deliveredByReport.set(o.id, [current]);
             o.phase = 'ready';
             o.rev++;
           }
@@ -801,5 +933,8 @@ export class State {
       }
     }
     while (this.outbox[this.classifiedThrough]?.bound) this.classifiedThrough++;
+    while (this.outbox[this.firstUnboundOutbox]?.bound) this.firstUnboundOutbox++;
+    while (this.firstQueuedMessage < this.messages.length && this.messages[this.firstQueuedMessage]!.state !== 'queued')
+      this.firstQueuedMessage++;
   }
 }

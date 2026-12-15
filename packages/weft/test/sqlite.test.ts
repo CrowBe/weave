@@ -279,3 +279,54 @@ test('existing TraceImportPort parser uses one transaction and canonical identit
     store.close();
   }
 });
+test('importJsonl supports weft.record@1 across all tables, torn lines, deduplication and malformed rejection', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'weft-jsonl-v1-'));
+  const path = join(dir, 'trace.db');
+  try {
+    const result = openTraceStore(path, options);
+    assert.ok(result.ok);
+    if (!result.ok) return;
+    const fixtures = JSON.parse(readFileSync(new URL('../../fixtures/records.json', import.meta.url), 'utf8')) as {
+      valid: { record: import('../src/types.js').WeftRecord }[];
+    };
+    const kinds = ['cycle.weighed', 'inference.attempt', 'capability.invoked', 'error', 'budget'] as const;
+    const records = kinds.map((kind) => fixtures.valid.find((item) => item.record.kind === kind)!.record);
+    const jsonl = records.map((record) => JSON.stringify(record)).join('\n') + '\n';
+    assert.deepEqual(await result.store.importJsonl(jsonl), {
+      ok: true,
+      inserted: records.length,
+      torn: false,
+    });
+    const raw = new DatabaseSync(path);
+    assert.equal(raw.prepare('SELECT count(*) AS n FROM runs').get()!.n, 1);
+    assert.equal(raw.prepare('SELECT count(*) AS n FROM spans').get()!.n, records.length);
+    assert.equal(raw.prepare('SELECT count(*) AS n FROM decisions').get()!.n, 1);
+    assert.equal(raw.prepare('SELECT count(*) AS n FROM model_calls').get()!.n, 1);
+    assert.equal(raw.prepare('SELECT count(*) AS n FROM tool_calls').get()!.n, 1);
+    assert.equal(raw.prepare('SELECT count(*) AS n FROM errors').get()!.n, 1);
+    assert.equal(raw.prepare('SELECT count(*) AS n FROM budget_events').get()!.n, 1);
+    assert.deepEqual(await result.store.importJsonl(jsonl), { ok: true, inserted: 0, torn: false });
+    const judgment = fixtures.valid.find((item) => item.record.kind === 'judgment')!.record;
+    assert.deepEqual(await result.store.importJsonl(JSON.stringify(judgment) + '\n{"schema":"weft.record@1"'), {
+      ok: true,
+      inserted: 1,
+      torn: true,
+    });
+    assert.equal(raw.prepare('SELECT count(*) AS n FROM spans').get()!.n, records.length + 1);
+    assert.equal(raw.prepare('SELECT count(*) AS n FROM decisions').get()!.n, 2);
+    const snapshot = result.store.read();
+    const malformed = [
+      JSON.stringify({ schema: 'weft.record@1' }) + '\n',
+      JSON.stringify({ ...judgment, record_id: 'bad id' }) + '\n',
+      JSON.stringify({ ...judgment, record_id: 'extra-field', extra: true }) + '\n',
+    ];
+    for (const bad of malformed) {
+      assert.deepEqual(await result.store.importJsonl(bad), { ok: false, reason: 'input' });
+    }
+    assert.deepEqual(result.store.read(), snapshot);
+    raw.close();
+    result.store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

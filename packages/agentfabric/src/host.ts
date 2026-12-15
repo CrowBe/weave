@@ -31,6 +31,7 @@ import { REPO_BUILD, REPO_LINT, REPO_TEST, SHELL_RUN, shellCatalogue } from './s
 import {
   SHELL_TAIL_CHARS,
   containsSecret,
+  freezeBaseEnv,
   freezeRepoCommands,
   isRepoOperation,
   isShellOperation,
@@ -232,6 +233,7 @@ export class AgentFabricHost implements CapabilityHost {
   private readonly cliProcessGroupProbe: (pgid: number) => ProcessGroupState;
   private readonly gateway: FabricInferencePort | undefined;
   private readonly shellOptions: ShellHostOptions | undefined;
+  private readonly baseShellEnv: Readonly<Record<string, string>>;
   private readonly repoCommands: RepoCommands | undefined;
   private readonly shellTraceLog: ShellTraceRecord[] = [];
   private readonly shellSpawns: { argv: string[]; env_names: string[] }[] = [];
@@ -266,6 +268,7 @@ export class AgentFabricHost implements CapabilityHost {
     this.faults = { ...options.faults };
     this.gateway = options.gateway;
     this.shellOptions = options.shell;
+    this.baseShellEnv = freezeBaseEnv(options.shell?.baseEnv);
     this.repoCommands = options.shell?.repo === undefined ? undefined : freezeRepoCommands(options.shell.repo);
     const base = options.contracts ?? FIXTURE_CONTRACTS;
     const extras = options.shell ? shellCatalogue(this.repoCommands !== undefined) : [];
@@ -2013,7 +2016,7 @@ export class AgentFabricHost implements CapabilityHost {
       const result = await runProcess({
         argv: open.shellArgv,
         cwd: resource.locator,
-        env: open.shellEnv,
+        env: { ...this.baseShellEnv, ...open.shellEnv },
         stdin: open.shellStdin,
         timeout_ms: open.shellTimeout,
         signal: open.abort.signal,

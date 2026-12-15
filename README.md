@@ -19,25 +19,25 @@ Supporting packages:
 
 Use Node 26+ and npm 10+. Run `npm ci` and `npm run workspace`, then open [the local workspace](http://127.0.0.1:5187). By default, inference uses deterministic fixtures. Both modes run Fabric's real `source.inspect` capability over the three project documents and three package manifests. Each assignment takes a fresh snapshot of a registered file. Choose **Recheck source** on a ready card after editing a file; earlier digests remain in source history, and change summaries are computed on delivery.
 
-1. Send “Inspect Vision and Architecture”. Fast Decision binds both reports and runs parallel Fabric reads directly.
+1. Send “Inspect Vision and Architecture”. Fast Decision binds both reports and runs parallel Fabric reads directly (chat supports up to 4,000 characters, `#N`, `Nth report`, and ordinals `first` through `tenth`).
 2. Send “Use Glossary for #2 instead”. Follow **View earlier reply** on the correction in chat to see which result it replaced, and expand source history to inspect provenance and digests.
-3. Ask read-only questions (“Which has the most lines?”, “Which packages depend on Weft?”, “What changed in #1?”) to exercise the Orchestrator's tight read-inference loop over disclosed evidence. Send “Status” to check progress.
+3. Ask read-only questions (“Which has the most lines?”, “Which packages depend on Weft?”, “What changed in #1?”) to exercise the Orchestrator's tight read-inference loop (with 1-retry on transient failure or changed targets). Send “Status” to check progress.
 4. Try **Defer**, **Reopen**, **Recheck source**, or **Undo** / redirect from the Attention Deck.
 5. Save or locally archive one report, download it as JSON, and cancel the other. Restart the workspace to check persistence.
 
 Send “Inspect repository” to read the Fabric, Weft, and Gauge package manifests in parallel under one objective. Each branch tracks its own `branch_rev`, line count, digest, and direct dependencies among Fabric, AgentSOP, Weft, and Gauge. Retry re-runs only failed reads.
 
-Send “Cancel #2” to stop a specific active report, or “Stop” to revoke pending archive approvals without recalling a dispatched write. If classification stalls, “Status” identifies the blocking message; resolve an ambiguous redirect from the intended card or withdraw the message.
+Send “Cancel #2” to stop a specific active report, or “Stop” / “Don't archive” to revoke pending archive approvals without recalling a dispatched write (questions containing words like “wait” or “stop” route normally). If classification stalls—or a low-confidence fast decision escalates to the Orchestrator—use “Status” to inspect progress, or resolve/withdraw a stalled message from the Attention Deck.
 
 For a separate write through Fabric, choose **Archive JSON locally** on a ready report. One approval creates one JSON file under `.local/inspection.sqlite.reports/` (or `.local/subq.sqlite.reports/` in live mode) via Loom's durable effect lifecycle (`authorized → dispatched → completed | failed | cancelled_before_effect | uncertain_effect`). Chat and model responses cannot grant this permission. If the workspace stops during the write, **Check archive** reconciles against the approved bytes and Fabric stop evidence without overwriting or auto-retrying.
 
 Turn on **Quiet mode** to review inspection results and clarifications in the Attention Deck. Normal mode also keeps routine results in the deck after 30 seconds or a change of subject, and suppresses repeated chat interruptions for identical unresolved read failures.
 
-Open **Decision records** for redacted decision snapshots and validated Weft JSONL traces. Run `npm run --silent eval:attention` to replay eight local synthetic cases against immediate clarification using Gauge (`info_only`).
+Open **Decision records** for redacted decision snapshots (compact `asked` SQLite metadata, confidence, and token cache telemetry) and validated Weft JSONL traces (`LoomWeft` also streams live `weft.record@1` events via `WeftPort`). Run `npm run --silent eval:attention` to replay eight local synthetic cases against immediate clarification using Gauge (`info_only`).
 
 ### Optional live inference
 
-With `SUBQ_API_KEY` set in the process environment or `.env.local`, run `npm run workspace -- --live`. [SubQ Snap](https://docs.subq.ai/endpoints/decisions-api) (`subq-snap-1.3`) handles fast decisions and [SubQ Savant](https://docs.subq.ai/endpoints/chat-completions-api) (`subq-savant-1.4`) handles tight read-inference and routing escalation. Live mode sends chat requests, document names, report states, and disclosed evidence metadata to SubQ; document bodies and host references stay local. Provider usage may incur charges.
+With `SUBQ_API_KEY` set in the process environment or `.env.local`, run `npm run workspace -- --live`. [SubQ Snap](https://docs.subq.ai/endpoints/decisions-api) (`subq-snap-1.3`) handles fast decisions (bounded by `fastContextBytes`, prefix-first projections, and low-confidence escalation via `minFastConfidence`) and [SubQ Savant](https://docs.subq.ai/endpoints/chat-completions-api) (`subq-savant-1.4`) handles tight read-inference and routing escalation with workspace session affinity, adaptive deadlines, and 429 retry backoff. Live mode sends chat requests, document names, report states, and disclosed evidence metadata to SubQ; document bodies and host references stay local. Provider usage may incur charges.
 
 Live mode defaults to **32 model calls per database** (configurable via `WEAVE_MAX_CALLS`, `0` disables new inference). The local SQLite files are `.local/inspection.sqlite` and `.local/subq.sqlite`.
 

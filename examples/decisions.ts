@@ -40,10 +40,31 @@ export function weftLines(ledger: DecisionLedger) {
               { rel: 'caused_by', record_id: 'attempt-' + previous },
             ]
           : [],
-        fields: { request_ref, routed_unit },
+        fields: {
+          request_ref,
+          routed_unit,
+          ...(result.cached_tokens && result.cached_tokens > 0 ? { prefix_cache: 'hit' as const } : {}),
+        },
       });
     }
     routes.set(result.request, route!);
+    if (result.confidence !== null) {
+      emit({
+        ...envelope,
+        sequence: lines.length,
+        kind: 'judgment',
+        record_id: 'judgment-' + result.request,
+        parent_id: route!.id,
+        links: [],
+        fields: {
+          site: snapshot.role,
+          request_ref,
+          accepted: result.disposition === 'accepted',
+          confidence: result.confidence,
+          routed_unit,
+        },
+      });
+    }
     const record_id = 'attempt-' + result.request;
     emit({
       ...envelope,
@@ -71,7 +92,10 @@ export function weftLines(ledger: DecisionLedger) {
         record_id: 'error-' + result.request,
         parent_id: record_id,
         links: [],
-        fields: { code: 'decision_unavailable', retryable: snapshot.task.kind === 'route' && snapshot.attempt < 3 },
+        fields: {
+          code: 'decision_unavailable',
+          retryable: snapshot.task.kind === 'route' ? snapshot.attempt < 3 : snapshot.attempt < 2,
+        },
       });
     }
   }

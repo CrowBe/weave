@@ -11,10 +11,14 @@ import {
 import type { Workspace } from '@weave/tapestry';
 
 export function bind(loom: Loom) {
+  let cachedVersion = -1;
+  let cachedWorkspace: Workspace | undefined;
   return {
     decisions: (): DecisionLedger => loom.decisions(),
     write: (command: Command) => loom.submit(command),
     read(): Workspace {
+      const version = loom.stateVersion();
+      if (cachedWorkspace && cachedVersion === version) return structuredClone(cachedWorkspace);
       const {
         budget,
         attention,
@@ -26,18 +30,57 @@ export function bind(loom: Loom) {
         objectives,
         archiveEnabled,
       } = loom.snapshot();
-      const pending = outbox.filter((i) => !i.bound).length;
+      let pending = 0;
+      const stalled: number[] = [];
+      for (const i of outbox) {
+        if (!i.bound) pending++;
+        if (i.stalled) stalled.push(i.seq);
+      }
+      const evidenceByReportPacket = new Map<string, (typeof deliveredEvidence)[number]>();
+      for (const e of deliveredEvidence) {
+        const key = e.report + ':' + e.packet;
+        if (!evidenceByReportPacket.has(key)) evidenceByReportPacket.set(key, e);
+      }
+      const packetsBySeq = new Map<number, number[]>();
+      const packetsByObjective = new Map<number, (typeof packets)[number][]>();
+      for (const p of packets) {
+        let byObj = packetsByObjective.get(p.id);
+        if (!byObj) {
+          byObj = [];
+          packetsByObjective.set(p.id, byObj);
+        }
+        byObj.push(p);
+        let byWatermark = packetsBySeq.get(p.watermark);
+        if (!byWatermark) {
+          byWatermark = [];
+          packetsBySeq.set(p.watermark, byWatermark);
+        }
+        byWatermark.push(p.id);
+        const resolves = p.basis?.resolves;
+        if (resolves !== undefined && resolves !== p.watermark) {
+          let byResolves = packetsBySeq.get(resolves);
+          if (!byResolves) {
+            byResolves = [];
+            packetsBySeq.set(resolves, byResolves);
+          }
+          byResolves.push(p.id);
+        }
+      }
       const visible = (m: (typeof messages)[number]) => m.state === 'delivered' && m.attention?.level !== 'surface';
       const corrections = new Map<number, number>();
+      const noticeBySeqAndObj = new Map<string, (typeof messages)[number]>();
       for (const [index, m] of messages.entries()) {
         if (m.corrects !== undefined && visible(m) && visible(messages[m.corrects]!))
           corrections.set(m.corrects, index + 1);
+        if (m.attention) {
+          for (const s of m.scope) noticeBySeqAndObj.set(m.seq + ':' + s.id, m);
+        }
       }
-      return {
+      const workspace: Workspace = {
         ...(budget ? { budget } : {}),
         attention,
         pending,
-        stalled: outbox.filter((i) => i.stalled).map((i) => i.seq),
+        stalled,
         chat: messages.flatMap((m, index) =>
           !visible(m)
             ? []
@@ -47,10 +90,7 @@ export function bind(loom: Loom) {
                   from: m.from,
                   text: m.text,
                   seq: m.seq,
-                  reports:
-                    m.from === 'user'
-                      ? packets.filter((p) => p.watermark === m.seq || p.basis?.resolves === m.seq).map((p) => p.id)
-                      : m.scope.map((s) => s.id),
+                  reports: m.from === 'user' ? [...(packetsBySeq.get(m.seq) ?? [])] : m.scope.map((s) => s.id),
                   ...(m.corrects !== undefined ? { corrects: messages[m.corrects]!.seq } : {}),
                   ...(m.corrects !== undefined && corrections.has(m.corrects) ? { correctsReply: m.corrects + 1 } : {}),
                   ...(corrections.has(index) ? { supersededBy: corrections.get(index)! } : {}),
@@ -61,21 +101,23 @@ export function bind(loom: Loom) {
           const status = objectiveStatus(o);
           const { responsible_party, reason } = nextMove(o);
           const actions = cardActions(o, classifiedThrough < outbox.length, archiveEnabled, outbox[classifiedThrough]);
-          const history = packets
-            .filter((p) => p.id === o.id)
-            .map((p) => {
-              const proof = deliveredEvidence.find((e) => e.report === p.id && e.packet === p.watermark);
-              return {
-                source: p.source,
-                seq: p.watermark,
-                ...(p.basis ? { basis: p.basis } : {}),
-                ...(proof ? { digest: proof.evidence.digest } : {}),
-              };
-            });
-          const previous = history.filter((p) => p.source !== o.source).at(-1)?.source;
-          const notice = messages
-            .filter((m) => m.attention && m.seq === o.watermark && m.scope.some((s) => s.id === o.id))
-            .at(-1);
+          const history = (packetsByObjective.get(o.id) ?? []).map((p) => {
+            const proof = evidenceByReportPacket.get(p.id + ':' + p.watermark);
+            return {
+              source: p.source,
+              seq: p.watermark,
+              ...(p.basis ? { basis: p.basis } : {}),
+              ...(proof ? { digest: proof.evidence.digest } : {}),
+            };
+          });
+          let previous: string | undefined;
+          for (let i = history.length - 1; i >= 0; i--) {
+            if (history[i]!.source !== o.source) {
+              previous = history[i]!.source;
+              break;
+            }
+          }
+          const notice = noticeBySeqAndObj.get(o.watermark + ':' + o.id);
           return {
             attention: notice?.attention?.level ?? (status === 'uncertain_effect' ? 'surface' : 'ambient'),
             id: o.id,
@@ -104,6 +146,9 @@ export function bind(loom: Loom) {
           };
         }),
       };
+      cachedVersion = version;
+      cachedWorkspace = workspace;
+      return structuredClone(workspace);
     },
   };
 }

@@ -20,6 +20,7 @@ import {
   SHELL_RUN,
   type ShellHostOptions,
 } from '@weave/agentfabric';
+import { freezeBaseEnv } from '../src/shell.js';
 
 const CANARY = 'canary-secret-9f3a2c7b-NOT-ON-ARGV';
 const STUB = fileURLToPath(new URL('../../test/fixtures/stub-cli.mjs', import.meta.url));
@@ -916,6 +917,94 @@ describe('repo.test, repo.lint, and repo.build', () => {
       assert.equal(JSON.stringify(lines).includes(CANARY), false);
     } finally {
       rmSync(world.dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('shell.baseEnv', () => {
+  it('passes baseEnv to the child even when argv contains its path and keeps env_allow secret protections', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'weave-shell-base-env-'));
+    const homeDir = join(dir, 'home');
+    const time = testTime();
+    const authority = createGrantAuthority();
+    const host = new AgentFabricHost({
+      authority,
+      shell: {
+        env: envPort(),
+        clock: time.clock,
+        timer: time.timer,
+        baseEnv: {
+          HOME: homeDir,
+          CANARY: 'non-secret-base-value',
+        },
+      },
+    });
+    const cwd = host.registerWorkspace(dir);
+    try {
+      const homeOutcome = succeeded(
+        await invoke(
+          host,
+          grant(authority, SHELL_RUN.id, cwd, 'base-env-home', ['process.spawn', `fs.write:${cwd}`]),
+          SHELL_RUN.id,
+          shellInputs(cwd, [
+            process.execPath,
+            '-e',
+            'process.stdout.write(JSON.stringify({ home: process.env.HOME, arg: process.argv[1] }))',
+            homeDir,
+          ]),
+        ),
+      );
+      const parsed = JSON.parse(homeOutcome.stdout_tail) as { home: string; arg: string };
+      assert.equal(parsed.home, homeDir);
+      assert.equal(parsed.arg, homeDir);
+
+      const overrideOutcome = succeeded(
+        await invoke(
+          host,
+          grant(authority, SHELL_RUN.id, cwd, 'base-env-override', ['process.spawn', `fs.write:${cwd}`]),
+          SHELL_RUN.id,
+          shellInputs(cwd, [process.execPath, STUB, '--leak'], ['CANARY']),
+        ),
+      );
+      assert.equal(overrideOutcome.stdout_tail, '[redacted]');
+      assert.equal(observed(host).includes(CANARY), false);
+
+      const carried = asRejected(
+        await invoke(
+          host,
+          grant(authority, SHELL_RUN.id, cwd, 'base-env-carried', ['process.spawn', `fs.write:${cwd}`]),
+          SHELL_RUN.id,
+          shellInputs(cwd, [process.execPath, STUB, '--report', CANARY], ['CANARY']),
+        ),
+      );
+      assert.equal(carried.code, 'DENIED');
+      assert.equal(observed(host).includes(CANARY), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects invalid baseEnv keys and NUL values', () => {
+    const time = testTime();
+    const authority = createGrantAuthority();
+    assert.deepEqual(freezeBaseEnv(undefined), {});
+    for (const bad of [
+      { '': 'x' },
+      { '1INVALID': 'x' },
+      { ['A'.repeat(129)]: 'x' },
+      { 'BAD=KEY': 'x' },
+      { HOME: 'bad\0value' },
+      { HOME: 123 as unknown as string },
+    ]) {
+      assert.throws(() => freezeBaseEnv(bad), /shell baseEnv is invalid/);
+      assert.throws(
+        () =>
+          new AgentFabricHost({
+            authority,
+            shell: { env: envPort(), clock: time.clock, timer: time.timer, baseEnv: bad },
+          }),
+        /shell baseEnv is invalid/,
+      );
     }
   });
 });

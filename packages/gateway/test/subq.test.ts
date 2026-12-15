@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { subq, type Question } from '../src/index.js';
+import { chatCompletions, routeRoles, subq, type Question, type Role } from '../src/index.js';
 
 const question: Question = {
   role: 'fast_decision',
@@ -195,4 +195,359 @@ test('accepts a valid multi-byte response split in the middle of a code point', 
     signal,
   );
   assert.equal((await gateway(question)).choice, 'inspect');
+});
+
+test('subq sends x-session-id only on orchestrator requests and passes question to deadline', async () => {
+  const seen: { url: string; headers: Record<string, string>; role: Role }[] = [];
+  const gateway = subq(
+    'test',
+    async (url, init) => {
+      seen.push({
+        url,
+        headers: init.headers as Record<string, string>,
+        role: url.endsWith('/systemone') ? 'fast_decision' : 'orchestrator',
+      });
+      if (url.endsWith('/systemone')) {
+        return Response.json({
+          answers: { route: { type: 'choice', choice: 'inspect' } },
+          usage: { input_tokens: 10, output_tokens: 0 },
+        });
+      }
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: '{"answer":"done"}' } }],
+        usage: { prompt_tokens: 20, completion_tokens: 5 },
+      });
+    },
+    (q) => {
+      assert.ok(q.role === 'fast_decision' || q.role === 'orchestrator');
+      return new AbortController().signal;
+    },
+    { sessionId: '  sess-42  ' },
+  );
+  await gateway(question);
+  await gateway({ role: 'orchestrator', instructions: 'Answer', state: {} });
+  assert.deepEqual(seen[0]!.headers, { 'Content-Type': 'application/json', Authorization: 'Bearer test' });
+  assert.deepEqual(seen[1]!.headers, {
+    'Content-Type': 'application/json',
+    Authorization: 'Bearer test',
+    'x-session-id': 'sess-42',
+  });
+});
+
+test('subq extracts Snap confidence/probabilities and Savant cachedTokens/reasoningTokens', async () => {
+  const gateway = subq(
+    'test',
+    async (url) => {
+      if (url.endsWith('/systemone')) {
+        return Response.json({
+          answers: {
+            route: {
+              type: 'choice',
+              choice: 'inspect',
+              confidence: 0.91,
+              probabilities: { inspect: 0.91, ask: 0.09 },
+            },
+          },
+          usage: { input_tokens: 12, output_tokens: 1 },
+        });
+      }
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: '{"answer":"ok"}' } }],
+        usage: {
+          prompt_tokens: 100,
+          completion_tokens: 30,
+          prompt_tokens_details: { cached_tokens: 64 },
+          completion_tokens_details: { reasoning_tokens: 18 },
+        },
+      });
+    },
+    signal,
+  );
+  const fast = await gateway(question);
+  assert.equal(fast.confidence, 0.91);
+  assert.deepEqual(fast.probabilities, { inspect: 0.91, ask: 0.09 });
+  const slow = await gateway({ role: 'orchestrator', instructions: 'Answer', state: {} });
+  assert.equal(slow.cachedTokens, 64);
+  assert.equal(slow.reasoningTokens, 18);
+
+  const invalidExtras = subq(
+    'test',
+    async (url) => {
+      if (url.endsWith('/systemone')) {
+        return Response.json({
+          answers: {
+            route: {
+              type: 'choice',
+              choice: 'inspect',
+              confidence: 1.5,
+              probabilities: { inspect: -0.1, ask: 1.1 },
+            },
+          },
+          usage: { input_tokens: 1, output_tokens: 0 },
+        });
+      }
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: '{"answer":"ok"}' } }],
+        usage: {
+          prompt_tokens: 10,
+          completion_tokens: 5,
+          reasoning_tokens: 7,
+          prompt_tokens_details: { cached_tokens: -1 },
+        },
+      });
+    },
+    signal,
+  );
+  const badFast = await invalidExtras(question);
+  assert.equal('confidence' in badFast, false);
+  assert.equal('probabilities' in badFast, false);
+  const topReasoning = await invalidExtras({ role: 'orchestrator', instructions: 'Answer', state: {} });
+  assert.equal('cachedTokens' in topReasoning, false);
+  assert.equal(topReasoning.reasoningTokens, 7);
+});
+
+test('subq retries HTTP 429 with deterministic sleep backoff and aborts cleanly during backoff', async () => {
+  const sleeps: number[] = [];
+  let cancelled = 0;
+  let calls = 0;
+  const gateway = subq(
+    'test',
+    async () => {
+      calls++;
+      if (calls <= 2) {
+        const body = new ReadableStream<Uint8Array>({
+          cancel() {
+            cancelled++;
+          },
+        });
+        return new Response(body, { status: 429 });
+      }
+      return Response.json({
+        answers: { route: { type: 'choice', choice: 'inspect' } },
+        usage: { input_tokens: 4, output_tokens: 0 },
+      });
+    },
+    signal,
+    {
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    },
+  );
+  assert.equal((await gateway(question)).choice, 'inspect');
+  assert.deepEqual(sleeps, [1000, 2000]);
+  assert.equal(cancelled, 2);
+
+  const exhausted = subq('test', async () => new Response('rate limited', { status: 429 }), signal, {
+    sleep: async () => {},
+    maxRateLimitRetries: 1,
+  });
+  await assert.rejects(exhausted(question), { message: 'SubQ HTTP 429' });
+
+  const noSleep = subq('test', async () => new Response('rate limited', { status: 429 }), signal);
+  await assert.rejects(noSleep(question), { message: 'SubQ HTTP 429' });
+
+  const controller = new AbortController();
+  let abortCalls = 0;
+  const aborting = subq(
+    'test',
+    async () => {
+      abortCalls++;
+      return new Response('rate limited', { status: 429 });
+    },
+    signal,
+    {
+      sleep: async (_ms, sleepSignal) => {
+        controller.abort();
+        sleepSignal.throwIfAborted();
+      },
+    },
+  );
+  await assert.rejects(aborting(question, controller.signal), { name: 'AbortError' });
+  assert.equal(abortCalls, 1);
+});
+
+test('chatCompletions supports all 4 roles, usage extras, 429 retry, streaming budget, and allowJsonObjectFallback', async () => {
+  const seen: { role: Role; model: string; body: Record<string, unknown>; headers: Record<string, string> }[] = [];
+  const gateway = chatCompletions({
+    url: 'https://llm.example/v1/chat/completions',
+    key: 'secret-key',
+    model: {
+      interaction: 'model-interact',
+      fast_decision: 'model-fast',
+      orchestrator: 'model-orch',
+      action: 'model-action',
+    },
+    headers: { 'x-custom': 'yes' },
+    reasoningEffort: 'medium',
+    post: async (_url, init) => {
+      assert.equal(init.redirect, 'error');
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      seen.push({
+        role: 'orchestrator',
+        model: body.model as string,
+        body,
+        headers: init.headers as Record<string, string>,
+      });
+      const content = body.model === 'model-fast' ? '{"choice":"ask"}' : `{"answer":"from ${String(body.model)}"}`;
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content } }],
+        usage: {
+          prompt_tokens: 15,
+          completion_tokens: 5,
+          prompt_tokens_details: { cached_tokens: 4 },
+          completion_tokens_details: { reasoning_tokens: 2 },
+        },
+      });
+    },
+    deadline: signal,
+  });
+
+  const interaction = await gateway({ role: 'interaction', instructions: 'Reply', state: { hi: 1 } });
+  const fast = await gateway({ ...question, role: 'fast_decision' });
+  const orch = await gateway({ role: 'orchestrator', instructions: 'Reply', state: { hi: 2 } });
+  const action = await gateway({ role: 'action', instructions: 'Reply', state: { hi: 3 } });
+  assert.equal(interaction.answer, 'from model-interact');
+  assert.equal(fast.choice, 'ask');
+  assert.equal(orch.answer, 'from model-orch');
+  assert.equal(action.answer, 'from model-action');
+  assert.equal(action.cachedTokens, 4);
+  assert.equal(action.reasoningTokens, 2);
+  assert.equal(seen[0]!.headers.Authorization, 'Bearer secret-key');
+  assert.equal(seen[0]!.headers['x-custom'], 'yes');
+  assert.equal(seen[0]!.body.reasoning_effort, 'medium');
+
+  const partial = chatCompletions({
+    url: 'https://llm.example/v1/chat/completions',
+    key: '',
+    model: { orchestrator: 'only-orch' },
+    post: async () => new Response('{}'),
+    deadline: signal,
+  });
+  await assert.rejects(partial({ role: 'action', instructions: 'Run', state: {} }), { message: 'Role disabled' });
+
+  const formats: unknown[] = [];
+  let fallbackCalls = 0;
+  const fallbackGateway = chatCompletions({
+    url: 'https://llm.example/v1/chat/completions',
+    key: 'k',
+    model: 'm',
+    allowJsonObjectFallback: true,
+    post: async (_url, init) => {
+      fallbackCalls++;
+      const body = JSON.parse(String(init.body)) as { response_format: unknown };
+      formats.push(body.response_format);
+      if (fallbackCalls === 1) return new Response('unsupported json_schema', { status: 400 });
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: '  {"choice":"inspect"}  ' } }],
+        usage: { prompt_tokens: 8, completion_tokens: 3 },
+      });
+    },
+    deadline: signal,
+  });
+  assert.equal((await fallbackGateway(question)).choice, 'inspect');
+  assert.equal(fallbackCalls, 2);
+  assert.equal((formats[0] as { type: string }).type, 'json_schema');
+  assert.deepEqual(formats[1], { type: 'json_object' });
+
+  const failClosedFallback = chatCompletions({
+    url: 'https://llm.example/v1/chat/completions',
+    key: 'k',
+    model: 'm',
+    allowJsonObjectFallback: true,
+    post: async () =>
+      Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: '{"choice":"invented"}' } }],
+        usage: { prompt_tokens: 1, completion_tokens: 1 },
+      }),
+    deadline: signal,
+  });
+  await assert.rejects(failClosedFallback(question), { message: 'Unknown choice' });
+
+  const invalidExtraKey = chatCompletions({
+    url: 'https://llm.example/v1/chat/completions',
+    key: 'k',
+    model: 'm',
+    allowJsonObjectFallback: true,
+    post: async () =>
+      Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: '{"choice":"inspect","extra":1}' } }],
+        usage: { prompt_tokens: 1, completion_tokens: 1 },
+      }),
+    deadline: signal,
+  });
+  await assert.rejects(invalidExtraKey(question), { message: 'Invalid ChatCompletions response' });
+
+  const noFallback = chatCompletions({
+    url: 'https://llm.example/v1/chat/completions',
+    key: 'k',
+    model: 'm',
+    post: async () => new Response('bad request', { status: 400 }),
+    deadline: signal,
+  });
+  await assert.rejects(noFallback(question), { message: 'ChatCompletions HTTP 400' });
+
+  const sleeps: number[] = [];
+  let retryCalls = 0;
+  const retrying = chatCompletions({
+    url: 'https://llm.example/v1/chat/completions',
+    key: 'k',
+    model: 'm',
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+    post: async () => {
+      retryCalls++;
+      if (retryCalls === 1) return new Response('slow down', { status: 429 });
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: '{"answer":"ok"}' } }],
+        usage: { prompt_tokens: 2, completion_tokens: 1 },
+      });
+    },
+    deadline: signal,
+  });
+  assert.equal((await retrying({ role: 'interaction', instructions: 'Hi', state: {} })).answer, 'ok');
+  assert.deepEqual(sleeps, [1000]);
+
+  const oversized = chatCompletions({
+    url: 'https://llm.example/v1/chat/completions',
+    key: 'k',
+    model: 'm',
+    post: async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(Buffer.alloc(70000, 32));
+            controller.close();
+          },
+        }),
+      ),
+    deadline: signal,
+  });
+  await assert.rejects(oversized({ role: 'interaction', instructions: 'Hi', state: {} }), {
+    message: 'ChatCompletions response budget exceeded',
+  });
+});
+
+test('routeRoles dispatches by role, uses fallback when present, and rejects unmapped roles', async () => {
+  const fastGw = async (q: Question) => ({
+    choice: Object.keys(q.options ?? {})[0] ?? 'none',
+    model: 'fast',
+    inputTokens: 1,
+    outputTokens: 1,
+  });
+  const fallbackGw = async (q: Question) => ({
+    answer: `fallback:${q.role}`,
+    model: 'fallback',
+    inputTokens: 2,
+    outputTokens: 2,
+  });
+  const routedWithFallback = routeRoles({ fast_decision: fastGw }, fallbackGw);
+  assert.equal((await routedWithFallback(question)).model, 'fast');
+  assert.equal((await routedWithFallback({ role: 'action', instructions: 'Go', state: {} })).answer, 'fallback:action');
+
+  const routedNoFallback = routeRoles({ fast_decision: fastGw });
+  await assert.rejects(routedNoFallback({ role: 'orchestrator', instructions: 'Ask', state: {} }), {
+    message: 'Role disabled',
+  });
 });

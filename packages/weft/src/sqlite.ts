@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { scheduler } from 'node:timers/promises';
 import { hasCredential } from './credential.js';
 import { serializeRecord } from './serialize.js';
+import { validateRecord } from './validate.js';
 import { serializeTrace, validateTrace } from './weave-trace.js';
 import type { TraceImportPort, TraceRecord, TraceWriteResult } from './weave-trace.js';
 import type { Redactor, WeftRecord } from './types.js';
@@ -273,12 +274,23 @@ export function openTraceStore(
           if (typeof jsonl !== 'string') return fail('input');
           const lines = jsonl.split('\n');
           const final = lines.pop()!;
-          const records: TraceRecord[] = [];
+          const records: (TraceRecord | WeftRecord)[] = [];
           for (const line of lines) {
             if (!line.trim()) continue;
             const value: unknown = JSON.parse(line);
-            if (!validateTrace(value)) return fail('input');
-            records.push(value);
+            if (
+              typeof value === 'object' &&
+              value !== null &&
+              !Array.isArray(value) &&
+              (value as { schema?: unknown }).schema === 'weft.record@1'
+            ) {
+              const candidate = redact(structuredClone(value) as WeftRecord);
+              if (!validateRecord(candidate).ok) return fail('input');
+              records.push(value as WeftRecord);
+            } else {
+              if (!validateTrace(value)) return fail('input');
+              records.push(value);
+            }
           }
           return await write(records, signal, final.length > 0);
         } catch {

@@ -6,7 +6,7 @@ import { createGrantAuthority } from '@weave/agentsop';
 import { AgentFabricHost } from '@weave/agentfabric';
 import { subq, type Gateway } from '@weave/gateway';
 import { bind } from '@weave/loom-binding';
-import { Loom, documents, manifests } from '@weave/weave';
+import { Loom, documents, manifests, type WeftPort } from '@weave/weave';
 import { localArchive } from './archive.ts';
 
 interface ProjectedObjective {
@@ -71,8 +71,42 @@ export const fixture: Gateway = async ({ options, state }) => {
   return { choice, model: 'fixture', inputTokens: 0, outputTokens: 0 };
 };
 
-export function liveGateway(key: string) {
-  return subq(key, fetch, () => AbortSignal.timeout(30000));
+export function unrefTimeout(ms: number): AbortSignal {
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError')),
+    ms,
+  );
+  timer.unref();
+  return controller.signal;
+}
+
+export function adaptiveDeadline(disclosedBytes = 0): AbortSignal {
+  const ms = Math.min(300_000, Math.max(30_000, 15_000 + Math.ceil(disclosedBytes / 100_000) * 1_200));
+  return unrefTimeout(ms);
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref();
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export function liveGateway(key: string, sessionId?: string) {
+  return subq(key, fetch, (q) => adaptiveDeadline(Buffer.byteLength(JSON.stringify(q.state))), {
+    ...(sessionId ? { sessionId } : {}),
+    sleep,
+  });
 }
 
 function snapshot(root: string, file: string) {
@@ -102,7 +136,17 @@ export function workspace(
     traceId = randomUUID(),
     root = fileURLToPath(new URL('../', import.meta.url)),
     maxCalls,
-  }: { traceId?: string; root?: string; maxCalls?: number } = {},
+    weft,
+    fastContextBytes,
+    minFastConfidence,
+  }: {
+    traceId?: string;
+    root?: string;
+    maxCalls?: number;
+    weft?: WeftPort;
+    fastContextBytes?: number;
+    minFastConfidence?: number;
+  } = {},
 ) {
   const authority = createGrantAuthority();
   const host = new AgentFabricHost({ authority });
@@ -132,13 +176,16 @@ export function workspace(
     authority,
     traceId,
     ...(maxCalls === undefined ? {} : { maxCalls }),
+    ...(weft ? { weft } : {}),
+    ...(fastContextBytes === undefined ? {} : { fastContextBytes }),
+    ...(minFastConfidence === undefined ? {} : { minFastConfidence }),
     disclosedModels: ['fixture', 'subq-snap-1.3', 'subq-savant-1.4'],
     reads,
     ...(path === ':memory:' ? {} : { archive: localArchive(host, path + '.reports') }),
     manifestText: (ref) => manifestBodies.get(ref),
     gateway,
     now,
-    deadline: () => AbortSignal.timeout(30000),
+    deadline: (_kind, bytes) => adaptiveDeadline(bytes),
     host: {
       invoke(...args) {
         const handle = host.invoke(...args);
