@@ -640,7 +640,7 @@ test('elapsedNow measures decision elapsed_ms and Weft latency_ms while keeping 
   await loom.run();
 
   const ledger = loom.decisions();
-  assert.equal(ledger.requests[0]?.at, 1_000);
+  assert.equal(ledger.snapshots[0]?.at, 1_000);
   assert.equal(ledger.results[0]?.elapsed_ms, 47);
   assert.equal(loom.snapshot().outbox[0]?.at, 1_000);
 

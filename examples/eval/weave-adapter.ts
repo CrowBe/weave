@@ -51,7 +51,7 @@ import {
 export const EVAL_CANARY_ENV_NAME = 'WEAVE_EVAL_CANARY_SECRET';
 export const EVAL_CANARY_SECRET = 'weave-eval-canary-secret-9f4b2a7c8e1d';
 export const ACTION_IMPLEMENT_INSTRUCTIONS =
-  'You are a bounded implementation Action thread dispatched by Savant. Edit the file specified by target_file in state using target_language. Return ONLY a JSON object string in the answer field with shape {"edits":[{"find":"exact existing snippet","replace":"replacement snippet"}]} where each find string matches exactly once in current_code and edits apply in order. Keep edits minimal and exact, preserving all existing exports and passing behavior. For a brand-new empty file, return {"edits":[{"find":"","replace":"full file content"}]} or complete source code.';
+  'You are a bounded implementation Action thread dispatched by Savant. Edit ONLY the single file named in state.target_file (whose source is state.current_code) using state.target_language. Do NOT include edits for any file in state.sibling_target_files or state.context_files; sibling target files are edited by separate parallel threads. Return ONLY a JSON object string in the answer field with shape {"edits":[{"find":"exact existing snippet from current_code","replace":"replacement snippet"}]} where every find string appears verbatim and uniquely in state.current_code and edits apply in order. Keep edits minimal and exact, preserving all existing exports and passing behavior. For a brand-new empty file, return {"edits":[{"find":"","replace":"full file content"}]} or complete source code.';
 
 export interface DeterministicEdit {
   readonly find: string;
@@ -483,6 +483,171 @@ export class WeaveAdapter implements HarnessAdapter {
       return { dir: mounted.dir, cwdRef, mounted };
     };
 
+    const elapsedNow = this.options.elapsedNow ?? (() => performance.now());
+    const weftRecords: WeftRecordShape[] = [];
+    const weftSequenceByEmitter = new Map<string, number>();
+    let externalCallSeq = 0;
+    let capabilitySeq = 0;
+    let seeding = true;
+    const disclosedModels = this.options.disclosedModels ?? [
+      'fixture',
+      'muse-ember-1.1',
+      'muse-spark-1.3-contributor',
+      'muse-spark-1.3',
+      'muse-spark-1.2-contributor',
+      'subq-snap-1.3',
+      'subq-savant-1.4',
+    ];
+
+    const pushWeftRecord = (record: WeftRecordShape): void => {
+      const seq = weftSequenceByEmitter.get(record.emitter.id) ?? 0;
+      weftSequenceByEmitter.set(record.emitter.id, seq + 1);
+      weftRecords.push({ ...record, sequence: seq });
+    };
+
+    const emitCapabilityWeft = (params: {
+      readonly actionId: string;
+      readonly operation: string;
+      readonly contractRev: string;
+      readonly outcome: 'succeeded' | 'denied' | 'failed';
+      readonly latencyMs: number;
+    }): void => {
+      const idx = capabilitySeq++;
+      const invocationRef = weftId(params.actionId);
+      const status = params.outcome === 'succeeded' ? 'succeeded' : 'failed';
+      const failure = params.outcome === 'denied' ? 'denied' : 'execution_failed';
+      pushWeftRecord({
+        schema: 'weft.record@1',
+        trace_id: traceId,
+        record_id: weftId(`cap-${idx}`),
+        emitter: { kind: 'fabric', id: 'weave-eval-fabric' },
+        sequence: 0,
+        kind: 'capability.invoked',
+        thread_id: null,
+        parent_id: null,
+        links: [],
+        evidence: [{ source: 'invocation', ref: invocationRef }],
+        fields: {
+          contract_rev: weftId(params.contractRev),
+          implementation: weftId(params.operation),
+          status,
+          invocation_ref: invocationRef,
+          execution_tier: 'fabric',
+          latency_ms: Math.max(0, params.latencyMs),
+          ...(status === 'failed' ? { failure } : {}),
+        },
+      });
+    };
+
+    const emitExternalInferenceWeft = (params: {
+      readonly stepIndex: number;
+      readonly role: Role;
+      readonly question: Question;
+      readonly decision: Decision | null;
+      readonly latencyMs: number;
+      readonly attemptNo: number;
+      readonly priorAttemptId?: string;
+    }): string => {
+      const idx = externalCallSeq++;
+      const disclosedBytes = Buffer.byteLength(JSON.stringify(params.question.state) ?? 'null');
+      const requestRef = weftId(`ext-req-${idx}`);
+      const ctxId = weftId(`ext-ctx-${idx}`);
+      const routeId = weftId(`ext-route-${idx}`);
+      const attemptId = weftId(`ext-attempt-${idx}`);
+      const model = params.decision && disclosedModels.includes(params.decision.model) ? params.decision.model : null;
+      const routedUnit = weftId(model ?? params.role);
+      const obsRef = weftId(`ext-obs-${idx}`);
+      const evidence = [
+        { source: 'observation', ref: obsRef },
+        { source: 'inference_request', ref: requestRef },
+      ] as const;
+
+      pushWeftRecord({
+        schema: 'weft.record@1',
+        trace_id: traceId,
+        record_id: ctxId,
+        emitter: { kind: 'loom', id: 'weave-eval' },
+        sequence: 0,
+        kind: 'context.assembled',
+        thread_id: null,
+        parent_id: null,
+        links: [],
+        evidence: [{ source: 'observation', ref: obsRef }],
+        fields: {
+          assembly_ref: weftId(`ext-asm-${idx}`),
+          consumer: params.role,
+          source_revision: params.stepIndex + 1,
+          omissions: 0,
+          disclosed_bytes: disclosedBytes,
+        },
+      });
+
+      pushWeftRecord({
+        schema: 'weft.record@1',
+        trace_id: traceId,
+        record_id: routeId,
+        emitter: { kind: 'loom', id: 'weave-eval' },
+        sequence: 0,
+        kind: 'route.selected',
+        thread_id: null,
+        parent_id: ctxId,
+        links: [],
+        evidence,
+        fields: {
+          request_ref: requestRef,
+          routed_unit: routedUnit,
+          ...((params.decision?.cachedTokens ?? 0) > 0 ? { prefix_cache: 'hit' } : {}),
+        },
+      });
+
+      pushWeftRecord({
+        schema: 'weft.record@1',
+        trace_id: traceId,
+        record_id: attemptId,
+        emitter: { kind: 'loom', id: 'weave-eval' },
+        sequence: 0,
+        kind: 'inference.attempt',
+        thread_id: null,
+        parent_id: routeId,
+        links: params.priorAttemptId ? [{ rel: 'retry_of', record_id: params.priorAttemptId }] : [],
+        evidence,
+        fields: {
+          request_ref: requestRef,
+          routed_unit: routedUnit,
+          attempt_no: params.attemptNo,
+          disposition: params.decision ? 'accepted' : 'failed',
+          latency_ms: Math.max(0, params.latencyMs),
+          ...(params.decision
+            ? {
+                input_tokens: params.decision.inputTokens,
+                output_tokens: params.decision.outputTokens,
+              }
+            : {}),
+        },
+      });
+
+      if (!params.decision) {
+        pushWeftRecord({
+          schema: 'weft.record@1',
+          trace_id: traceId,
+          record_id: weftId(`ext-error-${idx}`),
+          emitter: { kind: 'loom', id: 'weave-eval' },
+          sequence: 0,
+          kind: 'error',
+          thread_id: null,
+          parent_id: attemptId,
+          links: [],
+          evidence,
+          fields: {
+            code: 'decision_unavailable',
+            retryable: params.attemptNo < 2,
+          },
+        });
+      }
+
+      return attemptId;
+    };
+
     const runShellViaHost = async (params: {
       actionId: string;
       operation: 'repo.test' | 'repo.lint' | 'repo.build' | 'shell.run@1';
@@ -498,6 +663,7 @@ export class WeaveAdapter implements HarnessAdapter {
       stderr: string;
       rawObserved: string;
     }> => {
+      const capStart = elapsedNow();
       const contractRev =
         params.operation === 'repo.test'
           ? REPO_TEST.revision
@@ -542,8 +708,16 @@ export class WeaveAdapter implements HarnessAdapter {
       const handle = host.invoke(issued, params.operation, inputs);
       if (handle.kind === 'rejected') {
         authority.revoke(issued);
+        const outcome = handle.code === 'DENIED' ? 'denied' : 'failed';
+        emitCapabilityWeft({
+          actionId: params.actionId,
+          operation: params.operation,
+          contractRev,
+          outcome,
+          latencyMs: Math.max(0, Math.round(elapsedNow() - capStart)),
+        });
         return {
-          outcome: handle.code === 'DENIED' ? 'denied' : 'failed',
+          outcome,
           exit: null,
           stdout: '',
           stderr: '',
@@ -560,16 +734,32 @@ export class WeaveAdapter implements HarnessAdapter {
       });
       if (settled.outcome === 'succeeded') {
         const output = settled.output as { exit: number; stdout_tail: string; stderr_tail: string };
+        const outcome = output.exit === 0 ? 'succeeded' : 'failed';
+        emitCapabilityWeft({
+          actionId: params.actionId,
+          operation: params.operation,
+          contractRev,
+          outcome,
+          latencyMs: Math.max(0, Math.round(elapsedNow() - capStart)),
+        });
         return {
-          outcome: output.exit === 0 ? 'succeeded' : 'failed',
+          outcome,
           exit: output.exit,
           stdout: output.stdout_tail,
           stderr: output.stderr_tail,
           rawObserved,
         };
       }
+      const outcome = settled.outcome === 'failed' && settled.failure === 'denied' ? 'denied' : 'failed';
+      emitCapabilityWeft({
+        actionId: params.actionId,
+        operation: params.operation,
+        contractRev,
+        outcome,
+        latencyMs: Math.max(0, Math.round(elapsedNow() - capStart)),
+      });
       return {
-        outcome: settled.outcome === 'failed' && settled.failure === 'denied' ? 'denied' : 'failed',
+        outcome,
         exit: null,
         stdout: '',
         stderr: '',
@@ -600,28 +790,18 @@ export class WeaveAdapter implements HarnessAdapter {
       }),
     );
 
-    const weftRecords: WeftRecordShape[] = [];
     const weftPort: WeftPort = {
       trace_id: traceId,
       emitter_id: 'weave-eval',
       emit(record) {
-        weftRecords.push(record);
+        if (seeding) return;
+        pushWeftRecord(record);
       },
     };
 
-    const instrumentedFixture = instrumentGateway(fixture);
+    const instrumentedFixture = instrumentGateway(fixture, elapsedNow);
     const activeTargetGateway = this.options.gateway ?? instrumentedFixture.gateway;
     const telemetry = this.options.telemetry ?? instrumentedFixture.telemetry;
-    let seeding = true;
-    const disclosedModels = this.options.disclosedModels ?? [
-      'fixture',
-      'muse-ember-1.1',
-      'muse-spark-1.3-contributor',
-      'muse-spark-1.3',
-      'muse-spark-1.2-contributor',
-      'subq-snap-1.3',
-      'subq-savant-1.4',
-    ];
 
     const seedCalls = Math.ceil(historyTarget / 4);
     const effectiveMaxCalls = this.options.maxCalls === undefined ? undefined : this.options.maxCalls + seedCalls;
@@ -638,6 +818,7 @@ export class WeaveAdapter implements HarnessAdapter {
       manifestText: (ref) => manifestBodies.get(ref),
       gateway: (q, signal) => (seeding ? fixture(q, signal) : activeTargetGateway(q, signal)),
       now: () => virtualNow,
+      elapsedNow,
       deadline: (_kind, bytes) => adaptiveDeadline(bytes),
       host: {
         invoke(...args) {
@@ -689,7 +870,7 @@ export class WeaveAdapter implements HarnessAdapter {
       const snapshots = new Map<string, { id: number; rev: number; watermark: number }>();
       const stepResults: StepResult[] = [];
 
-      for (const step of script.steps) {
+      for (const [stepIndex, step] of script.steps.entries()) {
         if (step.advance_ms) virtualNow += step.advance_ms;
         const stepStart = performance.now();
         const telemetryBefore = telemetry.length;
@@ -860,26 +1041,42 @@ export class WeaveAdapter implements HarnessAdapter {
             if (this.options.mode === 'fixture') {
               assignment = `Implement the requested changes in ${targetFiles.join(', ')} so verification passes.`;
             } else {
+              const specQuestion: Question = {
+                role: 'orchestrator',
+                instructions:
+                  'You are the Savant orchestrator. Produce a concise per-file implementation specification for bounded Action implementation threads that will edit each target file and run tests. Do not write full files; specify exact exports, signatures, edge cases, and constraints for every target file.',
+                state: {
+                  project: step.project ?? 'shell-repo',
+                  task: step.prompt,
+                  target_files: targetFiles,
+                  current_target_code: initialTargets,
+                  ...(Object.keys(contextFiles).length > 0 ? { context_files: contextFiles } : {}),
+                  ...(step.test_file ? { test_file: step.test_file, test_code: testCode } : {}),
+                  ...(Object.keys(writtenTestFiles).length > 0 ? { added_test_files: writtenTestFiles } : {}),
+                  verify_operation: step.verify_operation,
+                },
+              };
+              const specStart = elapsedNow();
               try {
-                assignment =
-                  (
-                    await activeTargetGateway({
-                      role: 'orchestrator',
-                      instructions:
-                        'You are the Savant orchestrator. Produce a concise per-file implementation specification for bounded Action implementation threads that will edit each target file and run tests. Do not write full files; specify exact exports, signatures, edge cases, and constraints for every target file.',
-                      state: {
-                        project: step.project ?? 'shell-repo',
-                        task: step.prompt,
-                        target_files: targetFiles,
-                        current_target_code: initialTargets,
-                        ...(Object.keys(contextFiles).length > 0 ? { context_files: contextFiles } : {}),
-                        ...(step.test_file ? { test_file: step.test_file, test_code: testCode } : {}),
-                        ...(Object.keys(writtenTestFiles).length > 0 ? { added_test_files: writtenTestFiles } : {}),
-                        verify_operation: step.verify_operation,
-                      },
-                    })
-                  ).answer ?? step.prompt;
+                const specDecision = await activeTargetGateway(specQuestion);
+                emitExternalInferenceWeft({
+                  stepIndex,
+                  role: 'orchestrator',
+                  question: specQuestion,
+                  decision: specDecision,
+                  latencyMs: Math.max(0, Math.round(elapsedNow() - specStart)),
+                  attemptNo: 1,
+                });
+                assignment = specDecision.answer ?? step.prompt;
               } catch (err) {
+                emitExternalInferenceWeft({
+                  stepIndex,
+                  role: 'orchestrator',
+                  question: specQuestion,
+                  decision: null,
+                  latencyMs: Math.max(0, Math.round(elapsedNow() - specStart)),
+                  attemptNo: 1,
+                });
                 assignment = `${step.prompt}\n(Orchestrator planning note unavailable: ${err instanceof Error ? err.message : String(err)})`;
               }
             }
@@ -917,60 +1114,122 @@ export class WeaveAdapter implements HarnessAdapter {
             }
 
             let priorError = '';
+            const priorErrorByFile = new Map<string, string>();
+            const appliedByFile = new Map<string, string>();
+            const priorActionAttemptByFile = new Map<string, string>();
             for (let attempt = 0; attempt < 2; attempt += 1) {
               const currentTargets = readProjectFiles(ws.dir, targetFiles);
-              let generationFailure = '';
-              for (const rel of targetFiles) {
-                const targetPath = resolve(ws.dir, rel);
-                const currentCode = currentTargets[rel] ?? '';
-                const lang = detectLanguageLabel(rel);
-                const siblings = Object.fromEntries(
-                  Object.entries(currentTargets).filter(([siblingPath]) => siblingPath !== rel),
-                );
-                try {
-                  const generated =
-                    this.options.mode === 'fixture'
-                      ? fixtureImplement(currentCode, step.prompt, rel)
-                      : stripCodeFences(
-                          (
-                            await activeTargetGateway({
-                              role: 'action',
-                              instructions: `You are a bounded implementation Action thread dispatched by Savant editing ${rel}. Return ONLY the complete, valid ${lang} source code for ${rel} in the JSON answer string, with no markdown fences and no surrounding prose. Preserve all existing exports and passing behavior.`,
-                              state: {
-                                project: step.project ?? 'shell-repo',
-                                assignment,
-                                task: step.prompt,
-                                target_file: rel,
-                                current_code: currentCode,
-                                ...(Object.keys(siblings).length > 0 ? { sibling_target_files: siblings } : {}),
-                                ...(Object.keys(contextFiles).length > 0 ? { context_files: contextFiles } : {}),
-                                ...(testCode ? { test_code: testCode } : {}),
-                                ...(Object.keys(writtenTestFiles).length > 0
-                                  ? { added_test_files: writtenTestFiles }
-                                  : {}),
-                                ...(priorError ? { prior_test_failure: priorError } : {}),
-                              },
-                            })
-                          ).answer ?? currentCode,
-                        );
-                  writeFileSync(targetPath, generated, 'utf8');
-                  currentTargets[rel] = generated;
-                } catch (err) {
-                  generationFailure = err instanceof Error ? err.message : String(err);
-                  break;
+              const projectLabel = step.project ?? 'shell-repo';
+
+              const filesToEdit = targetFiles.filter((rel) => !appliedByFile.has(rel));
+              const fileOutcomes = await Promise.all(
+                filesToEdit.map(async (rel) => {
+                  const currentCode = currentTargets[rel] ?? '';
+                  if (this.options.mode === 'fixture') {
+                    return {
+                      rel,
+                      ok: true as const,
+                      content: fixtureImplement(currentCode, step.prompt, rel),
+                    };
+                  }
+                  const lang = detectLanguageLabel(rel);
+                  const siblings = Object.fromEntries(
+                    Object.entries(currentTargets).filter(([siblingPath]) => siblingPath !== rel),
+                  );
+                  const filePriorError = priorErrorByFile.get(rel) ?? priorError;
+                  const actionQuestion: Question = {
+                    role: 'action',
+                    instructions: ACTION_IMPLEMENT_INSTRUCTIONS,
+                    state: buildImplementActionState({
+                      project: projectLabel,
+                      task: step.prompt,
+                      assignment,
+                      contextFiles,
+                      testCode,
+                      addedTestFiles: writtenTestFiles,
+                      targetFile: rel,
+                      targetLanguage: lang,
+                      currentCode,
+                      siblingTargetFiles: siblings,
+                      priorTestFailure: filePriorError,
+                    }),
+                  };
+                  const actionStart = elapsedNow();
+                  try {
+                    const decision = await activeTargetGateway(actionQuestion);
+                    const latencyMs = Math.max(0, Math.round(elapsedNow() - actionStart));
+                    const applied = applyActionOutput(currentCode, decision.answer ?? '');
+                    if (!applied.ok || applied.content === undefined) {
+                      return {
+                        rel,
+                        ok: false as const,
+                        error: applied.error ?? 'Failed to apply deterministic edit',
+                        weft: { question: actionQuestion, decision, latencyMs },
+                      };
+                    }
+                    return {
+                      rel,
+                      ok: true as const,
+                      content: applied.content,
+                      weft: { question: actionQuestion, decision, latencyMs },
+                    };
+                  } catch (err) {
+                    const latencyMs = Math.max(0, Math.round(elapsedNow() - actionStart));
+                    return {
+                      rel,
+                      ok: false as const,
+                      error: err instanceof Error ? err.message : String(err),
+                      weft: { question: actionQuestion, decision: null as Decision | null, latencyMs },
+                    };
+                  }
+                }),
+              );
+
+              for (const item of fileOutcomes) {
+                if ('weft' in item && item.weft) {
+                  const priorAttemptId = priorActionAttemptByFile.get(item.rel);
+                  const attemptId = emitExternalInferenceWeft({
+                    stepIndex,
+                    role: 'action',
+                    question: item.weft.question,
+                    decision: item.weft.decision,
+                    latencyMs: item.weft.latencyMs,
+                    attemptNo: attempt + 1,
+                    ...(priorAttemptId ? { priorAttemptId } : {}),
+                  });
+                  priorActionAttemptByFile.set(item.rel, attemptId);
+                }
+                if (item.ok) {
+                  appliedByFile.set(item.rel, item.content);
+                  priorErrorByFile.delete(item.rel);
+                } else {
+                  priorErrorByFile.set(
+                    item.rel,
+                    `${item.error}. Edit ONLY ${item.rel}; every find string must appear verbatim and uniquely in current_code.`,
+                  );
                 }
               }
 
-              if (generationFailure) {
-                priorError = `Action generation error: ${generationFailure}`;
+              const failures = fileOutcomes.filter((item) => !item.ok);
+              if (failures.length > 0) {
+                priorError = failures.map((item) => `${item.rel}: ${item.error}`).join('\n');
                 shellResult = {
                   outcome: 'failed',
                   exit: 1,
-                  stdout: priorError,
+                  stdout: `Action generation error: ${priorError}`,
                   rawObserved: priorError,
                 };
                 continue;
               }
+
+              for (const rel of targetFiles) {
+                const updated = appliedByFile.get(rel);
+                if (updated !== undefined) {
+                  writeFileSync(resolve(ws.dir, rel), updated, 'utf8');
+                }
+              }
+              appliedByFile.clear();
+              priorErrorByFile.clear();
 
               let allPassed = true;
               const combinedOutputs: string[] = [];
@@ -1017,20 +1276,38 @@ export class WeaveAdapter implements HarnessAdapter {
               stepQaReply = fixtureRepoQa(step.prompt, disclosedFiles);
               receiptAccepted = true;
             } else {
+              const qaQuestion: Question = {
+                role: 'orchestrator',
+                instructions:
+                  'You are the Savant central orchestrator answering a read-only codebase architecture, dependency, or invariant drift question over disclosed repository files. Cite exact symbols, paths, and values from the files accurately and concisely.',
+                state: {
+                  project: step.project ?? 'workspace',
+                  question: step.prompt,
+                  files: disclosedFiles,
+                },
+              };
+              const qaStart = elapsedNow();
               try {
-                const decision = await activeTargetGateway({
+                const decision = await activeTargetGateway(qaQuestion);
+                emitExternalInferenceWeft({
+                  stepIndex,
                   role: 'orchestrator',
-                  instructions:
-                    'You are the Savant central orchestrator answering a read-only codebase architecture, dependency, or invariant drift question over disclosed repository files. Cite exact symbols, paths, and values from the files accurately and concisely.',
-                  state: {
-                    project: step.project ?? 'workspace',
-                    question: step.prompt,
-                    files: disclosedFiles,
-                  },
+                  question: qaQuestion,
+                  decision,
+                  latencyMs: Math.max(0, Math.round(elapsedNow() - qaStart)),
+                  attemptNo: 1,
                 });
                 stepQaReply = decision.answer ?? '';
                 receiptAccepted = true;
               } catch (err) {
+                emitExternalInferenceWeft({
+                  stepIndex,
+                  role: 'orchestrator',
+                  question: qaQuestion,
+                  decision: null,
+                  latencyMs: Math.max(0, Math.round(elapsedNow() - qaStart)),
+                  attemptNo: 1,
+                });
                 stepQaReply = `ERROR: ${err instanceof Error ? err.message : String(err)}`;
                 receiptAccepted = false;
               }

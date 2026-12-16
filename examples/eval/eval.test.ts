@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import type { Question } from '@weave/gateway';
 import { validateRecord, type WeftRecord } from '@weave/weft';
 import { CopilotFusionAdapter, type CopilotTurnRequest, type CopilotTurnResponse } from './copilot-adapter.ts';
 import {
@@ -12,13 +13,20 @@ import {
   DEFAULT_META_ACTION_MODEL,
   DEFAULT_META_FAST_MODEL,
   DEFAULT_META_ORCHESTRATOR_MODEL,
+  instrumentGateway,
   SUBQ_FAST_MODEL,
   SUBQ_ORCHESTRATOR_MODEL,
 } from './meta-gateway.ts';
 import { isForbiddenPathEntry, materializeProjects } from './project-sandbox.ts';
 import { buildComparisonReport } from './run.ts';
 import { interpolateAliases, validateScript } from './schema.ts';
-import { EVAL_CANARY_SECRET, WeaveAdapter } from './weave-adapter.ts';
+import {
+  ACTION_IMPLEMENT_INSTRUCTIONS,
+  applyActionOutput,
+  applyDeterministicEdits,
+  EVAL_CANARY_SECRET,
+  WeaveAdapter,
+} from './weave-adapter.ts';
 
 const SCRIPT_PATH = fileURLToPath(new URL('./scripts/realistic-session.json', import.meta.url));
 const REAL_PROJECTS_SCRIPT_PATH = fileURLToPath(new URL('./scripts/real-projects-suite.json', import.meta.url));
@@ -546,6 +554,344 @@ test('WeaveAdapter and CopilotFusionAdapter support mounted multi-file implement
     assert.equal(comp.projects['py-demo']?.weave_passed, 2);
     assert.equal(comp.projects['py-demo']?.baseline_passed, 2);
     assert.equal(comp.task_types['multi_file_bugfix']?.weave_passed, 1);
+  } finally {
+    rmSync(dummySrc, { recursive: true, force: true });
+  }
+});
+
+test('createSubqMetaGateway forwards action reasoningEffort and x-session-id headers consistently', async () => {
+  const seen: Array<{ url: string; reasoningEffort?: string; sessionId?: string }> = [];
+  const routed = createSubqMetaGateway({
+    subqApiKey: 'subq-test-secret-key-123456',
+    metaApiKey: 'meta-test-secret-key-123456',
+    contentClass: 'public',
+    sessionId: 'sess-cache-01',
+    post: async (url, init) => {
+      const body = JSON.parse(String(init.body)) as { reasoning_effort?: string };
+      const headers = init.headers as Record<string, string>;
+      seen.push({
+        url,
+        ...(body.reasoning_effort ? { reasoningEffort: body.reasoning_effort } : {}),
+        ...(headers['x-session-id'] ? { sessionId: headers['x-session-id'] } : {}),
+      });
+      if (url.endsWith('/systemone')) {
+        return Response.json({
+          answers: { route: { type: 'choice', choice: 'inspect' } },
+          usage: { input_tokens: 10, output_tokens: 0 },
+        });
+      }
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: '{"answer":"ok"}' } }],
+        usage: { prompt_tokens: 20, completion_tokens: 5 },
+      });
+    },
+  });
+
+  await routed.gateway({
+    role: 'fast_decision',
+    instructions: 'Route',
+    options: { inspect: 'inspect' },
+    state: { text: 'Inspect Vision' },
+  });
+  await routed.gateway({ role: 'orchestrator', instructions: 'Spec', state: { task: 'Spec' } });
+  await routed.gateway({ role: 'action', instructions: 'Edit', state: { task: 'Edit' } });
+
+  assert.deepEqual(seen, [
+    { url: 'https://api.subq.ai/v1/systemone' },
+    { url: 'https://api.subq.ai/v1/chat/completions', reasoningEffort: 'low', sessionId: 'sess-cache-01' },
+    { url: 'https://api.meta.ai/v1/chat/completions', reasoningEffort: 'low', sessionId: 'sess-cache-01' },
+  ]);
+
+  let overrideEffort: string | undefined;
+  const custom = createSubqMetaGateway({
+    subqApiKey: 'subq-test-secret-key-123456',
+    metaApiKey: 'meta-test-secret-key-123456',
+    contentClass: 'public',
+    actionReasoningEffort: 'medium',
+    post: async (_url, init) => {
+      const body = JSON.parse(String(init.body)) as { reasoning_effort?: string };
+      overrideEffort = body.reasoning_effort;
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: '{"answer":"ok"}' } }],
+        usage: { prompt_tokens: 10, completion_tokens: 2 },
+      });
+    },
+  });
+  await custom.gateway({ role: 'action', instructions: 'Edit', state: {} });
+  assert.equal(overrideEffort, 'medium');
+});
+
+test('applyDeterministicEdits and applyActionOutput validate unique anchors, reject ambiguous/missing anchors, and fall back to full files', () => {
+  const original = 'export function add(a, b) {\n  return a + b;\n}\nexport function mul(a, b) {\n  return a * b;\n}\n';
+
+  const applied = applyDeterministicEdits(original, [
+    { find: 'return a + b;', replace: 'return Number(a) + Number(b);' },
+    { find: 'return a * b;', replace: 'return Number(a) * Number(b);' },
+  ]);
+  assert.equal(applied.ok, true);
+  assert.equal(applied.mode, 'edits');
+  assert.equal(applied.applied, 2);
+  assert.ok(applied.content?.includes('return Number(a) + Number(b);'));
+  assert.ok(applied.content?.includes('return Number(a) * Number(b);'));
+
+  const missing = applyDeterministicEdits(original, [{ find: 'does_not_exist', replace: 'x' }]);
+  assert.equal(missing.ok, false);
+  assert.match(missing.error ?? '', /not found/);
+
+  const ambiguous = applyDeterministicEdits(original, [{ find: 'export function ', replace: 'function ' }]);
+  assert.equal(ambiguous.ok, false);
+  assert.match(ambiguous.error ?? '', /multiple locations/);
+
+  const fromJson = applyActionOutput(
+    original,
+    JSON.stringify({ edits: [{ find: 'return a + b;', replace: 'return a + b + 0;' }] }),
+  );
+  assert.equal(fromJson.ok, true);
+  assert.equal(fromJson.mode, 'edits');
+  assert.ok(fromJson.content?.includes('return a + b + 0;'));
+
+  const fromMalformedJson = applyActionOutput(original, '{"edits":[{"find":"a"');
+  assert.equal(fromMalformedJson.ok, false);
+  assert.match(fromMalformedJson.error ?? '', /Malformed JSON edits/);
+
+  const created = applyActionOutput('', JSON.stringify({ edits: [{ find: '', replace: 'export const x = 1;' }] }));
+  assert.equal(created.ok, true);
+  assert.equal(created.content, 'export const x = 1;\n');
+
+  const fullFile = applyActionOutput(original, '```js\nexport const replaced = true;\n```');
+  assert.equal(fullFile.ok, true);
+  assert.equal(fullFile.mode, 'full_file');
+  assert.equal(fullFile.content, 'export const replaced = true;\n');
+});
+
+test('WeaveAdapter preserves byte-identical Action prompt prefixes, dispatches multi-file edits concurrently, and emits complete seed-free Weft provenance', async () => {
+  const dummySrc = mkdtempSync(join(tmpdir(), 'weave-prov-proj-'));
+  try {
+    const miniScript = validateScript({
+      schema: 'weave.interaction-script@1',
+      id: 'provenance-and-prefix-test',
+      title: 'Provenance & Prompt Prefix Verification',
+      description: 'Verifies invariant Action prefix, parallel multi-file dispatch, patch edits, and Weft provenance.',
+      content_class: 'public',
+      workspace: {
+        context_scale: { history_objectives: 4, fast_context_bytes: 65536, doc_extra_lines: 0 },
+        shell_repo: {
+          files: {
+            'package.json': '{"name":"mini","type":"module"}\n',
+            'math.mjs': 'export function add(a, b) { return a + b; }\n',
+            'math.test.mjs':
+              "import assert from 'node:assert/strict'; import test from 'node:test'; import { add } from './math.mjs'; test('add', () => assert.equal(add(1,2), 3));\n",
+          },
+          test_argv: ['node', '--test', 'math.test.mjs'],
+          lint_argv: ['node', '--check', 'math.mjs'],
+          build_argv: ['node', '--check', 'math.mjs'],
+        },
+        projects: {
+          'py-demo': {
+            source_path: dummySrc,
+            stack: 'python',
+            include_paths: [],
+            inline_files: {
+              'tags.py': 'def normalize_tag(raw: str) -> str:\n    return raw.lower()\n',
+              'banner.py':
+                'from tags import normalize_tag\n\ndef format_banner(tag: str) -> str:\n    return f"[{tag}]"\n',
+              'test_demo.py':
+                "import unittest\nfrom tags import normalize_tag\nfrom banner import format_banner\nclass T(unittest.TestCase):\n    def test_both(self):\n        self.assertEqual(normalize_tag(' Hello World '), 'hello-world')\n        self.assertEqual(format_banner(' Release 1 '), '[release-1]')\nif __name__ == '__main__':\n    unittest.main()\n",
+            },
+            test_argv: ['python3', '-B', '-m', 'unittest', 'test_demo.py'],
+          },
+        },
+      },
+      steps: [
+        {
+          id: 't01-chat',
+          phase: '1-chat',
+          category: 'delegation',
+          kind: 'chat',
+          description: 'Inspect Vision.',
+          text: 'Inspect Vision',
+          bind_aliases: [{ alias: 'vision', source: 'Vision' }],
+          expect: {
+            accepted: true,
+            card_status: [{ alias: 'vision', source: 'Vision', status: 'ready' }],
+          },
+        },
+        {
+          id: 't02-qa',
+          phase: '2-qa',
+          category: 'read_inference',
+          project: 'py-demo',
+          task_type: 'architecture_qa',
+          kind: 'repo_qa',
+          description: 'Inspect py-demo files.',
+          files: ['tags.py', 'banner.py'],
+          prompt: 'Which functions exist in tags.py and banner.py?',
+          expect: { chat_matches: 'normalize_tag' },
+        },
+        {
+          id: 't03-multi-edit',
+          phase: '3-impl',
+          category: 'coding_shell',
+          project: 'py-demo',
+          task_type: 'multi_file_bugfix',
+          kind: 'implement_task',
+          description: 'Patch tags.py and banner.py concurrently with retry.',
+          prompt: 'Fix normalize_tag in tags.py and format_banner in banner.py.',
+          target_files: ['tags.py', 'banner.py'],
+          test_file: 'test_demo.py',
+          verify_operation: 'repo.test',
+          timeout_ms: 15000,
+          expect: { shell_outcome: { outcome: 'succeeded', exit: 0, stdout_matches: 'OK' } },
+        },
+        {
+          id: 't04-denied-shell',
+          phase: '4-shell',
+          category: 'coding_shell',
+          kind: 'shell_task',
+          description: 'Denied shell invocation emits capability.invoked.',
+          prompt: 'Attempt ungranted shell run.',
+          operation: 'repo.test',
+          grant_mode: 'denied_ungranted',
+          timeout_ms: 5000,
+          expect: { shell_outcome: { outcome: 'denied' } },
+        },
+      ],
+    });
+
+    let clock = 1_000;
+    const elapsedNow = () => {
+      clock += 11;
+      return clock;
+    };
+
+    const actionQuestions: Question[] = [];
+    let activeActionCount = 0;
+    let maxConcurrentActions = 0;
+    let tagsActionCalls = 0;
+
+    const instrumented = instrumentGateway(async (q) => {
+      clock += 25;
+      if (q.role === 'fast_decision') {
+        return { choice: 'inspect', model: SUBQ_FAST_MODEL, inputTokens: 100, outputTokens: 0, confidence: 0.95 };
+      }
+      if (q.role === 'orchestrator') {
+        const state = q.state as Record<string, unknown>;
+        if ('question' in state) {
+          return {
+            answer: 'tags.py defines normalize_tag and banner.py defines format_banner.',
+            model: SUBQ_ORCHESTRATOR_MODEL,
+            inputTokens: 200,
+            outputTokens: 20,
+          };
+        }
+        return {
+          answer: '1. tags.py: strip, lowercase, replace spaces with hyphens. 2. banner.py: call normalize_tag(tag).',
+          model: SUBQ_ORCHESTRATOR_MODEL,
+          inputTokens: 300,
+          outputTokens: 30,
+        };
+      }
+      actionQuestions.push(structuredClone(q));
+      activeActionCount += 1;
+      maxConcurrentActions = Math.max(maxConcurrentActions, activeActionCount);
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 15));
+      activeActionCount -= 1;
+      const state = q.state as Record<string, unknown>;
+      const targetFile = String(state.target_file);
+      if (targetFile === 'tags.py') {
+        tagsActionCalls += 1;
+        if (tagsActionCalls === 1) {
+          return {
+            answer: JSON.stringify({ edits: [{ find: 'nonexistent anchor', replace: 'x' }] }),
+            model: DEFAULT_META_ACTION_MODEL,
+            inputTokens: 400,
+            outputTokens: 15,
+          };
+        }
+        return {
+          answer: JSON.stringify({
+            edits: [{ find: 'return raw.lower()', replace: 'return raw.strip().lower().replace(" ", "-")' }],
+          }),
+          model: DEFAULT_META_ACTION_MODEL,
+          inputTokens: 420,
+          outputTokens: 22,
+          cachedTokens: 300,
+        };
+      }
+      return {
+        answer: JSON.stringify({
+          edits: [{ find: 'return f"[{tag}]"', replace: 'return f"[{normalize_tag(tag)}]"' }],
+        }),
+        model: DEFAULT_META_ACTION_MODEL,
+        inputTokens: 400,
+        outputTokens: 20,
+        cachedTokens: 300,
+      };
+    }, elapsedNow);
+
+    const adapter = new WeaveAdapter({
+      mode: 'live',
+      gateway: instrumented.gateway,
+      telemetry: instrumented.telemetry,
+      disclosedModels: [SUBQ_FAST_MODEL, SUBQ_ORCHESTRATOR_MODEL, DEFAULT_META_ACTION_MODEL],
+      elapsedNow,
+    });
+    const { report, weftJsonl } = await adapter.run(miniScript);
+
+    assert.equal(report.passed, true, JSON.stringify(report.steps, null, 2));
+    assert.equal(maxConcurrentActions, 2);
+    assert.equal(actionQuestions.length, 3);
+    const retryState = actionQuestions[2]?.state as Record<string, unknown>;
+    assert.equal(retryState.target_file, 'tags.py');
+    assert.match(String(retryState.prior_test_failure), /find anchor not found/);
+
+    for (const q of actionQuestions) {
+      assert.equal(q.instructions, ACTION_IMPLEMENT_INSTRUCTIONS);
+    }
+    const serializedPrefixes = actionQuestions.map((q) => {
+      const json = JSON.stringify(q.state);
+      const splitAt = json.indexOf(',"target_file":');
+      assert.ok(splitAt > 0, `Expected ,"target_file": in ${json}`);
+      return json.slice(0, splitAt);
+    });
+    for (const prefix of serializedPrefixes) {
+      assert.equal(prefix, serializedPrefixes[0]);
+    }
+
+    const records = weftJsonl
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as WeftRecord);
+    assert.equal(report.summary.weft_valid, true);
+    for (const rec of records) {
+      assert.equal(validateRecord(rec).ok, true);
+    }
+
+    const seenSeqByEmitter = new Map<string, number>();
+    for (const rec of records) {
+      const expected = seenSeqByEmitter.get(rec.emitter.id) ?? 0;
+      assert.equal(rec.sequence, expected, `Expected sequence ${expected} for ${rec.emitter.id}, got ${rec.sequence}`);
+      seenSeqByEmitter.set(rec.emitter.id, expected + 1);
+    }
+
+    const attempts = records.filter((r) => r.kind === 'inference.attempt');
+    assert.equal(attempts.length, report.summary.total_calls);
+    assert.equal(
+      attempts.some((r) => r.fields.routed_unit === 'fixture'),
+      false,
+    );
+    for (const attempt of attempts) {
+      assert.ok((attempt.fields.latency_ms ?? 0) > 0, `Expected non-zero latency_ms on ${attempt.record_id}`);
+    }
+
+    const capabilities = records.filter((r) => r.kind === 'capability.invoked');
+    assert.equal(capabilities.length, 2);
+    assert.equal(capabilities[0]?.fields.status, 'succeeded');
+    assert.equal(capabilities[1]?.fields.status, 'failed');
+    assert.equal(capabilities[1]?.fields.failure, 'denied');
+    for (const cap of capabilities) {
+      assert.ok((cap.fields.latency_ms ?? 0) > 0);
+    }
   } finally {
     rmSync(dummySrc, { recursive: true, force: true });
   }

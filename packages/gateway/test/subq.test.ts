@@ -562,7 +562,10 @@ test('maxResponseBytes allows responses above 64 KiB by default and enforces cus
     message: 'SubQ response budget exceeded',
   });
 
-  assert.throws(() => subq('test', async () => new Response('{}'), signal, { maxResponseBytes: 0 }), /maxResponseBytes/);
+  assert.throws(
+    () => subq('test', async () => new Response('{}'), signal, { maxResponseBytes: 0 }),
+    /maxResponseBytes/,
+  );
   assert.throws(
     () =>
       chatCompletions({
