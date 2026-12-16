@@ -1341,6 +1341,14 @@ test('multi-trial stats and runCli --runs 2 aggregate independent fixture trials
 test('run_check allowlist, parseNativeToolCalls, NonProgressTracker guards, and Savant completion gate bounce', async () => {
   assert.equal(validateCheckArgv(['node', '-e', 'console.log(1)']).ok, true);
   assert.equal(validateCheckArgv(['pytest', '-q', 'tests/test_a.py']).ok, true);
+  const unwrappedNpx = validateCheckArgv(['npx', 'tsx', '-e', 'console.log(1)']);
+  assert.equal(unwrappedNpx.ok, true);
+  if (unwrappedNpx.ok) assert.deepEqual(unwrappedNpx.argv, ['tsx', '-e', 'console.log(1)']);
+  const unwrappedNoInstall = validateCheckArgv(['npx', '--no-install', 'tsc', '--noEmit']);
+  assert.equal(unwrappedNoInstall.ok, true);
+  if (unwrappedNoInstall.ok) assert.deepEqual(unwrappedNoInstall.argv, ['tsc', '--noEmit']);
+  assert.equal(validateCheckArgv(['npx', '-y', 'tsx', '-e', '1']).ok, false);
+  assert.equal(validateCheckArgv(['npx', 'cowsay', 'hi']).ok, false);
   assert.equal(validateCheckArgv(['rm', '-rf', '.']).ok, false);
   assert.equal(validateCheckArgv(['bash', '-c', 'echo hi']).ok, false);
   assert.equal(validateCheckArgv([]).ok, false);
@@ -1348,13 +1356,55 @@ test('run_check allowlist, parseNativeToolCalls, NonProgressTracker guards, and 
   const parsedNative = parseNativeToolCalls([
     { id: 'c1', name: 'run_check', arguments: JSON.stringify({ argv: ['python3', '-c', 'assert 1 == 1'] }) },
     { id: 'c2', name: 'edit_file', arguments: '{not-json' },
+    {
+      id: 'c3',
+      name: 'run_check',
+      arguments: JSON.stringify({ argv: JSON.stringify(['npx', 'tsx', '-e', 'console.log(1)']) }),
+    },
+    {
+      id: 'c4',
+      name: 'edit_file',
+      arguments: JSON.stringify({
+        path: 'a.ts',
+        edits: JSON.stringify([{ find: 'old', replace: 'new' }]),
+      }),
+    },
   ]);
   assert.equal(parsedNative[0]?.ok, true);
   assert.equal(parsedNative[1]?.ok, false);
+  assert.equal(parsedNative[2]?.ok, true);
+  if (parsedNative[2]?.ok && parsedNative[2].action.tool === 'run_check') {
+    assert.deepEqual(parsedNative[2].action.argv, ['tsx', '-e', 'console.log(1)']);
+  }
+  assert.equal(parsedNative[3]?.ok, true);
+  if (parsedNative[3]?.ok && parsedNative[3].action.tool === 'edit_file') {
+    assert.deepEqual(parsedNative[3].action.edits, [{ find: 'old', replace: 'new' }]);
+  }
 
   const tracker = new NonProgressTracker();
   assert.equal(tracker.checkBeforeExecute({ tool: 'done' }).allowed, false);
-  tracker.record(1, 'run_tests', {
+  tracker.record(
+    1,
+    'edit_file',
+    { ok: true, finished: false, editedFile: 'a.ts', output: { edited: 'a.ts' } },
+    { tool: 'edit_file', path: 'a.ts', edits: [{ find: 'x = 1', replace: 'x = 2' }] },
+  );
+  assert.deepEqual(tracker.appliedEdits, [{ file: 'a.ts', find: 'x = 1', replace: 'x = 2' }]);
+  tracker.record(
+    2,
+    'run_check',
+    { ok: true, finished: false, ranCheck: true, checkPassed: true, output: { exit: 0, output: '' } },
+    { tool: 'run_check', argv: ['tsx', '-e', 'assert(true)'] },
+  );
+  assert.deepEqual(tracker.passedCheckCommands, [['tsx', '-e', 'assert(true)']]);
+  tracker.record(
+    3,
+    'edit_file',
+    { ok: true, finished: false, editedFile: 'a.ts', output: { edited: 'a.ts' } },
+    { tool: 'edit_file', path: 'a.ts', edits: [{ find: 'x = 2', replace: 'x = 3' }] },
+  );
+  assert.deepEqual(tracker.passedCheckCommands, []);
+  tracker.record(4, 'run_tests', {
     ok: false,
     finished: false,
     failureCode: 'tests_failed',
@@ -1366,13 +1416,13 @@ test('run_check allowlist, parseNativeToolCalls, NonProgressTracker guards, and 
   assert.equal(dupGuard.allowed, false);
   if (!dupGuard.allowed) assert.equal(dupGuard.failureCode, 'non_progress_guard');
 
-  tracker.record(2, 'edit_file', {
+  tracker.record(5, 'edit_file', {
     ok: false,
     finished: false,
     failureCode: 'edit_mismatch',
     output: { error: 'no match' },
   });
-  tracker.record(3, 'edit_file', {
+  tracker.record(6, 'edit_file', {
     ok: false,
     finished: false,
     failureCode: 'edit_mismatch',
@@ -1442,6 +1492,7 @@ test('run_check allowlist, parseNativeToolCalls, NonProgressTracker guards, and 
     };
     let orchTurn = 0;
     let actionTurn = 0;
+    let capturedGateState: Record<string, unknown> | undefined;
     const instrumented = instrumentGateway(async (q) => {
       if (q.role === 'fast_decision') {
         return {
@@ -1463,6 +1514,7 @@ test('run_check allowlist, parseNativeToolCalls, NonProgressTracker guards, and 
           };
         }
         if (orchTurn === 2) {
+          capturedGateState = q.state as Record<string, unknown>;
           return {
             answer: JSON.stringify({
               verdict: 'needs_verification',
@@ -1544,6 +1596,10 @@ test('run_check allowlist, parseNativeToolCalls, NonProgressTracker guards, and 
       .find((r) => r.fields.implementation === 'action.completion_gate');
     assert.ok(gateFail, 'Expected action.completion_gate Weft record when Savant bounced done');
     assert.equal(gateFail.fields.failure, 'unverified_completion');
+    assert.deepEqual(capturedGateState?.['applied_edits'], [
+      { file: 'calc.mjs', find: 'return n * 2;', replace: 'return n * 3;' },
+    ]);
+    assert.deepEqual(capturedGateState?.['passed_check_commands'], []);
   } finally {
     rmSync(dummySrc, { recursive: true, force: true });
   }

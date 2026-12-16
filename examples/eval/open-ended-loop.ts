@@ -72,6 +72,8 @@ export const ALLOWED_CHECK_EXECUTABLES = new Set<string>([
   'node_modules/.bin/tsc',
 ]);
 
+const NPX_UNWRAPPABLE_EXECUTABLES = new Set<string>(['tsx', 'vitest', 'tsc']);
+
 export function validateCheckArgv(
   argv: readonly string[],
 ): { readonly ok: true; readonly argv: readonly string[] } | { readonly ok: false; readonly error: string } {
@@ -89,6 +91,18 @@ export function validateCheckArgv(
     cleaned.push(item);
   }
   const bin = cleaned[0]!.trim();
+  if (bin === 'npx') {
+    const rest = cleaned.slice(1);
+    const nextIdx = rest[0] === '--no-install' ? 1 : 0;
+    const wrapped = rest[nextIdx]?.trim();
+    if (wrapped && NPX_UNWRAPPABLE_EXECUTABLES.has(wrapped)) {
+      return { ok: true, argv: [wrapped, ...rest.slice(nextIdx + 1)] };
+    }
+    return {
+      ok: false,
+      error: 'Disallowed npx invocation in run_check. Invoke tsx, vitest, or tsc directly without npx.',
+    };
+  }
   if (!ALLOWED_CHECK_EXECUTABLES.has(bin)) {
     return {
       ok: false,
@@ -177,7 +191,7 @@ export const OPEN_ENDED_TOOL_SPECS: readonly ToolSpec[] = [
           type: 'array',
           items: { type: 'string' },
           description:
-            'Command argv array, e.g. ["python", "-c", "from pkg import fn; assert ..."] or ["node", "-e", "..."] or ["tsx", "-e", "..."]',
+            'Command argv array, e.g. ["python", "-c", "from pkg import fn; assert ..."] for Python or ["tsx", "-e", "import ..."] for TypeScript (prefer tsx over node for .ts imports; do not wrap in npx)',
         },
       },
       required: ['argv'],
@@ -389,6 +403,22 @@ function stripJsonFence(text: string): string {
   return match ? match[1]!.trim() : trimmed;
 }
 
+function parseMaybeJsonArray(value: unknown): unknown {
+  if (Array.isArray(value)) return value;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) return parsed;
+      } catch {
+        return value;
+      }
+    }
+  }
+  return value;
+}
+
 function validateSingleAction(
   raw: unknown,
 ): { readonly ok: true; readonly action: OpenEndedAction } | { readonly ok: false; readonly error: string } {
@@ -439,7 +469,7 @@ function validateSingleAction(
     if (typeof obj['path'] !== 'string' || !obj['path'].trim()) {
       return { ok: false, error: 'edit_file requires a non-empty string `path`.' };
     }
-    const rawEdits = obj['edits'];
+    const rawEdits = parseMaybeJsonArray(obj['edits']);
     if (!Array.isArray(rawEdits) || rawEdits.length === 0) {
       return { ok: false, error: 'edit_file requires a non-empty `edits` array of {find, replace}.' };
     }
@@ -464,7 +494,7 @@ function validateSingleAction(
     return { ok: true, action: { tool: 'run_tests' } };
   }
   if (tool === 'run_check') {
-    const rawArgv = obj['argv'];
+    const rawArgv = parseMaybeJsonArray(obj['argv']);
     if (!Array.isArray(rawArgv)) {
       return { ok: false, error: 'run_check requires an `argv` array of strings.' };
     }
@@ -690,8 +720,16 @@ export interface ActionEvidenceRecord {
   readonly detail: string;
 }
 
+export interface AppliedEditSummary {
+  readonly file: string;
+  readonly find: string;
+  readonly replace: string;
+}
+
 export class NonProgressTracker {
   readonly editedFiles = new Set<string>();
+  readonly appliedEdits: AppliedEditSummary[] = [];
+  passedCheckCommands: (readonly string[])[] = [];
   editedSinceLastTest = false;
   testsPassedAfterLastEdit = false;
   testsRunCount = 0;
@@ -734,7 +772,7 @@ export class NonProgressTracker {
     return { allowed: true };
   }
 
-  record(turn: number, tool: string, exec: OpenEndedToolExecution): void {
+  record(turn: number, tool: string, exec: OpenEndedToolExecution, action?: OpenEndedAction): void {
     const serialized = JSON.stringify(exec.output);
     const detail = serialized.length > 400 ? serialized.slice(0, 400) + '...' : serialized;
     this.evidence.push({
@@ -751,6 +789,19 @@ export class NonProgressTracker {
       this.testsPassedAfterLastEdit = false;
       this.checksRunAfterLastEdit = 0;
       this.checksPassedAfterLastEdit = 0;
+      this.passedCheckCommands = [];
+      if (action?.tool === 'edit_file') {
+        for (const edit of action.edits) {
+          this.appliedEdits.push({
+            file: exec.editedFile,
+            find: edit.find.length > 600 ? edit.find.slice(0, 600) + '...' : edit.find,
+            replace: edit.replace.length > 600 ? edit.replace.slice(0, 600) + '...' : edit.replace,
+          });
+        }
+        if (this.appliedEdits.length > 12) {
+          this.appliedEdits.splice(0, this.appliedEdits.length - 12);
+        }
+      }
     }
     if (exec.ranTests) {
       this.testsRunCount += 1;
@@ -761,7 +812,15 @@ export class NonProgressTracker {
     }
     if (exec.ranCheck) {
       this.checksRunAfterLastEdit += 1;
-      if (exec.checkPassed) this.checksPassedAfterLastEdit += 1;
+      if (exec.checkPassed) {
+        this.checksPassedAfterLastEdit += 1;
+        if (action?.tool === 'run_check') {
+          this.passedCheckCommands.push(action.argv.map((arg) => (arg.length > 400 ? arg.slice(0, 400) + '...' : arg)));
+          if (this.passedCheckCommands.length > 8) {
+            this.passedCheckCommands.splice(0, this.passedCheckCommands.length - 8);
+          }
+        }
+      }
       const out = (exec.output as { output?: string } | undefined)?.output ?? '';
       this.lastCheckOutput = out.slice(-1200);
     }

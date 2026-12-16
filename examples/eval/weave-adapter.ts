@@ -446,6 +446,7 @@ export class WeaveAdapter implements HarnessAdapter {
           HOME: tempRoot,
           TMPDIR: tempRoot,
           PYTHONDONTWRITEBYTECODE: '1',
+          PYTHONPATH: 'src:.',
         },
         clock: { now: () => virtualNow },
         timer: {
@@ -1393,21 +1394,23 @@ export class WeaveAdapter implements HarnessAdapter {
                     });
                   }
 
-                  tracker.record(turn, action.tool, exec);
+                  tracker.record(turn, action.tool, exec, action);
 
                   if (exec.finished && planMode === 'savant' && completionBounces < 1 && turn < maxTurns) {
                     const gateQuestion: Question = {
                       role: 'orchestrator',
                       instructions:
-                        'You are the Savant orchestrator validating Action completion evidence against the staged Dispatch Packet. Return strictly valid JSON inside the `answer` field: {"verdict":"accept"} if edited files, run_tests, and targeted run_check evidence convincingly prove every explicit requirement, edge case, and backwards-compatibility invariant; or {"verdict":"needs_verification","gap":"concise description of the exact unverified or missing invariant"} if any requirement lacks verification evidence or appears incomplete. If targeted_checks_passed_after_last_edit is 0 and existing repo tests may not cover the newly requested edge cases, return needs_verification asking Action to run a targeted run_check verifying those invariants.',
+                        'You are the Savant orchestrator auditing Action completion evidence against the staged Dispatch Packet and original task. Do NOT trust done_output.summary alone: verify every explicit requirement, edge case, and backwards-compatibility invariant directly against applied_edits and passed_check_commands. Return strictly valid JSON inside the `answer` field: {"verdict":"accept"} only when applied_edits implement every requirement and run_tests + passed_check_commands actually assert those invariants; otherwise return {"verdict":"needs_verification","gap":"concise description of the exact missing implementation detail or unverified invariant"}. If targeted_checks_passed_after_last_edit is 0 and existing repo tests may not cover the newly requested edge cases, return needs_verification.',
                       state: {
                         project: projectLabel,
                         task: step.prompt,
                         ...(dispatchPacket ? { dispatch_packet: dispatchPacket } : {}),
                         edited_files: [...tracker.editedFiles],
+                        applied_edits: [...tracker.appliedEdits],
                         done_output: exec.output,
                         tests_passed_after_last_edit: tracker.testsPassedAfterLastEdit,
                         targeted_checks_passed_after_last_edit: tracker.checksPassedAfterLastEdit,
+                        passed_check_commands: [...tracker.passedCheckCommands],
                         last_test_output: tracker.lastTestOutput,
                         last_check_output: tracker.lastCheckOutput,
                         recent_evidence: tracker.evidence.slice(-10),

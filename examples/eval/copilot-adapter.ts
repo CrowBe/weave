@@ -275,7 +275,20 @@ export async function runCopilotCliTurn(request: CopilotTurnRequest): Promise<Co
       if (settled) return;
       settled = true;
       child.kill('SIGTERM');
-      rejectPromise(new Error(`copilot CLI timed out after ${request.timeoutMs}ms`));
+      const usage = parseUsageFile(usageFile);
+      rmSync(usageFile, { force: true });
+      const parsed = parseJsonlEvents(stdout);
+      const timeoutMsg = `copilot CLI timed out after ${request.timeoutMs}ms`;
+      resolvePromise({
+        exitCode: 124,
+        ...(parsed.sessionId === undefined ? {} : { sessionId: parsed.sessionId }),
+        reply: parsed.reply,
+        rawOutput: stdout,
+        stderr: [stderr.trim(), timeoutMsg].filter(Boolean).join('\n'),
+        toolCalls: parsed.toolCalls,
+        usage,
+        elapsedMs: Date.now() - started,
+      });
     }, request.timeoutMs);
 
     child.stdout.on('data', (chunk: Buffer) => {
@@ -517,9 +530,14 @@ export class CopilotFusionAdapter implements HarnessAdapter {
           timeoutMs: this.timeoutMs,
           copilotBin: this.copilotBin,
         });
-        if (response.sessionId) sessionId = response.sessionId;
         const delta = usageDelta(response.usage, previousUsage);
-        previousUsage = response.usage;
+        if (response.exitCode === 124) {
+          sessionId = undefined;
+          previousUsage = emptyUsage();
+        } else {
+          if (response.sessionId) sessionId = response.sessionId;
+          previousUsage = response.usage;
+        }
 
         const callCount = Math.max(1, delta.requests);
         telemetry.push({
