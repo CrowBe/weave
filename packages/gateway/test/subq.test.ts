@@ -98,7 +98,7 @@ test('refuses oversized streamed responses without a content length and cancels 
   let chunks = 0;
   const stream = new ReadableStream<Uint8Array>({
     pull(controller) {
-      if (++chunks > 20) return controller.close();
+      if (++chunks > 40) return controller.close();
       controller.enqueue(Buffer.alloc(8192, 32));
     },
     cancel() {
@@ -108,7 +108,7 @@ test('refuses oversized streamed responses without a content length and cancels 
   const gateway = subq('test', async () => new Response(stream), signal);
   await assert.rejects(gateway(question), { message: 'SubQ response budget exceeded' });
   assert.ok(cancelled);
-  assert.ok(chunks < 20);
+  assert.ok(chunks < 40);
 });
 
 test('pre-cancelled requests never reach transport and a cancelled stalled body is released', async () => {
@@ -517,7 +517,7 @@ test('chatCompletions supports all 4 roles, usage extras, 429 retry, streaming b
       new Response(
         new ReadableStream<Uint8Array>({
           start(controller) {
-            controller.enqueue(Buffer.alloc(70000, 32));
+            controller.enqueue(Buffer.alloc(270_000, 32));
             controller.close();
           },
         }),
@@ -527,6 +527,54 @@ test('chatCompletions supports all 4 roles, usage extras, 429 retry, streaming b
   await assert.rejects(oversized({ role: 'interaction', instructions: 'Hi', state: {} }), {
     message: 'ChatCompletions response budget exceeded',
   });
+});
+
+test('maxResponseBytes allows responses above 64 KiB by default and enforces custom overrides', async () => {
+  const largeAnswer = 'x'.repeat(90_000);
+  const largePayload = JSON.stringify({
+    choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ answer: largeAnswer }) } }],
+    usage: { prompt_tokens: 10, completion_tokens: 20_000 },
+  });
+
+  const defaultChat = chatCompletions({
+    url: 'https://llm.example/v1/chat/completions',
+    key: 'k',
+    model: 'm',
+    post: async () => new Response(largePayload),
+    deadline: signal,
+  });
+  assert.equal((await defaultChat({ role: 'action', instructions: 'Edit', state: {} })).answer, largeAnswer);
+
+  const tightChat = chatCompletions({
+    url: 'https://llm.example/v1/chat/completions',
+    key: 'k',
+    model: 'm',
+    maxResponseBytes: 1024,
+    post: async () => new Response(largePayload),
+    deadline: signal,
+  });
+  await assert.rejects(tightChat({ role: 'action', instructions: 'Edit', state: {} }), {
+    message: 'ChatCompletions response budget exceeded',
+  });
+
+  const tightSubq = subq('test', async () => new Response(largePayload), signal, { maxResponseBytes: 1024 });
+  await assert.rejects(tightSubq({ role: 'orchestrator', instructions: 'Answer', state: {} }), {
+    message: 'SubQ response budget exceeded',
+  });
+
+  assert.throws(() => subq('test', async () => new Response('{}'), signal, { maxResponseBytes: 0 }), /maxResponseBytes/);
+  assert.throws(
+    () =>
+      chatCompletions({
+        url: 'https://llm.example/v1/chat/completions',
+        key: 'k',
+        model: 'm',
+        maxResponseBytes: -10,
+        post: async () => new Response('{}'),
+        deadline: signal,
+      }),
+    /maxResponseBytes/,
+  );
 });
 
 test('routeRoles dispatches by role, uses fallback when present, and rejects unmapped roles', async () => {

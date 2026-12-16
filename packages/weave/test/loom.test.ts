@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { createGrantAuthority, type Grant, type InvocationHandle } from '@weave/agentsop';
 import type { Decision, Gateway } from '@weave/gateway';
-import { Loom, nextMove, objectiveStatus, type Ports } from '../src/index.js';
+import { Loom, nextMove, objectiveStatus, type Ports, type WeftRecordShape } from '../src/index.js';
 
 type InvocationResult = Awaited<InvocationHandle['result']>;
 
@@ -613,4 +613,38 @@ test('questions with stop words route normally, negative directives revoke appro
   loom.submit({ kind: 'chat', key: 'r5', text: 'Use Glossary for 5th report instead' });
   await loom.run();
   assert.equal(loom.snapshot().objectives[4]?.source, 'Glossary');
+});
+
+test('elapsedNow measures decision elapsed_ms and Weft latency_ms while keeping logical timestamps on now', async (t) => {
+  let elapsedClock = 500;
+  const records: WeftRecordShape[] = [];
+  const loom = runtime({
+    now: () => 1_000,
+    elapsedNow: () => elapsedClock,
+    disclosedModels: ['fast-m'],
+    weft: {
+      trace_id: 'trace-elapsed',
+      emitter_id: 'loom-test',
+      emit(record) {
+        records.push(record);
+      },
+    },
+    gateway: async () => {
+      elapsedClock += 47.4;
+      return { choice: 'inspect', model: 'fast-m', inputTokens: 12, outputTokens: 2 };
+    },
+  });
+  t.after(() => loom.close());
+
+  loom.submit({ kind: 'chat', key: 'k1', text: 'Inspect Vision' });
+  await loom.run();
+
+  const ledger = loom.decisions();
+  assert.equal(ledger.requests[0]?.at, 1_000);
+  assert.equal(ledger.results[0]?.elapsed_ms, 47);
+  assert.equal(loom.snapshot().outbox[0]?.at, 1_000);
+
+  const attempt = records.find((r) => r.kind === 'inference.attempt');
+  assert.ok(attempt);
+  assert.equal(attempt.fields.latency_ms, 47);
 });

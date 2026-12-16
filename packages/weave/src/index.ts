@@ -71,6 +71,7 @@ export interface Ports {
   archive?: ArchivePort;
   gateway: Gateway;
   now: () => number;
+  elapsedNow?: () => number;
   deadline: (kind: Task['kind'] | 'action', disclosedBytes?: number) => AbortSignal;
   host: Pick<CapabilityHost, 'invoke'>;
   authority: GrantAuthority;
@@ -684,6 +685,7 @@ export class Loom {
     });
     if (!reservation) return;
     const { request, at } = reservation;
+    const startedElapsed = this.ports.elapsedNow ? this.ports.elapsedNow() : at;
     const callSignal = AbortSignal.any([signal, this.ports.deadline(task.kind, disclosedBytes)]);
     let decision: Decision | null = null;
     try {
@@ -722,14 +724,18 @@ export class Loom {
       decision !== null &&
       typeof decision.confidence === 'number' &&
       decision.confidence < (this.ports.minFastConfidence ?? 0.45);
-    if (!this.closed)
+    if (!this.closed) {
+      const rawElapsed = this.ports.elapsedNow
+        ? Math.round(this.ports.elapsedNow() - startedElapsed)
+        : this.ports.now() - at;
       this.writer.commit({
         kind: 'decided',
         request,
         decision,
-        elapsed: Math.max(0, this.ports.now() - at),
+        elapsed: Number.isFinite(rawElapsed) ? Math.max(0, rawElapsed) : 0,
         ...(lowConfidence ? { lowConfidence: true } : {}),
       });
+    }
   }
 
   private async inspect(expected: ReadScope, signal: AbortSignal) {

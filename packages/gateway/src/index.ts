@@ -27,6 +27,7 @@ export interface SubqOptions {
   sessionId?: string;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   maxRateLimitRetries?: number;
+  maxResponseBytes?: number;
 }
 
 export interface ChatCompletionsConfig {
@@ -40,6 +41,15 @@ export interface ChatCompletionsConfig {
   allowJsonObjectFallback?: boolean;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   maxRateLimitRetries?: number;
+  maxResponseBytes?: number;
+}
+
+const DEFAULT_MAX_RESPONSE_BYTES = 262_144;
+
+function resolveMaxResponseBytes(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_MAX_RESPONSE_BYTES;
+  if (!Number.isSafeInteger(value) || value <= 0) throw new Error('Invalid maxResponseBytes');
+  return value;
 }
 
 function record(value: unknown, label = 'SubQ'): Record<string, unknown> {
@@ -80,7 +90,12 @@ function optionalProbabilities(value: unknown): Record<string, number> | undefin
   return Object.fromEntries(entries) as Record<string, number>;
 }
 
-async function readDecision(response: Response, signal: AbortSignal, label = 'SubQ') {
+async function readDecision(
+  response: Response,
+  signal: AbortSignal,
+  label = 'SubQ',
+  maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES,
+) {
   const reader = response.body?.getReader();
   if (!reader) throw Error(`Invalid ${label} response`);
   const cancel = () => {
@@ -89,21 +104,21 @@ async function readDecision(response: Response, signal: AbortSignal, label = 'Su
   signal.addEventListener('abort', cancel, { once: true });
   try {
     signal.throwIfAborted();
-    const bytes = Buffer.alloc(65536);
+    const chunks: Uint8Array[] = [];
     let size = 0;
     while (true) {
       const chunk = await reader.read();
       signal.throwIfAborted();
       if (chunk.done) break;
-      if (chunk.value.byteLength > bytes.length - size) {
+      if (chunk.value.byteLength > maxResponseBytes - size) {
         cancel();
         throw Error(`${label} response budget exceeded`);
       }
-      bytes.set(chunk.value, size);
+      chunks.push(chunk.value);
       size += chunk.value.byteLength;
     }
     try {
-      return parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size)), label);
+      return parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size)), label);
     } catch {
       throw Error(`Invalid ${label} response`);
     }
@@ -236,6 +251,7 @@ export function subq(
   subqOptions?: SubqOptions,
 ): Gateway {
   if (!key.trim()) throw new Error('Missing SubQ key');
+  const maxResponseBytes = resolveMaxResponseBytes(subqOptions?.maxResponseBytes);
   return async (question, signal) => {
     const { role, instructions, options, state } = question;
     if (role !== 'fast_decision' && role !== 'orchestrator') throw new Error('Role disabled');
@@ -277,7 +293,7 @@ export function subq(
       transport.throwIfAborted();
       throw new Error('SubQ HTTP ' + response.status);
     }
-    const result = await readDecision(response, transport, 'SubQ');
+    const result = await readDecision(response, transport, 'SubQ', maxResponseBytes);
     if (fast) {
       const usage = record(result.usage, 'SubQ');
       const answer = record(record(result.answers, 'SubQ').route, 'SubQ');
@@ -300,6 +316,7 @@ export function subq(
 
 export function chatCompletions(config: ChatCompletionsConfig): Gateway {
   if (!config.url.trim()) throw new Error('Missing ChatCompletions URL');
+  const maxResponseBytes = resolveMaxResponseBytes(config.maxResponseBytes);
   return async (question, signal) => {
     const { role, instructions, options, state } = question;
     const model = typeof config.model === 'string' ? config.model : config.model[role];
@@ -332,7 +349,7 @@ export function chatCompletions(config: ChatCompletionsConfig): Gateway {
       transport.throwIfAborted();
       throw new Error('ChatCompletions HTTP ' + response.status);
     }
-    const result = await readDecision(response, transport, 'ChatCompletions');
+    const result = await readDecision(response, transport, 'ChatCompletions', maxResponseBytes);
     return parseChatCompletion(result, model, options, 'ChatCompletions');
   };
 }
