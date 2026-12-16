@@ -3,7 +3,7 @@ import { constants, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readSy
 import { join } from 'node:path';
 import type { CapabilityContract } from '@weave/agentsop';
 import type { AgentFabricHost, InvocationRecord } from '@weave/agentfabric';
-import type { ArchivePort } from '@weave/weave';
+import type { ArchivePort } from '@weave/loom';
 
 const contract: CapabilityContract = {
   id: 'report.archive',

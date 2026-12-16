@@ -59,8 +59,16 @@ function defaultUnrefTimeout(ms: number): AbortSignal {
   return controller.signal;
 }
 
+function serializeQuestionPayload(question: Question): string {
+  const parts = [JSON.stringify(question.state) ?? 'null'];
+  if (question.messages && question.messages.length > 0) {
+    parts.push(JSON.stringify(question.messages));
+  }
+  return parts.join('\n');
+}
+
 function defaultDeadline(question: Question): AbortSignal {
-  const bytes = Buffer.byteLength(JSON.stringify(question.state) ?? 'null');
+  const bytes = Buffer.byteLength(serializeQuestionPayload(question));
   const base = question.role === 'fast_decision' ? 45_000 : 120_000;
   const ms = Math.min(300_000, Math.max(base, base + Math.ceil(bytes / 65_536) * 15_000));
   return defaultUnrefTimeout(ms);
@@ -156,7 +164,7 @@ export function createSubqMetaGateway(options: SubqMetaGatewayOptions): Instrume
   const telemetry: CallTelemetry[] = [];
   let nextCallIndex = 0;
   const gateway: Gateway = async (question, signal) => {
-    const serialized = JSON.stringify(question.state) ?? 'null';
+    const serialized = serializeQuestionPayload(question);
     const disclosedBytes = Buffer.byteLength(serialized);
     assertNoLeakedSecrets(question.instructions + '\n' + serialized, blocked);
     const start = now();
@@ -268,7 +276,7 @@ export function createMetaGateway(options: MetaGatewayOptions): InstrumentedGate
   const telemetry: CallTelemetry[] = [];
   let nextCallIndex = 0;
   const gateway: Gateway = async (question, signal) => {
-    const serialized = JSON.stringify(question.state) ?? 'null';
+    const serialized = serializeQuestionPayload(question);
     const disclosedBytes = Buffer.byteLength(serialized);
     assertNoLeakedSecrets(question.instructions + '\n' + serialized, blocked);
     const start = now();
@@ -319,7 +327,7 @@ export function instrumentGateway(
   const telemetry: CallTelemetry[] = [];
   let nextCallIndex = 0;
   const gateway: Gateway = async (question, signal) => {
-    const serialized = JSON.stringify(question.state) ?? 'null';
+    const serialized = serializeQuestionPayload(question);
     const disclosedBytes = Buffer.byteLength(serialized);
     const start = now();
     const callIndex = nextCallIndex++;

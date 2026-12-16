@@ -1,0 +1,357 @@
+{
+  "schema": "weave.interaction-script@1",
+  "id": "open-ended-10-tasks-v1",
+  "title": "10-Task Open-Ended Engineering Benchmark (Complexity x Clarity Matrix)",
+  "description": "10 completely open-ended engineering tasks across 5 local Python and TypeScript repositories (2 orthogonal tasks per repo) spanning a 2D complexity (low/medium/high) x clarity (high/medium-low/mixed) matrix. Zero file paths or symbol hints in prompts; withheld hidden grading suites under _grading/.",
+  "content_class": "non_sensitive",
+  "workspace": {
+    "context_scale": {
+      "history_objectives": 12,
+      "fast_context_bytes": 524288,
+      "doc_extra_lines": 0
+    },
+    "shell_repo": {
+      "files": {
+        "package.json": "{\"name\":\"eval-sandbox\",\"private\":true,\"type\":\"module\"}\n",
+        "math.mjs": "export function add(a, b) { return a + b; }\nexport function clamp(value, min, max) { return Math.min(max, Math.max(min, value)); }\n",
+        "math.test.mjs": "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { add, clamp } from './math.mjs';\ntest('add sums integers', () => { assert.equal(add(2, 3), 5); });\ntest('clamp bounds values', () => { assert.equal(clamp(15, 0, 10), 10); assert.equal(clamp(-2, 0, 10), 0); });\n"
+      },
+      "test_argv": ["node", "--test", "math.test.mjs"],
+      "lint_argv": ["node", "--check", "math.mjs"],
+      "build_argv": ["node", "-e", "import('./math.mjs').then((m) => console.log('build-ok:' + m.add(20, 22)))"]
+    },
+    "projects": {
+      "agent-trace-hub": {
+        "source_path": "/home/crowbe/Development/agent-trace-hub",
+        "stack": "python",
+        "include_paths": ["pyproject.toml", "src/agent_trace_hub", "tests"],
+        "test_argv": ["{{source_path}}/.venv/bin/python", "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q"]
+      },
+      "harness-tuning": {
+        "source_path": "/home/crowbe/Development/harness-tuning",
+        "stack": "python",
+        "include_paths": [
+          "pyproject.toml",
+          "harness_tuning",
+          "configs/models/gemma4_26b_a4b.yaml",
+          "configs/base_model.yaml"
+        ],
+        "inline_files": {
+          "tests/test_baseline_smoke.py": "import unittest\nfrom harness_tuning.masking import verify_response_only_masking\nfrom harness_tuning.parsers.base import apply_reasoning_policy, truncate_tool_output\n\n\nclass TestBaselineSmoke(unittest.TestCase):\n    def test_masking_smoke(self):\n        text = '<|im_start|>user\\nhi<|im_end|>\\n<|im_start|>assistant\\nhello<|im_end|>'\n        rep = verify_response_only_masking(text)\n        self.assertTrue(rep.valid)\n        self.assertEqual(rep.masked_chars + rep.unmasked_chars, rep.total_chars)\n        self.assertEqual(rep.assistant_spans, 1)\n\n    def test_parser_smoke(self):\n        content, reasoning = apply_reasoning_policy('<think>plan</think>answer', '', {'mode': 'preserve', 'max_think_chars': 200})\n        self.assertEqual(content, 'answer')\n        self.assertEqual(reasoning, 'plan')\n        self.assertEqual(truncate_tool_output('short', 100), 'short')\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
+        },
+        "test_argv": ["{{source_path}}/.venv/bin/python", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
+      },
+      "agentfabric": {
+        "source_path": "/home/crowbe/Development/AgentFabric",
+        "stack": "typescript",
+        "include_paths": [
+          "package.json",
+          "tsconfig.json",
+          "src",
+          "tests/core/plugins.test.ts",
+          "web/src/pluginTemplates.ts"
+        ],
+        "symlink_paths": ["node_modules"],
+        "test_argv": ["./node_modules/.bin/vitest", "run", "tests/core/plugins.test.ts"]
+      },
+      "residual-survivors": {
+        "source_path": "/home/crowbe/residual-survivors",
+        "stack": "typescript",
+        "include_paths": [
+          "package.json",
+          "tsconfig.json",
+          "data",
+          "schemas",
+          "scripts/check-data.ts",
+          "src/data",
+          "src/sim",
+          "tests/unit/sim.test.ts"
+        ],
+        "symlink_paths": ["node_modules"],
+        "test_argv": ["./node_modules/.bin/vitest", "run", "tests/unit/sim.test.ts"],
+        "lint_argv": ["./node_modules/.bin/tsx", "scripts/check-data.ts"]
+      },
+      "schedule-my-agents": {
+        "source_path": "/home/crowbe/Development/schedule-my-agents",
+        "stack": "typescript",
+        "include_paths": ["package.json", "shared", "lib/calendar", "tests/callback-policy.test.ts"],
+        "symlink_paths": ["node_modules"],
+        "test_argv": ["node", "--test", "tests/callback-policy.test.ts"]
+      }
+    }
+  },
+  "steps": [
+    {
+      "id": "t01-rs-spawn-curve",
+      "phase": "low-complexity-high-clarity",
+      "category": "coding_shell",
+      "project": "residual-survivors",
+      "task_type": "low_complexity_high_clarity",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 10,
+      "description": "Low complexity / High clarity: Harden spawn-rate curve sampling in residual-survivors.",
+      "prompt": "In the residual-survivors simulation, tighten the spawn-rate curve sampling behavior in two exact ways:\n1. Reject non-finite timestamps (NaN, Infinity, -Infinity) by throwing an Error instead of silently returning a rate.\n2. When sampling strictly between two consecutive curve samples that both define a numeric speed multiplier, linearly interpolate the speed multiplier across the interval (using the same progress ratio as the spawn rate per second) instead of holding the left sample's speed multiplier constant. Keep batch count stepwise as before, preserve clamping at/before the first sample and at/after the last sample, and leave the speed multiplier undefined whenever either surrounding sample lacks a numeric speed multiplier.\nKeep all existing simulation tests and data checks passing.",
+      "hidden_write_files": {
+        "_grading/grade_t01.test.ts": "import { describe, expect, it } from 'vitest';\nimport { spawnRateAt } from '../src/sim/spawn-curve';\n\ndescribe('grade t01 spawn curve', () => {\n  it('throws on non-finite timestamps', () => {\n    const samples = [\n      { t: 0, perSecond: 1, count: 1, speedMultiplier: 1 },\n      { t: 10, perSecond: 3, count: 2, speedMultiplier: 2 },\n    ];\n    expect(() => spawnRateAt(samples, Number.NaN)).toThrow(Error);\n    expect(() => spawnRateAt(samples, Number.POSITIVE_INFINITY)).toThrow(Error);\n    expect(() => spawnRateAt(samples, Number.NEGATIVE_INFINITY)).toThrow(Error);\n  });\n\n  it('linearly interpolates speedMultiplier when both endpoints define it and keeps count stepwise', () => {\n    const samples = [\n      { t: 0, perSecond: 1, count: 1, speedMultiplier: 1 },\n      { t: 10, perSecond: 5, count: 3, speedMultiplier: 2 },\n    ];\n    const quarter = spawnRateAt(samples, 2.5);\n    expect(quarter.perSecond).toBeCloseTo(2, 6);\n    expect(quarter.count).toBe(1);\n    expect(quarter.speedMultiplier).toBeCloseTo(1.25, 6);\n\n    const mid = spawnRateAt(samples, 5);\n    expect(mid.perSecond).toBeCloseTo(3, 6);\n    expect(mid.count).toBe(1);\n    expect(mid.speedMultiplier).toBeCloseTo(1.5, 6);\n\n    expect(spawnRateAt(samples, -5).speedMultiplier).toBe(1);\n    expect(spawnRateAt(samples, 20).speedMultiplier).toBe(2);\n  });\n\n  it('leaves speedMultiplier undefined between samples when either endpoint omits it', () => {\n    const leftOnly = [\n      { t: 0, perSecond: 1, count: 1, speedMultiplier: 1.2 },\n      { t: 10, perSecond: 2, count: 2 },\n    ];\n    expect(spawnRateAt(leftOnly, 5).speedMultiplier).toBeUndefined();\n    expect(spawnRateAt(leftOnly, 0).speedMultiplier).toBe(1.2);\n\n    const rightOnly = [\n      { t: 0, perSecond: 1, count: 1 },\n      { t: 10, perSecond: 2, count: 2, speedMultiplier: 1.8 },\n    ];\n    expect(spawnRateAt(rightOnly, 5).speedMultiplier).toBeUndefined();\n    expect(spawnRateAt(rightOnly, 10).speedMultiplier).toBe(1.8);\n  });\n});\n"
+      },
+      "hidden_verify_argv": [
+        ["./node_modules/.bin/vitest", "run", "_grading/grade_t01.test.ts"],
+        ["./node_modules/.bin/tsx", "scripts/check-data.ts"]
+      ],
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": {
+        "shell_outcome": {
+          "outcome": "succeeded",
+          "exit": 0
+        }
+      }
+    },
+    {
+      "id": "t02-sma-crypto-envelope",
+      "phase": "low-complexity-high-clarity",
+      "category": "coding_shell",
+      "project": "schedule-my-agents",
+      "task_type": "low_complexity_high_clarity",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 10,
+      "description": "Low complexity / High clarity: Harden encrypted token envelope validation in schedule-my-agents.",
+      "prompt": "In schedule-my-agents, harden token decryption against malformed encrypted envelopes:\n1. Validate that the encoded payload has exactly two non-empty dot-separated base64 segments (IV and ciphertext), rejecting empty strings, missing separators, extra dot segments, empty segments, or invalid base64.\n2. Validate that the decoded IV is strictly 12 bytes and the decoded ciphertext is non-empty before calling AES-GCM decrypt.\n3. Reject all of these malformed payload cases with the application's HTTP 400 error type instead of throwing raw runtime or DOMException errors, while keeping missing/invalid encryption key errors as HTTP 503 and keeping valid encrypt/decrypt roundtrips working identically.\nKeep existing tests passing.",
+      "hidden_write_files": {
+        "_grading/grade_t02.test.ts": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { open, seal } from '../lib/calendar/crypto.ts';\nimport { AppError } from '../lib/calendar/types.ts';\n\nconst secret = Buffer.alloc(32, 7).toString('base64');\n\ntest('valid seal/open roundtrip succeeds and preserves 503 key errors', async () => {\n  const sealed = await seal('token-payload-123', secret, 'owner-1');\n  const opened = await open(sealed, secret, 'owner-1');\n  assert.equal(opened, 'token-payload-123');\n\n  await assert.rejects(\n    () => open(sealed, undefined, 'owner-1'),\n    (err: unknown) => err instanceof AppError && err.status === 503,\n  );\n});\n\ntest('malformed envelopes reject with AppError(400)', async () => {\n  const validIv = Buffer.alloc(12, 1).toString('base64');\n  const shortIv = Buffer.alloc(8, 1).toString('base64');\n  const longIv = Buffer.alloc(16, 1).toString('base64');\n  const validBody = Buffer.alloc(24, 2).toString('base64');\n\n  const badPayloads = [\n    '',\n    'no-dot-at-all',\n    `${validIv}.`,\n    `.${validBody}`,\n    `${validIv}.${validBody}.extra`,\n    `!!!notbase64!!!.${validBody}`,\n    `${validIv}.!!!notbase64!!!`,\n    `${shortIv}.${validBody}`,\n    `${longIv}.${validBody}`,\n  ];\n\n  for (const payload of badPayloads) {\n    await assert.rejects(\n      () => open(payload, secret, 'owner-1'),\n      (err: unknown) => err instanceof AppError && err.status === 400,\n      `Expected AppError(400) for payload: ${payload}`,\n    );\n  }\n});\n"
+      },
+      "hidden_verify_argv": [["node", "--test", "_grading/grade_t02.test.ts"]],
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": {
+        "shell_outcome": {
+          "outcome": "succeeded",
+          "exit": 0
+        }
+      }
+    },
+    {
+      "id": "t03-ath-scrubber-hardening",
+      "phase": "medium-complexity-high-clarity",
+      "category": "coding_shell",
+      "project": "agent-trace-hub",
+      "task_type": "medium_complexity_high_clarity",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 12,
+      "description": "Medium complexity / High clarity: Close four secret/PII scrubbing gaps in agent-trace-hub.",
+      "prompt": "In agent-trace-hub, close four secret/PII scrubbing gaps without breaking existing behavior or redaction counters:\n1. When applying extra literal redactions, redact longer literals before shorter ones so a shorter overlapping literal cannot prevent a longer literal from being fully redacted as a single placeholder.\n2. When recursively scrubbing structured objects, scrub string dictionary keys as well as dictionary values, and handle tuples as well as lists and dicts.\n3. When scrubbing HTTP headers, also scrub secret and PII patterns inside non-sensitive header values (not just replacing sensitive header names), without mutating the input dictionary.\n4. When scrubbing a normalized trace, also scrub the client host and git branch fields using the same scrubber and counter tracking.\nKeep the entire existing test suite green.",
+      "hidden_write_files": {
+        "_grading/grade_t03.py": "from collections import Counter\nfrom agent_trace_hub.schema import Message, NormalizedTrace\nfrom agent_trace_hub.scrubber import scrub_headers, scrub_obj, scrub_text, scrub_trace\n\n\ndef test_extra_literals_redacted_longest_first():\n    counts = Counter()\n    out = scrub_text(\n        'deploy to acme-prod-us-east now',\n        counts,\n        extra_literals=['acme', 'acme-prod-us-east'],\n    )\n    assert out == 'deploy to <REDACTED_LITERAL> now'\n    assert 'prod' not in out\n    assert counts['extra_literal'] == 1\n\n\ndef test_scrub_obj_scrubs_dict_keys_and_tuples():\n    counts = Counter()\n    raw = {\n        'owner@example.com': ('192.168.1.44', ['sk-ant-' + 'a' * 24]),\n        'safe': {'nested@corp.io': 'ok'},\n    }\n    cleaned = scrub_obj(raw, counts)\n    assert 'owner@example.com' not in cleaned\n    assert '<REDACTED_EMAIL>' in cleaned\n    val = cleaned['<REDACTED_EMAIL>']\n    assert isinstance(val, tuple)\n    assert val[0] == '<REDACTED_LOCAL_IP>'\n    assert val[1][0] == '<REDACTED_ANTHROPIC_KEY>'\n    assert '<REDACTED_EMAIL>' in cleaned['safe']\n    assert counts['email_address'] == 2\n\n\ndef test_scrub_headers_scrubs_non_sensitive_values_without_mutation():\n    original = {\n        'Authorization': 'Bearer secret1234567890123456',\n        'X-Forwarded-For': '10.0.0.8',\n        'X-User': 'alice@example.com',\n    }\n    snap = dict(original)\n    cleaned = scrub_headers(original)\n    assert original == snap\n    assert cleaned['Authorization'] == '<REDACTED_HEADER>'\n    assert cleaned['X-Forwarded-For'] == '<REDACTED_LOCAL_IP>'\n    assert cleaned['X-User'] == '<REDACTED_EMAIL>'\n\n\ndef test_scrub_trace_scrubs_client_host_and_git_branch():\n    trace = NormalizedTrace(\n        trace_id='t1',\n        session_id='s1',\n        source='proxy',\n        client_host='192.168.50.10',\n        git_branch='feat/alice@example.com-secret-codename',\n        messages=[Message(role='user', content='hello')],\n    )\n    cleaned = scrub_trace(trace, extra_literals=['secret-codename'])\n    assert cleaned.client_host == '<REDACTED_LOCAL_IP>'\n    assert 'alice@example.com' not in cleaned.git_branch\n    assert 'secret-codename' not in cleaned.git_branch\n    assert cleaned.quality.redaction_counts.get('ipv4_private', 0) >= 1\n    assert cleaned.quality.redaction_counts.get('email_address', 0) >= 1\n    assert cleaned.quality.redaction_counts.get('extra_literal', 0) >= 1\n"
+      },
+      "hidden_verify_argv": [
+        [
+          "{{source_path}}/.venv/bin/python",
+          "-B",
+          "-m",
+          "pytest",
+          "-p",
+          "no:cacheprovider",
+          "-q",
+          "_grading/grade_t03.py"
+        ]
+      ],
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": {
+        "shell_outcome": {
+          "outcome": "succeeded",
+          "exit": 0
+        }
+      }
+    },
+    {
+      "id": "t04-ht-masking-overlaps",
+      "phase": "medium-complexity-high-clarity",
+      "category": "coding_shell",
+      "project": "harness-tuning",
+      "task_type": "medium_complexity_high_clarity",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 12,
+      "description": "Medium complexity / High clarity: Fix overlapping inline spans, empty assistant bodies, and custom delimiter leak checks in harness-tuning response masking.",
+      "prompt": "In harness-tuning, fix three edge-case bugs in response-only loss-masking verification:\n1. When multiple inline masked delimiter pairs match overlapping, nested, or adjacent ranges inside an assistant response body, merge those intervals before slicing spans so emitted spans are strictly non-overlapping, monotonically ordered, and always satisfy masked characters plus unmasked characters equals total characters.\n2. When an assistant turn has an empty body (zero characters between its response header and the next turn header or end of text), do not emit a zero-length unmasked assistant body span and do not increment the assistant span count for it.\n3. When checking unmasked assistant spans for leaked delimiters, also flag any configured inline masked start or end delimiter that appears inside an unmasked assistant span (not just the built-in default tool-response tags), marking the report invalid.\nKeep all existing unit tests passing.",
+      "hidden_write_files": {
+        "_grading/grade_t04.py": "import unittest\nfrom harness_tuning.masking import verify_response_only_masking\n\n\nclass MaskingEdgeCasesTest(unittest.TestCase):\n    def test_overlapping_and_adjacent_inline_masked_spans_merge_cleanly(self):\n        text = (\n            '<|im_start|>user\\nhi<|im_end|>\\n'\n            '<|im_start|>assistant\\n'\n            'A[[MASK:outer {{HIDE:inner:END]] tail:DONE}}B'\n            '[[MASK:x:END]]{{HIDE:y:DONE}}C'\n        )\n        rep = verify_response_only_masking(\n            text,\n            inline_masked_spans=[('[[MASK:', ':END]]'), ('{{HIDE:', ':DONE}}')],\n        )\n        self.assertTrue(rep.valid, f'Unexpected errors: {rep.errors}')\n        self.assertEqual(rep.total_chars, len(text))\n        self.assertEqual(rep.masked_chars + rep.unmasked_chars, rep.total_chars)\n        prev_end = 0\n        for sp in rep.spans:\n            self.assertGreaterEqual(sp.char_start, prev_end)\n            self.assertGreater(sp.char_end, sp.char_start)\n            prev_end = sp.char_end\n        unmasked = ''.join(text[sp.char_start:sp.char_end] for sp in rep.spans if not sp.masked)\n        self.assertEqual(unmasked, 'ABC')\n\n    def test_empty_assistant_body_does_not_emit_zero_length_span(self):\n        text = '<|im_start|>user\\nhi<|im_start|>assistant\\n<|im_start|>user\\nnext<|im_start|>assistant\\nok'\n        rep = verify_response_only_masking(text)\n        self.assertTrue(rep.valid, f'Unexpected errors: {rep.errors}')\n        self.assertEqual(rep.assistant_spans, 1)\n        for sp in rep.spans:\n            self.assertGreater(sp.char_end, sp.char_start)\n\n        all_empty = '<|im_start|>user\\nhi<|im_start|>assistant\\n'\n        rep_empty = verify_response_only_masking(all_empty)\n        self.assertFalse(rep_empty.valid)\n        self.assertEqual(rep_empty.assistant_spans, 0)\n\n    def test_unmatched_custom_inline_delimiter_in_unmasked_span_is_flagged(self):\n        text = '<|im_start|>user\\nhi<|im_start|>assistant\\nok orphan :END]] text'\n        rep = verify_response_only_masking(\n            text,\n            inline_masked_spans=[('[[MASK:', ':END]]')],\n        )\n        self.assertFalse(rep.valid)\n        self.assertTrue(len(rep.errors) > 0)\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
+      },
+      "hidden_verify_argv": [
+        ["{{source_path}}/.venv/bin/python", "-B", "-m", "unittest", "-v", "_grading/grade_t04.py"]
+      ],
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": {
+        "shell_outcome": {
+          "outcome": "succeeded",
+          "exit": 0
+        }
+      }
+    },
+    {
+      "id": "t05-af-policy-drift",
+      "phase": "medium-complexity-low-clarity",
+      "category": "coding_shell",
+      "project": "agentfabric",
+      "task_type": "medium_complexity_low_clarity",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 14,
+      "description": "Medium complexity / Low clarity: Diagnose and fix governance whitespace, budget-slot, and blank-source bugs in AgentFabric.",
+      "prompt": "Operators using agentfabric reported three subtle governance bugs in production:\n- Profile rules and safety policies occasionally have accidental leading or trailing whitespace around wildcard capability patterns, causing both tool permission matching and whole-source denial detection to miss rules that should have matched.\n- When a profile has a tight direct tool budget, unavailable or unhealthy capabilities are currently eating up direct budget slots and pushing healthy capabilities down into searchable-only exposure instead of letting healthy capabilities use the direct budget.\n- Rules whose source identifier is blank or whitespace-only should never cause a whole source to be treated as denied.\nInvestigate the existing governance layer, fix all three issues cleanly while preserving all current interfaces and backwards compatibility, and make sure existing tests pass.",
+      "hidden_write_files": {
+        "_grading/grade_t05.test.ts": "import { describe, expect, it } from 'vitest';\nimport { deniedSourcesForProfile, evaluateCapabilityGovernance, resolveProfileCapabilities } from '../src/governance/policy.js';\nimport type { CapabilityRecord, ProfileRecord, SafetyPolicyRule } from '../src/types/index.js';\n\nconst now = '2026-01-01T00:00:00.000Z';\n\nfunction makeCap(id: string, sourceId: string, overrides: Partial<CapabilityRecord> = {}): CapabilityRecord {\n  return {\n    id,\n    sourceId,\n    kind: 'tool',\n    name: id,\n    description: `Capability ${id}`,\n    inputSchema: { type: 'object', properties: {} },\n    tags: [],\n    riskLevel: 'low',\n    mutating: false,\n    requiresApproval: false,\n    available: true,\n    ...overrides,\n  };\n}\n\nfunction makeProfile(overrides: Partial<ProfileRecord> = {}): ProfileRecord {\n  return {\n    id: 'prof-1',\n    name: 'default',\n    defaultPermission: 'allow',\n    defaultExposure: 'direct',\n    directToolBudget: 1,\n    rules: [],\n    createdAt: now,\n    updatedAt: now,\n    ...overrides,\n  };\n}\n\ndescribe('grade t05 governance policy drift', () => {\n  it('trims capability patterns for rule matching, safety policies, and denied sources', () => {\n    const cap = makeCap('github.issues.create', 'src-gh');\n    const profile = makeProfile({\n      rules: [\n        {\n          id: 'r1',\n          capabilityPattern: '  github.issues.*  ',\n          permission: 'deny',\n          exposure: 'hidden',\n        },\n      ],\n    });\n    const gov = evaluateCapabilityGovernance(cap, profile, []);\n    expect(gov.permission).toBe('deny');\n    expect(gov.exposure).toBe('hidden');\n\n    const safety: SafetyPolicyRule[] = [\n      {\n        id: 's1',\n        name: 'block-issues',\n        enabled: true,\n        capabilityPattern: '  github.issues.*  ',\n        action: 'require_approval',\n        createdAt: now,\n      },\n    ];\n    const allowProfile = makeProfile({ rules: [] });\n    const govSafety = evaluateCapabilityGovernance(cap, allowProfile, safety);\n    expect(govSafety.permission).toBe('require_approval');\n\n    const denySourceProfile = makeProfile({\n      rules: [\n        { id: 'r-deny', sourceId: 'src-gh', capabilityPattern: '  *  ', permission: 'deny', exposure: 'hidden' },\n        { id: 'r-blank', sourceId: '   ', permission: 'deny', exposure: 'hidden' },\n      ],\n    });\n    const denied = deniedSourcesForProfile(denySourceProfile);\n    expect(denied.has('src-gh')).toBe(true);\n    expect(denied.has('   ')).toBe(false);\n    expect(denied.has('')).toBe(false);\n  });\n\n  it('does not let unavailable or unhealthy tools consume directToolBudget slots', () => {\n    const profile = makeProfile({ directToolBudget: 1 });\n    const caps = [\n      makeCap('cap-down-1', 'src-a', { available: false }),\n      makeCap('cap-down-2', 'src-a', { available: true, health: 'unhealthy' }),\n      makeCap('cap-healthy', 'src-a', { available: true, health: 'healthy' }),\n    ];\n    const resolved = resolveProfileCapabilities(caps, profile, []);\n    const byId = new Map(resolved.map(r => [r.capability.id, r]));\n    expect(byId.get('cap-healthy')?.exposure).toBe('direct');\n    expect(byId.get('cap-healthy')?.visible).toBe(true);\n  });\n});\n"
+      },
+      "hidden_verify_argv": [["./node_modules/.bin/vitest", "run", "_grading/grade_t05.test.ts"]],
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": {
+        "shell_outcome": {
+          "outcome": "succeeded",
+          "exit": 0
+        }
+      }
+    },
+    {
+      "id": "t06-ath-exporter-dpo-mlx",
+      "phase": "medium-complexity-low-clarity",
+      "category": "coding_shell",
+      "project": "agent-trace-hub",
+      "task_type": "medium_complexity_low_clarity",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 14,
+      "description": "Medium complexity / Low clarity: Fix DPO recovery pair extraction, DPO skip counting, and MLX empty assistant turn filtering in agent-trace-hub.",
+      "prompt": "Users exporting fine-tuning datasets from agent-trace-hub hit three data-quality bugs on tool-using traces:\n- When mining DPO preference pairs after a user correction, if the assistant first invokes one or more tools with empty text before giving its final corrected answer, the exporter either grabs an empty tool-call turn as the chosen response or drops the pair instead of looking forward within that same recovery turn (stopping before any subsequent user message) for the assistant's recovered non-empty text. Empty rejected or empty chosen responses should never be emitted as preference pairs.\n- Exporting in DPO format does not increment the skipped count for traces that yield zero preference pairs.\n- Exporting in MLX format keeps blank assistant messages that only existed to trigger tool calls once tool messages are stripped, polluting training rows (and traces left with fewer than two usable messages after dropping empty tool-only turns should be skipped).\nDiscover how dataset exporting works in this repo, fix these issues cleanly without breaking existing export formats or tests.",
+      "hidden_write_files": {
+        "_grading/grade_t06.py": "import json\nfrom agent_trace_hub.exporter import export_dataset, extract_dpo_pairs\nfrom agent_trace_hub.schema import Message, NormalizedTrace, ToolCall\n\n\ndef test_dpo_finds_recovered_assistant_after_tool_calls_and_skips_empty_pairs():\n    trace = NormalizedTrace(\n        trace_id='t-dpo-1',\n        session_id='s1',\n        source='codex',\n        messages=[\n            Message(role='user', content='Fix the bug'),\n            Message(role='assistant', content='Done without checking'),\n            Message(role='user', content='No, that is wrong, please run the tests first.'),\n            Message(role='assistant', content='', tool_calls=[ToolCall(id='c1', name='bash', arguments='{}')]),\n            Message(role='tool', content='1 failed', tool_call_id='c1', tool_name='bash'),\n            Message(role='assistant', content='Ran tests, fixed root cause, all tests pass.'),\n            Message(role='user', content='Thanks!'),\n            Message(role='assistant', content='Welcome!'),\n        ],\n    )\n    pairs = extract_dpo_pairs(trace)\n    assert len(pairs) == 1\n    assert pairs[0]['rejected'][0]['content'] == 'Done without checking'\n    assert pairs[0]['chosen'][0]['content'] == 'Ran tests, fixed root cause, all tests pass.'\n\n    no_recovery = NormalizedTrace(\n        trace_id='t-dpo-2',\n        session_id='s2',\n        source='codex',\n        messages=[\n            Message(role='user', content='Do X'),\n            Message(role='assistant', content='Wrong X'),\n            Message(role='user', content='Nope, undo that'),\n            Message(role='assistant', content='', tool_calls=[ToolCall(id='c2', name='bash', arguments='{}')]),\n            Message(role='user', content='Never mind'),\n            Message(role='assistant', content='Later unrelated response'),\n        ],\n    )\n    assert extract_dpo_pairs(no_recovery) == []\n\n    empty_rejected = NormalizedTrace(\n        trace_id='t-dpo-3',\n        session_id='s3',\n        source='codex',\n        messages=[\n            Message(role='user', content='Do X'),\n            Message(role='assistant', content='', tool_calls=[ToolCall(id='c3', name='bash', arguments='{}')]),\n            Message(role='user', content='No, stop'),\n            Message(role='assistant', content='Stopped.'),\n        ],\n    )\n    assert extract_dpo_pairs(empty_rejected) == []\n\n\ndef test_dpo_export_counts_zero_pair_traces_as_skipped(tmp_path):\n    plain = NormalizedTrace(\n        trace_id='t-plain',\n        session_id='s-plain',\n        source='claude_code',\n        messages=[\n            Message(role='user', content='Hello'),\n            Message(role='assistant', content='Hi there'),\n        ],\n    )\n    out = tmp_path / 'dpo.jsonl'\n    stats = export_dataset([plain], out, fmt='dpo')\n    assert stats['written'] == 0\n    assert stats['skipped'] == 1\n\n\ndef test_mlx_export_drops_empty_tool_only_assistant_turns(tmp_path):\n    usable = NormalizedTrace(\n        trace_id='t-mlx-1',\n        session_id='s-mlx-1',\n        source='claude_code',\n        messages=[\n            Message(role='user', content='Read file'),\n            Message(role='assistant', content='', tool_calls=[ToolCall(id='c1', name='read', arguments='{}')]),\n            Message(role='tool', content='file body', tool_call_id='c1', tool_name='read'),\n            Message(role='assistant', content='Here is the summary.'),\n        ],\n    )\n    unusable = NormalizedTrace(\n        trace_id='t-mlx-2',\n        session_id='s-mlx-2',\n        source='claude_code',\n        messages=[\n            Message(role='user', content='Read file'),\n            Message(role='assistant', content='', tool_calls=[ToolCall(id='c2', name='read', arguments='{}')]),\n            Message(role='tool', content='file body', tool_call_id='c2', tool_name='read'),\n        ],\n    )\n    out = tmp_path / 'mlx.jsonl'\n    stats = export_dataset([usable, unusable], out, fmt='mlx')\n    assert stats['written'] == 1\n    assert stats['skipped'] == 1\n    rows = [json.loads(line) for line in out.read_text(encoding='utf-8').splitlines() if line.strip()]\n    assert len(rows) == 1\n    assert rows[0]['messages'] == [\n        {'role': 'user', 'content': 'Read file'},\n        {'role': 'assistant', 'content': 'Here is the summary.'},\n    ]\n"
+      },
+      "hidden_verify_argv": [
+        [
+          "{{source_path}}/.venv/bin/python",
+          "-B",
+          "-m",
+          "pytest",
+          "-p",
+          "no:cacheprovider",
+          "-q",
+          "_grading/grade_t06.py"
+        ]
+      ],
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": {
+        "shell_outcome": {
+          "outcome": "succeeded",
+          "exit": 0
+        }
+      }
+    },
+    {
+      "id": "t07-sma-provenance-delivery",
+      "phase": "medium-complexity-low-clarity",
+      "category": "coding_shell",
+      "project": "schedule-my-agents",
+      "task_type": "medium_complexity_low_clarity",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 14,
+      "description": "Medium complexity / Medium-low clarity: Fix provenance normalization, status note stripping, and Retry-After trimming in schedule-my-agents.",
+      "prompt": "We saw four subtle calendar provenance and webhook retry bugs in schedule-my-agents:\n- Collecting attendee emails can leak undefined entries into the returned set when an attendee has a missing or malformed email.\n- Checking event organizer ownership and allowlist trust fails when the configured owner email or allowlist entries contain uppercase letters or surrounding whitespace (whereas event emails are already normalized).\n- Stripping agent status lines from event descriptions fails to remove status markers that have no trailing text after the closing bracket or when descriptions use Windows CRLF line endings.\n- Webhook retry delay calculation ignores valid Retry-After headers when they contain leading or trailing whitespace around either integer seconds or an HTTP date.\nLocate the relevant modules, fix all four issues without breaking existing callers or tests.",
+      "hidden_write_files": {
+        "_grading/grade_t07.test.ts": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { attendeeEmails, organizer, stripAgentStatusNotes } from '../lib/calendar/provenance.ts';\nimport { retryDelay } from '../lib/calendar/delivery.ts';\nimport type { CalendarEvent } from '../lib/calendar/types.ts';\n\nconst baseEvent: CalendarEvent = {\n  id: 'e1',\n  calendarId: 'primary',\n  providerEventId: 'p1',\n  provider: 'google',\n  start: '2026-10-16T09:00:00Z',\n  status: 'confirmed',\n  title: 'Sync',\n};\n\ntest('attendeeEmails excludes missing and invalid emails without leaking undefined', () => {\n  const set = attendeeEmails({\n    ...baseEvent,\n    attendees: [\n      { email: 'Alice@Example.com' },\n      { email: 'not-an-email' },\n      { email: '' },\n      {} as { email?: string },\n    ],\n  });\n  assert.deepEqual([...set], ['alice@example.com']);\n  assert.equal(set.has(undefined as unknown as string), false);\n});\n\ntest('organizer normalizes ownerEmail and allowlist case/whitespace', () => {\n  const ownerEvent: CalendarEvent = { ...baseEvent, organizerEmail: 'owner@example.com' };\n  assert.equal(organizer(ownerEvent, '  OWNER@Example.com  ', true, new Set(), true).kind, 'owner');\n\n  const trustedEvent: CalendarEvent = { ...baseEvent, organizerEmail: 'bot@partner.org' };\n  assert.equal(\n    organizer(trustedEvent, 'owner@example.com', true, new Set(['  BOT@Partner.ORG  ']), true).kind,\n    'allowlisted',\n  );\n});\n\ntest('stripAgentStatusNotes handles bare markers and CRLF line endings', () => {\n  const desc = 'Agenda line 1\\r\\n[agent-status:ok]\\r\\n[agent-status:done] finished\\r\\nAgenda line 2';\n  const stripped = stripAgentStatusNotes(desc);\n  assert.ok(stripped !== undefined);\n  assert.equal(stripped.includes('agent-status'), false);\n  assert.equal(stripped, 'Agenda line 1\\nAgenda line 2');\n});\n\ntest('retryDelay trims whitespace around valid Retry-After integer and HTTP-date hints', () => {\n  const now = Date.parse('2026-10-16T00:00:00Z');\n  assert.equal(retryDelay(1, now, '  15  ', () => 0), 15000);\n  const future = new Date(now + 25000).toUTCString();\n  assert.equal(retryDelay(1, now, `  ${future}  `, () => 0), 25000);\n});\n"
+      },
+      "hidden_verify_argv": [["node", "--test", "_grading/grade_t07.test.ts"]],
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": {
+        "shell_outcome": {
+          "outcome": "succeeded",
+          "exit": 0
+        }
+      }
+    },
+    {
+      "id": "t08-ht-parser-template-contract",
+      "phase": "high-complexity-mixed-clarity",
+      "category": "coding_shell",
+      "project": "harness-tuning",
+      "task_type": "high_complexity_mixed_clarity",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 15,
+      "description": "High complexity / Mixed clarity: Harden 3-file trace parsing and tool-call validation pipeline in harness-tuning.",
+      "prompt": "Harden the trace parsing and tool-call validation pipeline in harness-tuning across three coupled parts:\n1. Shared parser helpers:\n   - Reasoning block extraction must recognize `<think>...</think>` tags case-insensitively.\n   - Concise reasoning truncation must never use negative string slicing when the character cap is 3 or smaller (caps <= 0 should return empty reasoning; caps of 1..3 should truncate cleanly to at most that cap without appending '...'; caps > 3 keep the existing '...' behavior).\n   - Tool output truncation must strictly ensure the returned string length never exceeds the requested character cap whenever that cap is at least 20 and the input exceeds the cap, while still including the word `truncated`.\n2. Generic OpenAI JSONL trace parsing:\n   - Preserve optional `id` on parsed assistant tool calls, and preserve optional `tool_call_id` and `name` on parsed tool-role messages when present so downstream template rendering and validation keep tool call linkage intact.\n3. Tool-call schema validation in chat template handling:\n   - Reject duplicate non-empty tool call `id` values within the same assistant message.\n   - When a declared tool's parameters schema explicitly sets `additionalProperties: false`, reject any tool call argument key not declared in its properties schema.\nPreserve all existing behavior and unit tests.",
+      "hidden_write_files": {
+        "_grading/grade_t08.py": "import json\nimport tempfile\nimport unittest\nfrom pathlib import Path\nfrom harness_tuning.chat_template import validate_tool_calls\nfrom harness_tuning.parsers.base import apply_reasoning_policy, truncate_tool_output\nfrom harness_tuning.parsers.generic_openai import GenericOpenAITraceParser\n\n\nclass ParserTemplateContractTest(unittest.TestCase):\n    def test_case_insensitive_think_and_small_caps(self):\n        content, think = apply_reasoning_policy('<THINK>step 1</THINK>Final answer', '', {'mode': 'preserve', 'max_think_chars': 200})\n        self.assertEqual(think, 'step 1')\n        self.assertEqual(content, 'Final answer')\n\n        _, r0 = apply_reasoning_policy('ans', 'abcdef', {'mode': 'concise', 'max_think_chars': 0})\n        _, r1 = apply_reasoning_policy('ans', 'abcdef', {'mode': 'concise', 'max_think_chars': 1})\n        _, r3 = apply_reasoning_policy('ans', 'abcdef', {'mode': 'concise', 'max_think_chars': 3})\n        _, r6 = apply_reasoning_policy('ans', 'abcdef', {'mode': 'concise', 'max_think_chars': 6})\n        self.assertEqual(r0, '')\n        self.assertEqual(r1, 'a')\n        self.assertEqual(r3, 'abc')\n        self.assertEqual(r6, 'abc...')\n\n        for cap in (20, 25, 40, 80, 250):\n            truncated = truncate_tool_output('x' * 500, max_chars=cap)\n            self.assertLessEqual(len(truncated), cap, f'exceeded cap={cap}: len={len(truncated)}')\n            self.assertIn('truncated', truncated.lower())\n\n    def test_generic_openai_preserves_tool_linkage_fields(self):\n        record = {\n            'id': 'conv-1',\n            'messages': [\n                {'role': 'user', 'content': 'check weather'},\n                {\n                    'role': 'assistant',\n                    'content': '',\n                    'tool_calls': [\n                        {\n                            'id': 'call_abc',\n                            'type': 'function',\n                            'function': {'name': 'weather', 'arguments': '{\"city\": \"NYC\"}'},\n                        }\n                    ],\n                },\n                {'role': 'tool', 'tool_call_id': 'call_abc', 'name': 'weather', 'content': 'sunny'},\n                {'role': 'assistant', 'content': 'It is sunny.'},\n            ],\n        }\n        harness_cfg = {\n            'harness': {'name': 'demo'},\n            'system_prompt': 'You are helpful.',\n            'tools': [],\n            'reasoning_policy': {'mode': 'disabled', 'max_think_chars': 200},\n            'dataset': {'max_tool_response_chars': 500},\n        }\n        with tempfile.TemporaryDirectory() as td:\n            p = Path(td) / 'trace.jsonl'\n            p.write_text(json.dumps(record) + '\\n', encoding='utf-8')\n            parser = GenericOpenAITraceParser()\n            convs = parser.parse_file(p, harness_cfg)\n            self.assertEqual(len(convs), 1)\n            msgs = convs[0].messages\n            asst = [m for m in msgs if m['role'] == 'assistant'][0]\n            tool = [m for m in msgs if m['role'] == 'tool'][0]\n            self.assertEqual(asst['tool_calls'][0].get('id'), 'call_abc')\n            self.assertEqual(tool.get('tool_call_id'), 'call_abc')\n            self.assertEqual(tool.get('name'), 'weather')\n\n    def test_validate_tool_calls_rejects_duplicate_ids_and_additional_properties(self):\n        tools = [\n            {\n                'type': 'function',\n                'function': {\n                    'name': 'lookup',\n                    'parameters': {\n                        'type': 'object',\n                        'properties': {'id': {'type': 'string'}},\n                        'required': ['id'],\n                        'additionalProperties': False,\n                    },\n                },\n            }\n        ]\n        dup_msgs = [\n            {\n                'role': 'assistant',\n                'content': '',\n                'tool_calls': [\n                    {'id': 'dup_1', 'function': {'name': 'lookup', 'arguments': {'id': 'a'}}},\n                    {'id': 'dup_1', 'function': {'name': 'lookup', 'arguments': {'id': 'b'}}},\n                ],\n            }\n        ]\n        dup_errs, _ = validate_tool_calls(dup_msgs, tools)\n        self.assertTrue(len(dup_errs) > 0, 'Expected error for duplicate tool_call id')\n\n        extra_msgs = [\n            {\n                'role': 'assistant',\n                'content': '',\n                'tool_calls': [\n                    {'id': 'ok_1', 'function': {'name': 'lookup', 'arguments': {'id': 'a', 'unexpected': 123}}},\n                ],\n            }\n        ]\n        extra_errs, _ = validate_tool_calls(extra_msgs, tools)\n        self.assertTrue(len(extra_errs) > 0, 'Expected error for undeclared property when additionalProperties is false')\n\n        valid_msgs = [\n            {\n                'role': 'assistant',\n                'content': '',\n                'tool_calls': [\n                    {'id': 'ok_1', 'function': {'name': 'lookup', 'arguments': {'id': 'a'}}},\n                ],\n            }\n        ]\n        valid_errs, count = validate_tool_calls(valid_msgs, tools)\n        self.assertEqual(valid_errs, [])\n        self.assertEqual(count, 1)\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
+      },
+      "hidden_verify_argv": [
+        ["{{source_path}}/.venv/bin/python", "-B", "-m", "unittest", "-v", "_grading/grade_t08.py"]
+      ],
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": {
+        "shell_outcome": {
+          "outcome": "succeeded",
+          "exit": 0
+        }
+      }
+    },
+    {
+      "id": "t09-af-plugin-schema-validation",
+      "phase": "high-complexity-mixed-clarity",
+      "category": "coding_shell",
+      "project": "agentfabric",
+      "task_type": "high_complexity_mixed_clarity",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 16,
+      "description": "High complexity / Mixed clarity: Coordinated schema validation and plugin lifecycle hardening in AgentFabric.",
+      "prompt": "Coordinated hardening across agentfabric's schema validation and plugin lifecycle layers:\n1. Schema validation:\n   - Reject prototype-pollution own keys (`__proto__`, `constructor`, `prototype`) anywhere inside incoming tool arguments (recursively across nested objects and arrays) with an `INVALID_INPUT` gateway error.\n   - Ensure strict schema normalization handles circular/self-referential object schemas without infinite recursion or stack overflow, while never mutating the caller's input schema.\n2. Plugin manifest validation & profile-rule re-attachment:\n   - Reject plugin manifests whose `profileRules` contain duplicate explicit rule IDs.\n   - Reject plugin manifests with an `env_secrets` auth requirement that provides neither a non-empty `envMap` nor a non-empty `requiredSecrets` list.\n   - When attaching a plugin's profile rules to tenant profiles (for example on reinstall or update), avoid duplicating plugin rules that do not carry a `sourceId` (such as pattern- or group-scoped plugin rules) while preserving unrelated manual rules and other plugins' rules.\nKeep existing tests passing and preserve backwards compatibility.",
+      "hidden_write_files": {
+        "_grading/grade_t09.test.ts": "import { describe, expect, it } from 'vitest';\nimport { strictSchema, validateArguments } from '../src/validation/schema.js';\nimport { attachPluginProfileRules, parsePluginManifest, pluginInstallId, pluginSourceId } from '../src/plugins/index.js';\nimport { defaultProfile, MemoryStorageAdapter } from '../src/storage/memory.js';\nimport { GatewayError } from '../src/types/index.js';\n\ndescribe('grade t09 plugin and schema validation', () => {\n  it('rejects prototype-pollution own keys recursively in tool arguments', () => {\n    const schema = {\n      type: 'object',\n      properties: {\n        meta: { type: 'object', additionalProperties: true },\n        items: { type: 'array', items: { type: 'object', additionalProperties: true } },\n      },\n      additionalProperties: true,\n    };\n    const badTop = JSON.parse('{\"__proto__\": {\"admin\": true}}');\n    expect(() => validateArguments(schema, badTop)).toThrow(GatewayError);\n\n    const badNested = { meta: JSON.parse('{\"constructor\": {\"polluted\": 1}}') };\n    expect(() => validateArguments(schema, badNested)).toThrow(GatewayError);\n\n    const badArray = { items: [JSON.parse('{\"prototype\": {\"x\": 1}}')] };\n    expect(() => validateArguments(schema, badArray)).toThrow(GatewayError);\n\n    expect(() => validateArguments(schema, { meta: { ok: true }, items: [{ safe: 1 }] })).not.toThrow();\n  });\n\n  it('normalizes circular schemas without stack overflow and without mutating input', () => {\n    const cyclic: Record<string, unknown> = { type: 'object', properties: {} };\n    (cyclic.properties as Record<string, unknown>).self = cyclic;\n    const normalized = strictSchema(cyclic);\n    expect(normalized.additionalProperties).toBe(false);\n    expect('additionalProperties' in cyclic).toBe(false);\n  });\n\n  it('rejects duplicate explicit profileRules IDs and empty env_secrets auth requirements', () => {\n    const base = {\n      schemaVersion: 1,\n      id: 'kit-x',\n      name: 'Kit X',\n      version: '1.0.0',\n      sources: [\n        {\n          localId: 's1',\n          name: 'Source 1',\n          kind: 'mcp_http',\n          config: { kind: 'mcp_http', url: 'http://127.0.0.1:9/mcp' },\n        },\n      ],\n    };\n\n    expect(() =>\n      parsePluginManifest({\n        ...base,\n        profileRules: [\n          { id: 'dup-rule', sourceLocalId: 's1', permission: 'allow', exposure: 'direct' },\n          { id: 'dup-rule', capabilityPattern: 'kit.*', permission: 'deny', exposure: 'hidden' },\n        ],\n      }),\n    ).toThrow(GatewayError);\n\n    expect(() =>\n      parsePluginManifest({\n        ...base,\n        auth: [{ alias: 'env', kind: 'env_secrets' }],\n      }),\n    ).toThrow(GatewayError);\n  });\n\n  it('re-attaching plugin profile rules does not duplicate rules without sourceId and keeps manual rules', async () => {\n    const storage = new MemoryStorageAdapter();\n    const profile = defaultProfile();\n    profile.rules = [\n      { id: 'manual-rule', capabilityPattern: 'custom.*', permission: 'allow', exposure: 'direct' },\n    ];\n    await storage.upsertProfile(profile);\n\n    const manifest = parsePluginManifest({\n      schemaVersion: 1,\n      id: 'reinstall-kit',\n      name: 'Reinstall Kit',\n      version: '1.0.0',\n      sources: [\n        {\n          localId: 's1',\n          name: 'S1',\n          kind: 'mcp_http',\n          config: { kind: 'mcp_http', url: 'http://127.0.0.1:9/mcp' },\n        },\n      ],\n      profileRules: [\n        { id: 'rk-global', capabilityPattern: 'reinstall.*', permission: 'allow', exposure: 'searchable' },\n        { sourceLocalId: 's1', permission: 'allow', exposure: 'direct' },\n      ],\n    });\n\n    const install = {\n      id: pluginInstallId('default', manifest.id),\n      tenantId: 'default',\n      pluginId: manifest.id,\n      name: manifest.name,\n      version: manifest.version,\n      manifest,\n      sourceIds: [pluginSourceId('default', manifest.id, 's1')],\n      secretNames: [],\n      installedAt: '2026-01-01T00:00:00.000Z',\n      updatedAt: '2026-01-01T00:00:00.000Z',\n    };\n\n    await attachPluginProfileRules(storage, 'default', install);\n    await attachPluginProfileRules(storage, 'default', install);\n\n    const updated = await storage.getProfile(profile.id);\n    const ruleIds = (updated?.rules ?? []).map(r => r.id);\n    expect(ruleIds.filter(id => id === 'manual-rule')).toHaveLength(1);\n    expect(ruleIds.filter(id => id === 'rk-global')).toHaveLength(1);\n    expect(updated?.rules).toHaveLength(3);\n  });\n});\n"
+      },
+      "hidden_verify_argv": [["./node_modules/.bin/vitest", "run", "_grading/grade_t09.test.ts"]],
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": {
+        "shell_outcome": {
+          "outcome": "succeeded",
+          "exit": 0
+        }
+      }
+    },
+    {
+      "id": "t10-rs-combat-progression-coherence",
+      "phase": "high-complexity-mixed-clarity",
+      "category": "coding_shell",
+      "project": "residual-survivors",
+      "task_type": "high_complexity_mixed_clarity",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 16,
+      "description": "High complexity / Mixed clarity: Fix coordinated progression, combat stats, and arc-collision coherence bugs in residual-survivors.",
+      "prompt": "Fix four subtle simulation coherence bugs across residual-survivors' progression, combat stats, and arc-collision geometry while respecting all repository simulation invariants (including deterministic source rules and data checks):\n1. Material spending in progression should return a boolean indicating whether the spend was actually applied (`true` when affordable and below cap, `false` otherwise), without breaking existing callers.\n2. Adverb multiplier aggregation must deduplicate adverb IDs so duplicate entries in a player's adverb list never stack the same adverb's multipliers more than once (keeping combat stats and punch hitbox geometry consistent).\n3. Verb tier lookup must clamp positive out-of-range tier numbers to the highest defined tier instead of silently falling back to tier 1, while keeping non-positive or invalid tier numbers clamping to tier 1.\n4. Arc-circle intersection geometry must handle non-unit and zero-length facing vectors safely: normalize non-zero facing vectors so unnormalized input does not distort the arc angle check, and for a zero-length facing vector check only whether the target circle overlaps the origin.\nEnsure all existing simulation tests and data checks pass.",
+      "hidden_write_files": {
+        "_grading/grade_t10.test.ts": "import { describe, expect, it } from 'vitest';\nimport { loadGameData } from '../src/data/load';\nimport { createState } from '../src/sim';\nimport { spendMaterial, materialCost } from '../src/sim/progression';\nimport { adverbMultipliers, combatStats, verbTier } from '../src/sim/stats';\nimport { circleIntersectsArc } from '../src/sim/geometry';\n\nconst data = loadGameData();\n\ndescribe('grade t10 combat progression coherence', () => {\n  it('spendMaterial returns boolean indicating whether purchase succeeded', () => {\n    const state = createState(data, 1, 30);\n    state.player.material = 0;\n    expect(spendMaterial(state.player, 'stability', data)).toBe(false);\n\n    const cost = materialCost(state.player, 'stability', data);\n    state.player.material = cost;\n    expect(spendMaterial(state.player, 'stability', data)).toBe(true);\n    expect(state.player.material).toBe(0);\n    expect(spendMaterial(state.player, 'stability', data)).toBe(false);\n  });\n\n  it('adverbMultipliers deduplicates repeated adverb IDs', () => {\n    const single = adverbMultipliers(data, ['VIOLENTLY']);\n    const doubled = adverbMultipliers(data, ['VIOLENTLY', 'VIOLENTLY', 'VIOLENTLY']);\n    expect(doubled).toEqual(single);\n\n    const s1 = createState(data, 1, 30);\n    s1.player.adverbs = ['VIOLENTLY'];\n    const s2 = createState(data, 1, 30);\n    s2.player.adverbs = ['VIOLENTLY', 'VIOLENTLY'];\n    expect(combatStats(data, s2.player)).toEqual(combatStats(data, s1.player));\n  });\n\n  it('verbTier clamps positive out-of-range tiers to the highest tier and non-positive to tier 1', () => {\n    const rules = structuredClone(data);\n    const base = rules.verb.tiers[0]!;\n    const tier2 = { ...base, id: 'TIER2', damage: base.damage * 2 };\n    const tier3 = { ...base, id: 'TIER3', damage: base.damage * 3 };\n    rules.verb.tiers = [base, tier2, tier3];\n\n    expect(verbTier(rules, 99)).toEqual(tier3);\n    expect(verbTier(rules, 3)).toEqual(tier3);\n    expect(verbTier(rules, 0)).toEqual(base);\n    expect(verbTier(rules, -5)).toEqual(base);\n    expect(verbTier(rules, Number.NaN)).toEqual(base);\n  });\n\n  it('circleIntersectsArc normalizes non-unit facing vectors and handles zero facing vector', () => {\n    const unitHit = circleIntersectsArc(0, 0, 1, 0, 50, 0.5, 25, 0, 5);\n    const scaledHit = circleIntersectsArc(0, 0, 10, 0, 50, 0.5, 25, 0, 5);\n    expect(unitHit).toBe(true);\n    expect(scaledHit).toBe(true);\n\n    const unitMiss = circleIntersectsArc(0, 0, 1, 0, 50, 0.5, -25, 0, 5);\n    const scaledMiss = circleIntersectsArc(0, 0, 10, 0, 50, 0.5, -25, 0, 5);\n    expect(unitMiss).toBe(false);\n    expect(scaledMiss).toBe(false);\n\n    expect(circleIntersectsArc(0, 0, 0, 0, 50, 0.5, 3, 4, 6)).toBe(true);\n    expect(circleIntersectsArc(0, 0, 0, 0, 50, 0.5, 30, 0, 5)).toBe(false);\n  });\n});\n"
+      },
+      "hidden_verify_argv": [
+        ["./node_modules/.bin/vitest", "run", "_grading/grade_t10.test.ts"],
+        ["./node_modules/.bin/tsx", "scripts/check-data.ts"]
+      ],
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": {
+        "shell_outcome": {
+          "outcome": "succeeded",
+          "exit": 0
+        }
+      }
+    }
+  ]
+}

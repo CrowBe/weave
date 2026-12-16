@@ -8,7 +8,7 @@ import test from 'node:test';
 import { subq } from '@weave/gateway';
 import { validateRecord, type WeftRecord } from '@weave/weft';
 import type { Workspace } from '@weave/tapestry';
-import type { WeftPort, WeftRecordShape } from '@weave/weave';
+import type { WeftPort, WeftRecordShape } from '@weave/loom';
 import { evaluateAttention } from './attention-eval.ts';
 import { weftLines } from './decisions.ts';
 import { fixture, workspace } from './inspection.ts';

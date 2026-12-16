@@ -602,3 +602,116 @@ test('routeRoles dispatches by role, uses fallback when present, and rejects unm
     message: 'Role disabled',
   });
 });
+
+test('chatCompletions supports native tools, tool_calls, and append-only multi-turn messages', async () => {
+  const bodies: Record<string, unknown>[] = [];
+  let turn = 0;
+  const gateway = chatCompletions({
+    url: 'https://llm.example/v1/chat/completions',
+    key: 'k',
+    model: 'local-tool-model',
+    post: async (_url, init) => {
+      turn++;
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      bodies.push(body);
+      if (turn === 1) {
+        return Response.json({
+          choices: [
+            {
+              finish_reason: 'tool_calls',
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [
+                  {
+                    id: 'call_1',
+                    type: 'function',
+                    function: { name: 'read_file', arguments: '{"path":"a.ts"}' },
+                  },
+                ],
+              },
+            },
+          ],
+          usage: {
+            prompt_tokens: 120,
+            completion_tokens: 18,
+            prompt_tokens_details: { cached_tokens: 0 },
+          },
+        });
+      }
+      return Response.json({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: { role: 'assistant', content: 'All checks passed.' },
+          },
+        ],
+        usage: {
+          prompt_tokens: 180,
+          completion_tokens: 9,
+          prompt_tokens_details: { cached_tokens: 118 },
+        },
+      });
+    },
+    deadline: signal,
+  });
+
+  const tools = [
+    {
+      name: 'read_file',
+      description: 'Read a file',
+      parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+    },
+  ];
+  const first = await gateway({
+    role: 'action',
+    instructions: 'Use tools.',
+    state: null,
+    tools,
+    messages: [{ role: 'user', content: 'Inspect a.ts' }],
+  });
+  assert.deepEqual(first.toolCalls, [{ id: 'call_1', name: 'read_file', arguments: '{"path":"a.ts"}' }]);
+  assert.equal('response_format' in bodies[0]!, false);
+  assert.equal(bodies[0]!.tool_choice, 'auto');
+
+  const second = await gateway({
+    role: 'action',
+    instructions: 'Use tools.',
+    state: null,
+    tools,
+    messages: [
+      { role: 'user', content: 'Inspect a.ts' },
+      { role: 'assistant', content: null, toolCalls: first.toolCalls! },
+      { role: 'tool', toolCallId: 'call_1', name: 'read_file', content: '{"content":"ok"}' },
+    ],
+  });
+  assert.equal(second.answer, 'All checks passed.');
+  assert.equal(second.cachedTokens, 118);
+  const wireMsgs = bodies[1]!.messages as Array<Record<string, unknown>>;
+  assert.equal(wireMsgs.length, 4);
+  assert.equal(wireMsgs[2]!.role, 'assistant');
+  assert.equal(wireMsgs[3]!.role, 'tool');
+  assert.equal(wireMsgs[3]!.tool_call_id, 'call_1');
+
+  const emptyToolResp = chatCompletions({
+    url: 'https://llm.example/v1/chat/completions',
+    key: 'k',
+    model: 'local-tool-model',
+    post: async () =>
+      Response.json({
+        choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '   ' } }],
+        usage: { prompt_tokens: 10, completion_tokens: 1 },
+      }),
+    deadline: signal,
+  });
+  await assert.rejects(
+    emptyToolResp({
+      role: 'action',
+      instructions: 'Use tools.',
+      state: null,
+      tools,
+      messages: [{ role: 'user', content: 'Go' }],
+    }),
+    { message: 'Invalid ChatCompletions response' },
+  );
+});

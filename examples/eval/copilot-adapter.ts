@@ -13,10 +13,12 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { applyHiddenGradingFiles } from './open-ended-loop.ts';
 import { materializeProjects, resolveProjectArgv, resolveTargetFiles } from './project-sandbox.ts';
 import {
   interpolateAliases,
   percentile,
+  resolveDiscoveryMode,
   validateScript,
   type AssertionCheck,
   type CallTelemetry,
@@ -781,23 +783,34 @@ export class CopilotFusionAdapter implements HarnessAdapter {
               mounted ? resolveProjectArgv(argv, mounted.dir, mounted.sourcePath) : argv,
             ),
           ];
-          const targetFiles = resolveTargetFiles(step);
-          const targetDisplay = targetFiles.map((f) => `\`${relDir}/${f}\``).join(', ');
-          const verifyDisplay = allVerifyArgvs.map((argv) => `\`${argv.join(' ')}\``).join(' and ');
-          const contextNote =
-            step.context_files && step.context_files.length > 0
-              ? ` Reference context files: ${step.context_files.map((f) => `\`${relDir}/${f}\``).join(', ')}.`
-              : '';
-          const turn = await invokeTurn(
-            `${step.prompt} Edit ${targetDisplay} so all tests pass.${contextNote} Then run ${verifyDisplay} inside \`${relDir}\` to verify.`,
-            { PYTHONDONTWRITEBYTECODE: '1' },
+          const hiddenVerifyArgvs: Array<readonly string[]> = (step.hidden_verify_argv ?? []).map((argv) =>
+            mounted ? resolveProjectArgv(argv, mounted.dir, mounted.sourcePath) : argv,
           );
+          const discoveryMode = resolveDiscoveryMode(step);
+          const verifyDisplay = allVerifyArgvs.map((argv) => `\`${argv.join(' ')}\``).join(' and ');
+          let turnPrompt: string;
+          if (discoveryMode === 'open_ended') {
+            turnPrompt = `${step.prompt} Discover the relevant file(s) inside \`${relDir}\`, implement the changes cleanly, and run ${verifyDisplay} inside \`${relDir}\` to verify.`;
+          } else {
+            const targetFiles = resolveTargetFiles(step);
+            const targetDisplay = targetFiles.map((f) => `\`${relDir}/${f}\``).join(', ');
+            const contextNote =
+              step.context_files && step.context_files.length > 0
+                ? ` Reference context files: ${step.context_files.map((f) => `\`${relDir}/${f}\``).join(', ')}.`
+                : '';
+            turnPrompt = `${step.prompt} Edit ${targetDisplay} so all tests pass.${contextNote} Then run ${verifyDisplay} inside \`${relDir}\` to verify.`;
+          }
+          const turn = await invokeTurn(turnPrompt, { PYTHONDONTWRITEBYTECODE: '1' });
           latestReply = turn.reply;
+
+          applyHiddenGradingFiles(targetDir, step);
+          const gradingArgvs =
+            hiddenVerifyArgvs.length > 0 ? [...allVerifyArgvs, ...hiddenVerifyArgvs] : allVerifyArgvs;
 
           let allVerified = turn.exitCode === 0;
           let lastExit = 0;
           const verifyOutputs: string[] = [];
-          for (const argv of allVerifyArgvs) {
+          for (const argv of gradingArgvs) {
             const check = spawnSync(argv[0]!, [...argv.slice(1)], {
               cwd: targetDir,
               encoding: 'utf8',

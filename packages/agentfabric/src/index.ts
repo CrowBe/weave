@@ -14,7 +14,34 @@ export {
 } from './host.js';
 export { FabricLifecycle } from './lifecycle.js';
 export type { WeftPort, WeftRecordShape } from './weft.js';
-export { IsolateRunner, isolatedCall, type IsolationMode } from './isolate.js';
+export {
+  CODE_RUN_FAILURES,
+  IsolateRunner,
+  isolatedCall,
+  type CodeBrokerCall,
+  type CodeBrokerHandler,
+  type CodeBrokerRequest,
+  type CodeBrokerResponse,
+  type CodeRunFailure,
+  type CodeRunOptions,
+  type CodeRunResult,
+  type IsolationMode,
+} from './isolate.js';
+export {
+  CODE_RUN,
+  CodeModeSession,
+  describeReadOnlyCatalogue,
+  extractCrystallizationCandidates,
+  formatReadOnlyCatalogue,
+  isReadOnlyContract,
+  type CodeModeCapabilityEntry,
+  type CodeModeRunOutcome,
+  type CodeModeRunRequest,
+  type CodeModeSessionOptions,
+  type CodeRunSnapshot,
+  type CrystallizationCandidate,
+  type CrystallizationCandidateOptions,
+} from './code-mode.js';
 export {
   FIXTURE_CONTRACTS,
   REPORT_ASSEMBLE,

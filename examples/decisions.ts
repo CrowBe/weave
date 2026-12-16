@@ -1,4 +1,4 @@
-import type { DecisionLedger } from '@weave/weave';
+import type { DecisionLedger } from '@weave/loom';
 import { serializeRecord, type WeftRecord } from '@weave/weft';
 
 export function weftLines(ledger: DecisionLedger) {

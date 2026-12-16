@@ -12,7 +12,14 @@ import {
   DEFAULT_META_ORCHESTRATOR_MODEL,
   META_CHAT_COMPLETIONS_URL,
 } from './meta-gateway.ts';
-import { validateScript, type HarnessEvalReport, type StepCategory } from './schema.ts';
+import { aggregateMultiTrialReports } from './open-ended-loop.ts';
+import {
+  validateScript,
+  type HarnessEvalReport,
+  type MultiTrialEvalReport,
+  type PlanMode,
+  type StepCategory,
+} from './schema.ts';
 import { EVAL_CANARY_SECRET, WeaveAdapter } from './weave-adapter.ts';
 
 export interface GroupPassSummary {
@@ -120,8 +127,9 @@ export function buildComparisonReport(weave: HarnessEvalReport, baseline: Harnes
 
 function formatSummary(report: HarnessEvalReport): string {
   const s = report.summary;
+  const planNote = report.plan_mode ? ` · plan_mode=${report.plan_mode}` : '';
   const lines = [
-    `Harness Eval · ${report.harness} (${report.mode}) · script=${report.script_id}`,
+    `Harness Eval · ${report.harness} (${report.mode}${planNote}) · script=${report.script_id}`,
     `Result: ${report.passed ? 'PASS' : 'FAIL'} · steps ${s.steps_passed}/${s.steps_total} · checks ${s.checks_passed}/${s.checks_total} · elapsed ${report.elapsed_ms}ms`,
     `Context: history_objectives=${report.history_objectives} · max_disclosed_bytes=${s.max_disclosed_bytes}`,
     `Inference: calls=${s.total_calls} (failed=${s.failed_calls}) · tokens in=${s.input_tokens} out=${s.output_tokens} cached=${s.cached_tokens} reasoning=${s.reasoning_tokens} · p50=${s.latency_p50_ms}ms p95=${s.latency_p95_ms}ms`,
@@ -139,6 +147,28 @@ function formatSummary(report: HarnessEvalReport): string {
       for (const check of step.checks.filter((c) => !c.passed)) {
         lines.push(`  - ${step.step_id} [${check.name}]: ${check.detail}`);
       }
+    }
+  }
+  return lines.join('\n');
+}
+
+function formatMultiTrial(multi: MultiTrialEvalReport): string {
+  const lines = [`Multi-Trial Harness Eval · script=${multi.script_id} · runs=${multi.runs}`];
+  for (const h of multi.harnesses) {
+    const planNote = h.plan_mode ? ` plan_mode=${h.plan_mode}` : '';
+    lines.push(
+      `Harness: ${h.harness} (${h.mode}${planNote}) · trials_passed=${h.trials_all_passed}/${h.trials} · step_pass_rate=${Math.round(h.step_pass_rate * 1000) / 10}% (${h.steps_passed_total}/${h.steps_total})`,
+    );
+    lines.push(
+      `  wall_ms: mean=${h.elapsed_ms.mean} median=${h.elapsed_ms.median} min=${h.elapsed_ms.min} max=${h.elapsed_ms.max} sd=${h.elapsed_ms.stddev}`,
+    );
+    lines.push(
+      `  impl_ms: mean=${h.impl_elapsed_ms.mean} median=${h.impl_elapsed_ms.median} · calls: mean=${h.total_calls.mean} · tokens_in: mean=${h.input_tokens.mean} · cache_hit=${h.cache_hit_pct}%`,
+    );
+    for (const step of h.per_step) {
+      lines.push(
+        `  step=${step.step_id} (${step.project ?? step.category}): ${step.passes}/${step.trials} (${Math.round(step.pass_rate * 100)}%) · mean=${step.elapsed_ms.mean}ms · calls=${step.calls.mean}`,
+      );
     }
   }
   return lines.join('\n');
@@ -186,7 +216,7 @@ function formatComparison(comp: HarnessComparisonReport): string {
 
 export async function runCli(
   argv: readonly string[] = process.argv.slice(2),
-): Promise<HarnessEvalReport | HarnessComparisonReport> {
+): Promise<HarnessEvalReport | HarnessComparisonReport | MultiTrialEvalReport> {
   const { values } = parseArgs({
     args: [...argv],
     options: {
@@ -194,6 +224,8 @@ export async function runCli(
       fixture: { type: 'boolean', default: false },
       harness: { type: 'string', default: 'weave' },
       'weave-provider': { type: 'string', default: 'subq-meta' },
+      'plan-mode': { type: 'string', default: 'savant' },
+      runs: { type: 'string', default: '1' },
       script: {
         type: 'string',
         default: fileURLToPath(new URL('./scripts/realistic-session.json', import.meta.url)),
@@ -223,6 +255,15 @@ export async function runCli(
   const weaveProvider = values['weave-provider']!;
   if (weaveProvider !== 'subq-meta' && weaveProvider !== 'meta') {
     throw new Error('--weave-provider must be one of: subq-meta, meta');
+  }
+  const planModeRaw = values['plan-mode']!;
+  if (planModeRaw !== 'savant' && planModeRaw !== 'none') {
+    throw new Error('--plan-mode must be one of: savant, none');
+  }
+  const planMode: PlanMode = planModeRaw;
+  const runs = parsePositiveInt(values.runs, '--runs') ?? 1;
+  if (runs < 1) {
+    throw new Error('--runs must be an integer >= 1');
   }
 
   const mode: 'live' | 'fixture' = values.live ? 'live' : 'fixture';
@@ -255,6 +296,7 @@ export async function runCli(
         });
         return new WeaveAdapter({
           mode: 'live',
+          planMode,
           harnessLabel: `${routed.models.fast_decision} + ${routed.models.orchestrator} + ${routed.models.action}`,
           gateway: routed.gateway,
           telemetry: routed.telemetry,
@@ -275,6 +317,7 @@ export async function runCli(
       });
       return new WeaveAdapter({
         mode: 'live',
+        planMode,
         harnessLabel: `${meta.models.fast_decision} + ${meta.models.orchestrator}`,
         gateway: meta.gateway,
         telemetry: meta.telemetry,
@@ -286,6 +329,7 @@ export async function runCli(
     }
     return new WeaveAdapter({
       mode: 'fixture',
+      planMode,
       ...(maxCalls === undefined || maxCalls === 0 ? {} : { maxCalls }),
       ...(historyOverride === undefined ? {} : { historyOverride }),
       ...(fastContextKb === undefined ? {} : { fastContextBytesOverride: fastContextKb * 1024 }),
@@ -299,6 +343,49 @@ export async function runCli(
       timeoutMs: copilotTimeoutMs,
       ...(historyOverride === undefined ? {} : { historyOverride }),
     });
+
+  if (runs > 1) {
+    const weaveReports: HarnessEvalReport[] = [];
+    const copilotReports: HarnessEvalReport[] = [];
+    const weftChunks: string[] = [];
+
+    for (let trial = 1; trial <= runs; trial += 1) {
+      if (process.env['EVAL_PROGRESS'] === '1') {
+        process.stderr.write(`[eval] starting trial ${trial}/${runs}\n`);
+      }
+      if (harness === 'weave' || harness === 'compare') {
+        const res = await buildWeaveAdapter().run(script);
+        weaveReports.push(res.report);
+        if (res.weftJsonl) weftChunks.push(res.weftJsonl);
+      }
+      if (harness === 'copilot' || harness === 'compare') {
+        const res = await buildCopilotAdapter().run(script);
+        copilotReports.push(res.report);
+      }
+    }
+
+    const groups: HarnessEvalReport[][] = [];
+    if (weaveReports.length > 0) groups.push(weaveReports);
+    if (copilotReports.length > 0) groups.push(copilotReports);
+    const multi = aggregateMultiTrialReports(script.id, runs, groups);
+
+    if (values.out) {
+      const outPath = resolve(values.out);
+      mkdirSync(dirname(outPath), { recursive: true });
+      writeFileSync(outPath, JSON.stringify(multi, null, 2) + '\n', 'utf8');
+    }
+    if (values['weft-out'] && weftChunks.length > 0) {
+      const weftPath = resolve(values['weft-out']);
+      mkdirSync(dirname(weftPath), { recursive: true });
+      writeFileSync(weftPath, weftChunks.join(''), 'utf8');
+    }
+    if (values.json) {
+      console.log(JSON.stringify(multi, null, 2));
+    } else {
+      console.log(formatMultiTrial(multi));
+    }
+    return multi;
+  }
 
   if (harness === 'compare') {
     const weaveResult = await buildWeaveAdapter().run(script);

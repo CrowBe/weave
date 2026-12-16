@@ -10,7 +10,7 @@ The composable delegation system. Loom, Tapestry, and Fabric are its reference r
 
 ### Loom
 
-The reference goal-directed runtime (`packages/weave`). Owns durable state, the Runtime Committer, Outbox/Inbox, immutable Packets, responsibility derivation, deterministic baseline attention policy, policy enforcement, and coordination across Interaction, Fast High-Context Decisioning, Central Orchestration, Context, and Action threads. A model is not Loom.
+The reference goal-directed runtime (`packages/loom`). Owns durable state, the Runtime Committer, Outbox/Inbox, immutable Packets, responsibility derivation, deterministic baseline attention policy, policy enforcement, and coordination across Interaction, Fast High-Context Decisioning, Central Orchestration, Context, and Action threads. A model is not Loom.
 
 ### Tapestry
 

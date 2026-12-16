@@ -6,7 +6,7 @@ import { blankComments, walkTs } from './source-scan.mjs';
 const root = resolve(new URL('..', import.meta.url).pathname);
 const SCANNED = [
   'packages/gateway/src',
-  'packages/weave/src',
+  'packages/loom/src',
   'packages/loom-binding/src',
   'packages/tapestry/src',
   'packages/agentsop/src',

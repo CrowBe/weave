@@ -7,7 +7,7 @@ import {
   type Command,
   type DecisionLedger,
   type Loom,
-} from '@weave/weave';
+} from '@weave/loom';
 import type { Workspace } from '@weave/tapestry';
 
 export function bind(loom: Loom) {

@@ -1,6 +1,6 @@
 import { evaluateInfo, recordDigest, validate, type CaseSet, type InfoCriteriaSet, type Revision } from '@weave/gauge';
 import { validateRecord, type WeftRecord } from '@weave/weft';
-import { attentionLevel, type AttentionFacts } from '@weave/weave';
+import { attentionLevel, type AttentionFacts } from '@weave/loom';
 import { weftLines } from './decisions.ts';
 import { fixture, workspace } from './inspection.ts';
 

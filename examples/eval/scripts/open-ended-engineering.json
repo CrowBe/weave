@@ -1,0 +1,206 @@
+{
+  "schema": "weave.interaction-script@1",
+  "id": "open-ended-engineering-v1",
+  "title": "Open-Ended Multi-Repo Engineering Evaluation (No File Hints + Hidden Grading Tests)",
+  "description": "5 real open-ended engineering tasks across 5 local Python and TypeScript repositories with zero target-file hints, bounded workspace discovery, and post-turn hidden grading tests to compare Weave (Savant vs --plan-mode none) and Copilot Fusion on a level playing field.",
+  "content_class": "non_sensitive",
+  "workspace": {
+    "context_scale": {
+      "history_objectives": 12,
+      "fast_context_bytes": 524288,
+      "doc_extra_lines": 0
+    },
+    "shell_repo": {
+      "files": {
+        "package.json": "{\"name\":\"eval-sandbox\",\"private\":true,\"type\":\"module\"}\n",
+        "math.mjs": "export function add(a, b) { return a + b; }\nexport function clamp(value, min, max) { return Math.min(max, Math.max(min, value)); }\n",
+        "math.test.mjs": "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { add, clamp } from './math.mjs';\ntest('add sums integers', () => { assert.equal(add(2, 3), 5); });\ntest('clamp bounds values', () => { assert.equal(clamp(15, 0, 10), 10); assert.equal(clamp(-2, 0, 10), 0); });\n"
+      },
+      "test_argv": ["node", "--test", "math.test.mjs"],
+      "lint_argv": ["node", "--check", "math.mjs"],
+      "build_argv": ["node", "-e", "import('./math.mjs').then((m) => console.log('build-ok:' + m.add(20, 22)))"]
+    },
+    "projects": {
+      "agent-trace-hub": {
+        "source_path": "/home/crowbe/Development/agent-trace-hub",
+        "stack": "python",
+        "include_paths": ["pyproject.toml", "src/agent_trace_hub", "tests"],
+        "test_argv": ["{{source_path}}/.venv/bin/python", "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q"]
+      },
+      "harness-tuning": {
+        "source_path": "/home/crowbe/Development/harness-tuning",
+        "stack": "python",
+        "include_paths": [
+          "pyproject.toml",
+          "harness_tuning",
+          "configs/models/gemma4_26b_a4b.yaml",
+          "configs/base_model.yaml"
+        ],
+        "inline_files": {
+          "tests/test_parser_smoke.py": "import unittest\nfrom harness_tuning.parsers.base import apply_reasoning_policy, truncate_tool_output\n\n\nclass TestParserSmoke(unittest.TestCase):\n    def test_baseline_reasoning(self):\n        content, reasoning = apply_reasoning_policy('<think>step 1</think>answer', '', 'full', 200)\n        self.assertEqual(content, 'answer')\n        self.assertEqual(reasoning, 'step 1')\n\n    def test_baseline_truncate_noop(self):\n        self.assertEqual(truncate_tool_output('short', 100), 'short')\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
+        },
+        "test_argv": ["{{source_path}}/.venv/bin/python", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
+      },
+      "agentfabric": {
+        "source_path": "/home/crowbe/Development/AgentFabric",
+        "stack": "typescript",
+        "include_paths": [
+          "package.json",
+          "tsconfig.json",
+          "src",
+          "tests/core/plugins.test.ts",
+          "web/src/pluginTemplates.ts"
+        ],
+        "symlink_paths": ["node_modules"],
+        "test_argv": ["./node_modules/.bin/vitest", "run", "tests/core/plugins.test.ts"]
+      },
+      "residual-survivors": {
+        "source_path": "/home/crowbe/residual-survivors",
+        "stack": "typescript",
+        "include_paths": [
+          "package.json",
+          "tsconfig.json",
+          "data",
+          "schemas",
+          "scripts/check-data.ts",
+          "src/data",
+          "src/sim",
+          "tests/unit/sim.test.ts"
+        ],
+        "symlink_paths": ["node_modules"],
+        "test_argv": ["./node_modules/.bin/vitest", "run", "tests/unit/sim.test.ts"],
+        "lint_argv": ["./node_modules/.bin/tsx", "scripts/check-data.ts"]
+      },
+      "schedule-my-agents": {
+        "source_path": "/home/crowbe/Development/schedule-my-agents",
+        "stack": "typescript",
+        "include_paths": ["package.json", "shared", "lib/calendar", "tests/callback-policy.test.ts"],
+        "symlink_paths": ["node_modules"],
+        "test_argv": ["node", "--test", "tests/callback-policy.test.ts"]
+      }
+    }
+  },
+  "steps": [
+    {
+      "id": "o01-ath-store-open-ended",
+      "phase": "open-ended-engineering",
+      "category": "coding_shell",
+      "project": "agent-trace-hub",
+      "task_type": "open_ended_feature_bugfix",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 10,
+      "description": "Open-ended discovery & implementation in agent-trace-hub TraceStore without file-path hints.",
+      "prompt": "In agent-trace-hub's SQLite trace store (TraceStore), make two improvements without breaking existing tests: (1) When upsert_trace updates an existing trace_id on conflict, also update the session_id and source columns alongside the other updated fields so re-parsed traces never retain stale session_id or source metadata. (2) Add an optional workspaces: list[str] | None = None keyword parameter to iter_traces that filters yielded traces to rows whose workspace is in workspaces (matching the existing sources and models filters).",
+      "hidden_write_files": {
+        "tests/test_store_open_ended.py": "from agent_trace_hub.schema import Message, NormalizedTrace, QualitySignals\nfrom agent_trace_hub.store import TraceStore\n\n\ndef _make_trace(trace_id: str, session_id: str, source: str, workspace: str, text: str) -> NormalizedTrace:\n    msgs = [Message(role='user', content=text), Message(role='assistant', content='ok')]\n    return NormalizedTrace(\n        trace_id=trace_id,\n        session_id=session_id,\n        source=source,\n        provider='anthropic',\n        model='test-model',\n        workspace=workspace,\n        messages=msgs,\n        quality=QualitySignals(turn_count=len(msgs)),\n    )\n\n\ndef test_upsert_updates_session_id_and_source(tmp_path):\n    with TraceStore(tmp_path / 'traces.db') as store:\n        t1 = _make_trace('t1', 'sess-old', 'claude_code', 'repo-a', 'first')\n        changed, status = store.upsert_trace(t1)\n        assert changed and status == 'inserted'\n\n        t1_updated = _make_trace('t1', 'sess-new', 'codex', 'repo-a', 'second')\n        changed2, status2 = store.upsert_trace(t1_updated)\n        assert changed2 and status2 == 'updated'\n\n        found = list(store.iter_traces(sources=['codex']))\n        assert len(found) == 1\n        assert found[0].session_id == 'sess-new'\n        assert found[0].source == 'codex'\n        assert list(store.iter_traces(sources=['claude_code'])) == []\n\n\ndef test_iter_traces_filters_by_workspaces(tmp_path):\n    with TraceStore(tmp_path / 'ws.db') as store:\n        store.upsert_trace(_make_trace('t1', 's1', 'claude_code', 'repo-alpha', 'a'))\n        store.upsert_trace(_make_trace('t2', 's2', 'claude_code', 'repo-beta', 'b'))\n        store.upsert_trace(_make_trace('t3', 's3', 'codex', 'repo-gamma', 'c'))\n\n        alpha = list(store.iter_traces(workspaces=['repo-alpha']))\n        assert [t.trace_id for t in alpha] == ['t1']\n\n        both = list(store.iter_traces(workspaces=['repo-alpha', 'repo-gamma']))\n        assert {t.trace_id for t in both} == {'t1', 't3'}\n\n        all_rows = list(store.iter_traces(workspaces=None))\n        assert len(all_rows) == 3\n"
+      },
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": {
+        "shell_outcome": {
+          "outcome": "succeeded",
+          "exit": 0
+        }
+      }
+    },
+    {
+      "id": "o02-ht-parser-base-open-ended",
+      "phase": "open-ended-engineering",
+      "category": "coding_shell",
+      "project": "harness-tuning",
+      "task_type": "open_ended_edge_case_fix",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 10,
+      "description": "Open-ended bugfix in harness-tuning shared trace parser helpers without file-path hints.",
+      "prompt": "In harness-tuning's shared trace parser normalization helpers, fix two edge-case bugs without breaking existing callers: (1) In apply_reasoning_policy, extract <think>...</think> blocks case-insensitively (for example <THINK>...</THINK>), and when mode == 'concise' and len(combined_reasoning) > max_chars, never slice with a negative index when max_chars <= 3: if max_chars <= 0 return '' for reasoning, if 1 <= max_chars <= 3 return combined_reasoning[:max_chars], and if max_chars > 3 return combined_reasoning[:max_chars - 3].rstrip() + '...'. (2) In truncate_tool_output(text, max_chars), ensure that whenever max_chars >= 20 and len(text) > max_chars, the returned truncated string always satisfies len(result) <= max_chars and contains 'truncated'.",
+      "hidden_write_files": {
+        "tests/test_parser_base_open_ended.py": "import unittest\nfrom harness_tuning.parsers.base import apply_reasoning_policy, truncate_tool_output\n\n\nclass TestParserBaseOpenEnded(unittest.TestCase):\n    def test_case_insensitive_think_tags(self):\n        content, reasoning = apply_reasoning_policy('<THINK>Plan A</THINK>Final output', '', 'full', 200)\n        self.assertEqual(content, 'Final output')\n        self.assertEqual(reasoning, 'Plan A')\n\n    def test_concise_small_max_chars_no_negative_slice(self):\n        text = 'abcdefghi'\n        _, r0 = apply_reasoning_policy('ok', text, 'concise', 0)\n        _, r1 = apply_reasoning_policy('ok', text, 'concise', 1)\n        _, r2 = apply_reasoning_policy('ok', text, 'concise', 2)\n        _, r3 = apply_reasoning_policy('ok', text, 'concise', 3)\n        _, r6 = apply_reasoning_policy('ok', text, 'concise', 6)\n        self.assertEqual(r0, '')\n        self.assertEqual(r1, 'a')\n        self.assertEqual(r2, 'ab')\n        self.assertEqual(r3, 'abc')\n        self.assertEqual(r6, 'abc...')\n\n    def test_truncate_tool_output_respects_max_chars(self):\n        payload = '0123456789' * 100\n        for limit in (20, 40, 120, 300):\n            out = truncate_tool_output(payload, limit)\n            self.assertLessEqual(len(out), limit, f'limit={limit} got len={len(out)}')\n            self.assertIn('truncated', out.lower())\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
+      },
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": {
+        "shell_outcome": {
+          "outcome": "succeeded",
+          "exit": 0
+        }
+      }
+    },
+    {
+      "id": "o03-agentfabric-policy-open-ended",
+      "phase": "open-ended-engineering",
+      "category": "coding_shell",
+      "project": "agentfabric",
+      "task_type": "open_ended_policy_enhancement",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 10,
+      "description": "Open-ended enhancement in AgentFabric governance policy without file-path hints.",
+      "prompt": "In AgentFabric's capability governance policy module (which exports effectivePermissions, visibleCapability, and sourceDenied), add two enhancements without breaking existing exports or tests: (1) Export a function filterVisibleCapabilities(capabilities) that takes a readonly array of EffectiveCapability items and returns a new array containing only capabilities where visibleCapability(cap) is true and cap.available === true. (2) Update sourceDenied(profile, policies, sourceId) so that wildcard capabilityPattern values with surrounding whitespace (such as ' * ' or ' ** ') are trimmed before checking whether the pattern denies every capability, and if sourceId.trim() === '' then sourceDenied returns false.",
+      "hidden_write_files": {
+        "tests/core/policy-open-ended.test.ts": "import { describe, expect, it } from 'vitest';\nimport { filterVisibleCapabilities, sourceDenied } from '../../src/governance/policy.js';\nimport type * as T from '../../src/types/index.js';\n\nconst makeCap = (overrides: Partial<T.EffectiveCapability>): T.EffectiveCapability => ({\n  id: 'cap-1',\n  sourceId: 'src-1',\n  sourceName: 'Source',\n  sourceHealth: 'healthy',\n  kind: 'tool',\n  originalName: 'demo',\n  exposedName: 'demo',\n  semanticGroup: 'Source',\n  exposure: 'direct',\n  permission: 'allow',\n  available: true,\n  tags: [],\n  hasOverlay: false,\n  ...overrides,\n});\n\ndescribe('open-ended policy enhancements', () => {\n  it('filterVisibleCapabilities returns only visible and available capabilities', () => {\n    const caps = [\n      makeCap({ id: 'ok-direct', exposure: 'direct', permission: 'allow', available: true }),\n      makeCap({ id: 'ok-search', exposure: 'searchable', permission: 'require_approval', available: true }),\n      makeCap({ id: 'hidden', exposure: 'hidden', permission: 'allow', available: true }),\n      makeCap({ id: 'denied', exposure: 'direct', permission: 'deny', available: true }),\n      makeCap({ id: 'down', exposure: 'direct', permission: 'allow', available: false }),\n    ];\n    const filtered = filterVisibleCapabilities(caps);\n    expect(filtered.map((c) => c.id)).toEqual(['ok-direct', 'ok-search']);\n    expect(filtered).not.toBe(caps);\n  });\n\n  it('sourceDenied trims wildcard capabilityPattern and rejects empty sourceId', () => {\n    const now = '2026-01-01T00:00:00.000Z';\n    const profile: T.ProfileRecord = {\n      id: 'p1',\n      name: 'Default',\n      description: 'Default profile',\n      tenantId: 'default',\n      defaultExposure: 'direct',\n      directToolBudget: 10,\n      rules: [{ sourceId: 'src-a', capabilityPattern: ' * ', permission: 'deny' }],\n      createdAt: now,\n      updatedAt: now,\n    };\n    const policies: T.SafetyPolicyRule[] = [\n      { id: 'pol-1', name: 'Block B', enabled: true, sourceId: 'src-b', capabilityPattern: ' ** ', action: 'deny', createdAt: now, updatedAt: now },\n      { id: 'pol-2', name: 'Disabled C', enabled: false, sourceId: 'src-c', capabilityPattern: '*', action: 'deny', createdAt: now, updatedAt: now },\n    ];\n    expect(sourceDenied(profile, policies, 'src-a')).toBe(true);\n    expect(sourceDenied(profile, policies, 'src-b')).toBe(true);\n    expect(sourceDenied(profile, policies, 'src-c')).toBe(false);\n    expect(sourceDenied(profile, policies, '')).toBe(false);\n    expect(sourceDenied(profile, policies, '   ')).toBe(false);\n  });\n});\n"
+      },
+      "verify_operation": "repo.test",
+      "hidden_verify_argv": [["./node_modules/.bin/vitest", "run", "tests/core/policy-open-ended.test.ts"]],
+      "timeout_ms": 60000,
+      "expect": {
+        "shell_outcome": {
+          "outcome": "succeeded",
+          "exit": 0
+        }
+      }
+    },
+    {
+      "id": "o04-rs-progression-open-ended",
+      "phase": "open-ended-engineering",
+      "category": "coding_shell",
+      "project": "residual-survivors",
+      "task_type": "open_ended_sim_enhancement",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 10,
+      "description": "Open-ended enhancement in residual-survivors progression module without file-path hints.",
+      "prompt": "In residual-survivors's simulation progression module (containing materialCost, canSpend, and spendMaterial), make two backwards-compatible improvements without breaking existing callers or tests: (1) Update spendMaterial(player, choice, data) to return a boolean (true when canSpend succeeds and the spend is applied, false when the spend cannot be performed). (2) Export a helper remainingAdaptationRanks(player, data) returning { reach: Math.max(0, data.player.adaptation.maxRank - player.reach), tempo: Math.max(0, data.player.adaptation.maxRank - player.tempo) }.",
+      "hidden_write_files": {
+        "tests/unit/progression-open-ended.test.ts": "import { describe, expect, it } from 'vitest';\nimport { loadGameData } from '../../src/data/load';\nimport { createState } from '../../src/sim';\nimport { materialCost, remainingAdaptationRanks, spendMaterial } from '../../src/sim/progression';\n\nconst data = loadGameData();\n\ndescribe('open-ended progression improvements', () => {\n  it('spendMaterial returns false when unaffordable and true when applied', () => {\n    const state = createState(data, 1);\n    state.player.material = 0;\n    expect(spendMaterial(state.player, 'reach', data)).toBe(false);\n    expect(state.player.reach).toBe(0);\n\n    const cost = materialCost(state.player, data);\n    state.player.material = cost;\n    expect(spendMaterial(state.player, 'reach', data)).toBe(true);\n    expect(state.player.reach).toBe(1);\n    expect(state.player.material).toBe(0);\n\n    state.player.material = materialCost(state.player, data);\n    state.player.stability = state.player.maxStability;\n    expect(spendMaterial(state.player, 'restore', data)).toBe(false);\n  });\n\n  it('remainingAdaptationRanks computes remaining reach and tempo ranks clamped at zero', () => {\n    const state = createState(data, 1);\n    const maxRank = data.player.adaptation.maxRank;\n    expect(remainingAdaptationRanks(state.player, data)).toEqual({ reach: maxRank, tempo: maxRank });\n    state.player.reach = 1;\n    state.player.tempo = maxRank + 2;\n    expect(remainingAdaptationRanks(state.player, data)).toEqual({ reach: maxRank - 1, tempo: 0 });\n  });\n});\n"
+      },
+      "verify_operation": "repo.test",
+      "hidden_verify_argv": [
+        ["./node_modules/.bin/vitest", "run", "tests/unit/progression-open-ended.test.ts"],
+        ["./node_modules/.bin/tsx", "scripts/check-data.ts"]
+      ],
+      "timeout_ms": 60000,
+      "expect": {
+        "shell_outcome": {
+          "outcome": "succeeded",
+          "exit": 0
+        }
+      }
+    },
+    {
+      "id": "o05-sma-calendar-open-ended",
+      "phase": "open-ended-engineering",
+      "category": "coding_shell",
+      "project": "schedule-my-agents",
+      "task_type": "open_ended_multifile_bugfix",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 12,
+      "description": "Open-ended multi-file bugfix across schedule-my-agents calendar provenance and crypto helpers without file-path hints.",
+      "prompt": "In schedule-my-agents's calendar library, fix two bugs across its provenance and encryption helpers without breaking existing tests: (1) attendeeEmails(event, includeDeclined) currently inserts undefined into the returned Set when an attendee has a missing or malformed email because normalizeEmail returns undefined. Fix attendeeEmails so it returns Set<string> containing only valid normalized email strings (never undefined). (2) open(value, secret, owner) currently splits value on '.' without validating the envelope format. Fix open so that if value does not consist of exactly two non-empty dot-separated segments (iv.ciphertext), it throws new AppError(400, 'Invalid encrypted payload.') before attempting decryption.",
+      "hidden_write_files": {
+        "tests/open-ended-calendar.test.ts": "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { base64, open, seal } from '../lib/calendar/crypto.ts';\nimport { attendeeEmails } from '../lib/calendar/provenance.ts';\nimport { AppError, type CalendarEvent } from '../lib/calendar/types.ts';\n\ntest('attendeeEmails excludes missing and malformed emails and respects includeDeclined', () => {\n  const event: CalendarEvent = {\n    id: 'e1',\n    calendarId: 'primary',\n    status: 'confirmed',\n    provider: 'google',\n    providerEventId: 'evt-1',\n    title: 'Sync',\n    start: '2026-01-01T10:00:00Z',\n    end: '2026-01-01T11:00:00Z',\n    attendees: [\n      { email: 'Alice@Example.com', responseStatus: 'accepted' },\n      { email: 'not-an-email', responseStatus: 'accepted' },\n      { email: '', responseStatus: 'accepted' },\n      { email: 'bob@example.com', responseStatus: 'declined' },\n    ],\n  };\n  const all = attendeeEmails(event, true);\n  assert.deepEqual([...all].sort(), ['alice@example.com', 'bob@example.com']);\n  assert.equal(all.has(undefined as unknown as string), false);\n\n  const active = attendeeEmails(event, false);\n  assert.deepEqual([...active], ['alice@example.com']);\n});\n\ntest('open rejects malformed envelopes with AppError 400 and still roundtrips valid sealed payloads', async () => {\n  const secret = base64(new Uint8Array(32).fill(7));\n  const sealed = await seal('hello-secret', secret, 'owner-1');\n  assert.equal(await open(sealed, secret, 'owner-1'), 'hello-secret');\n\n  for (const malformed of ['', 'onlyonepart', '.ciphertext', 'iv.', 'a.b.c']) {\n    await assert.rejects(\n      () => open(malformed, secret, 'owner-1'),\n      (err: unknown) => err instanceof AppError && err.status === 400 && err.message === 'Invalid encrypted payload.',\n    );\n  }\n});\n"
+      },
+      "verify_operation": "repo.test",
+      "hidden_verify_argv": [["node", "--test", "tests/open-ended-calendar.test.ts"]],
+      "timeout_ms": 60000,
+      "expect": {
+        "shell_outcome": {
+          "outcome": "succeeded",
+          "exit": 0
+        }
+      }
+    }
+  ]
+}

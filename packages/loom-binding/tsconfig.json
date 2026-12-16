@@ -7,7 +7,7 @@
   "include": ["src/**/*.ts", "test/**/*.ts"],
   "references": [
     {
-      "path": "../weave"
+      "path": "../loom"
     },
     {
       "path": "../tapestry"

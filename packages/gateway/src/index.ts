@@ -1,15 +1,44 @@
 export type Role = 'interaction' | 'fast_decision' | 'orchestrator' | 'action';
 
+export interface ToolSpec {
+  readonly name: string;
+  readonly description: string;
+  readonly parameters: Readonly<Record<string, unknown>>;
+}
+
+export interface ToolCall {
+  readonly id: string;
+  readonly name: string;
+  readonly arguments: string;
+}
+
+export type TranscriptMessage =
+  | { readonly role: 'user'; readonly content: string }
+  | {
+      readonly role: 'assistant';
+      readonly content: string | null;
+      readonly toolCalls?: readonly ToolCall[];
+    }
+  | {
+      readonly role: 'tool';
+      readonly toolCallId: string;
+      readonly name?: string;
+      readonly content: string;
+    };
+
 export interface Question {
   role: Role;
   instructions: string;
   options?: Record<string, string>;
   state: unknown;
+  tools?: readonly ToolSpec[];
+  messages?: readonly TranscriptMessage[];
 }
 
 export interface Decision {
   choice?: string;
   answer?: string;
+  toolCalls?: readonly ToolCall[];
   model: string;
   inputTokens: number;
   outputTokens: number;
@@ -126,6 +155,105 @@ async function readDecision(
     signal.removeEventListener('abort', cancel);
     reader.releaseLock();
   }
+}
+
+function wireTranscriptMessages(
+  instructions: string,
+  messages: readonly TranscriptMessage[] | undefined,
+  state: unknown,
+) {
+  const out: Record<string, unknown>[] = [{ role: 'system', content: instructions }];
+  if (!messages || messages.length === 0) {
+    out.push({ role: 'user', content: JSON.stringify(state) ?? 'null' });
+    return out;
+  }
+  for (const msg of messages) {
+    if (msg.role === 'user') {
+      out.push({ role: 'user', content: msg.content });
+    } else if (msg.role === 'assistant') {
+      out.push({
+        role: 'assistant',
+        content: msg.content,
+        ...(msg.toolCalls && msg.toolCalls.length > 0
+          ? {
+              tool_calls: msg.toolCalls.map((call) => ({
+                id: call.id,
+                type: 'function',
+                function: { name: call.name, arguments: call.arguments },
+              })),
+            }
+          : {}),
+      });
+    } else {
+      out.push({
+        role: 'tool',
+        tool_call_id: msg.toolCallId,
+        ...(msg.name ? { name: msg.name } : {}),
+        content: msg.content,
+      });
+    }
+  }
+  return out;
+}
+
+function wireTools(tools: readonly ToolSpec[]) {
+  return tools.map((tool) => ({
+    type: 'function',
+    function: {
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
+    },
+  }));
+}
+
+function parseToolCalls(raw: unknown, label: string): readonly ToolCall[] {
+  if (!Array.isArray(raw)) throw new Error(`Invalid ${label} response`);
+  const calls: ToolCall[] = [];
+  for (const item of raw) {
+    const obj = record(item, label);
+    const fn = record(obj.function, label);
+    const id = obj.id;
+    const name = fn.name;
+    const args = fn.arguments;
+    if (typeof id !== 'string' || !id.trim() || typeof name !== 'string' || !name.trim() || typeof args !== 'string') {
+      throw new Error(`Invalid ${label} response`);
+    }
+    calls.push({ id, name, arguments: args });
+  }
+  return calls;
+}
+
+function parseToolChatCompletion(result: Record<string, unknown>, model: string, label: string): Decision {
+  const usage = record(result.usage, label);
+  const promptDetails = optionalObject(usage.prompt_tokens_details);
+  const completionDetails = optionalObject(usage.completion_tokens_details);
+  const cachedTokens = optionalCount(promptDetails?.cached_tokens);
+  const reasoningTokens = optionalCount(usage.reasoning_tokens) ?? optionalCount(completionDetails?.reasoning_tokens);
+  const first = record(Array.isArray(result.choices) && result.choices[0], label);
+  const finishReason = first.finish_reason;
+  if (finishReason !== 'stop' && finishReason !== 'tool_calls') {
+    throw new Error('Incomplete decision');
+  }
+  const message = record(first.message, label);
+  const toolCalls =
+    message.tool_calls !== undefined && message.tool_calls !== null ? parseToolCalls(message.tool_calls, label) : [];
+  const rawContent = typeof message.content === 'string' ? message.content.trim() : '';
+  if (toolCalls.length === 0 && !rawContent) {
+    throw new Error(`Invalid ${label} response`);
+  }
+  const usageExtras = {
+    ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+  };
+  return {
+    ...(rawContent ? { answer: rawContent } : {}),
+    ...(toolCalls.length > 0 ? { toolCalls } : {}),
+    model,
+    inputTokens: tokens(usage.prompt_tokens),
+    outputTokens: tokens(usage.completion_tokens),
+    ...usageExtras,
+  };
 }
 
 function chatMessages(instructions: string, options: Record<string, string> | undefined, state: unknown) {
@@ -318,16 +446,27 @@ export function chatCompletions(config: ChatCompletionsConfig): Gateway {
   if (!config.url.trim()) throw new Error('Missing ChatCompletions URL');
   const maxResponseBytes = resolveMaxResponseBytes(config.maxResponseBytes);
   return async (question, signal) => {
-    const { role, instructions, options, state } = question;
+    const { role, instructions, options, state, tools, messages } = question;
     const model = typeof config.model === 'string' ? config.model : config.model[role];
     if (!model || !model.trim()) throw new Error('Role disabled');
+    const useNativeTools = Array.isArray(tools) && tools.length > 0 && !options;
     const buildBody = (jsonObjectFallback: boolean) =>
-      JSON.stringify({
-        model,
-        ...(config.reasoningEffort ? { reasoning_effort: config.reasoningEffort } : {}),
-        messages: chatMessages(instructions, options, state),
-        response_format: chatResponseFormat(options, jsonObjectFallback),
-      });
+      JSON.stringify(
+        useNativeTools
+          ? {
+              model,
+              ...(config.reasoningEffort ? { reasoning_effort: config.reasoningEffort } : {}),
+              messages: wireTranscriptMessages(instructions, messages, state),
+              tools: wireTools(tools),
+              tool_choice: 'auto',
+            }
+          : {
+              model,
+              ...(config.reasoningEffort ? { reasoning_effort: config.reasoningEffort } : {}),
+              messages: chatMessages(instructions, options, state),
+              response_format: chatResponseFormat(options, jsonObjectFallback),
+            },
+      );
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       ...(config.key.trim() ? { Authorization: 'Bearer ' + config.key } : {}),
@@ -342,7 +481,7 @@ export function chatCompletions(config: ChatCompletionsConfig): Gateway {
       transport,
       config.sleep,
       config.maxRateLimitRetries,
-      config.allowJsonObjectFallback === true ? () => buildBody(true) : undefined,
+      !useNativeTools && config.allowJsonObjectFallback === true ? () => buildBody(true) : undefined,
     );
     if (!response.ok || transport.aborted) {
       void response.body?.cancel().catch(() => {});
@@ -350,6 +489,9 @@ export function chatCompletions(config: ChatCompletionsConfig): Gateway {
       throw new Error('ChatCompletions HTTP ' + response.status);
     }
     const result = await readDecision(response, transport, 'ChatCompletions', maxResponseBytes);
+    if (useNativeTools) {
+      return parseToolChatCompletion(result, model, 'ChatCompletions');
+    }
     return parseChatCompletion(result, model, options, 'ChatCompletions');
   };
 }

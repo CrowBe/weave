@@ -2,7 +2,7 @@
 
 Weave's subsystem contracts live here at the repository root alongside [VISION.md](./VISION.md), [ARCHITECTURE.md](./ARCHITECTURE.md), [GLOSSARY.md](./GLOSSARY.md), [README.md](./README.md), and [AGENTS.md](./AGENTS.md). Contracts state normative behavioral guarantees; they do not authorize execution or replace deterministic evidence.
 
-## 1. Document inspection (`@weave/weave`, `@weave/gateway`, `@weave/loom-binding`, `@weave/tapestry`)
+## 1. Document inspection (`@weave/loom`, `@weave/gateway`, `@weave/loom-binding`, `@weave/tapestry`)
 
 This contract covers the local inspection vertical slice. [ARCHITECTURE.md](./ARCHITECTURE.md) describes the wider target.
 

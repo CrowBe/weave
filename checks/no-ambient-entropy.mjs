@@ -8,9 +8,9 @@ const SCANNED = [
   'packages/agentsop/src',
   'packages/gateway/src',
   'packages/gauge/src',
+  'packages/loom/src',
   'packages/loom-binding/src',
   'packages/tapestry/src',
-  'packages/weave/src',
   'packages/weft/src',
 ];
 

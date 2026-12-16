@@ -10,7 +10,7 @@
     ".": "./dist/src/index.js"
   },
   "dependencies": {
-    "@weave/tapestry": "*",
-    "@weave/weave": "*"
+    "@weave/loom": "*",
+    "@weave/tapestry": "*"
   }
 }

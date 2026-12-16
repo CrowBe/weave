@@ -1,5 +1,9 @@
 export type ContentClass = 'public' | 'non_sensitive';
 
+export type DiscoveryMode = 'scoped' | 'open_ended';
+
+export type PlanMode = 'savant' | 'none';
+
 export type StepCategory =
   | 'delegation'
   | 'steering'
@@ -132,15 +136,21 @@ export interface ShellTaskStep extends StepBase {
 export interface ImplementTaskStep extends StepBase {
   readonly kind: 'implement_task';
   readonly prompt: string;
+  readonly discovery_mode?: DiscoveryMode;
+  readonly max_tool_turns?: number;
   readonly target_file?: string;
   readonly target_files?: readonly string[];
   readonly context_files?: readonly string[];
   readonly test_file?: string;
   readonly append_test_code?: string;
   readonly write_files?: Readonly<Record<string, string>>;
+  readonly hidden_write_files?: Readonly<Record<string, string>>;
+  readonly hidden_test_file?: string;
+  readonly hidden_append_test_code?: string;
   readonly verify_operation: 'repo.test' | 'repo.lint' | 'repo.build';
   readonly verify_argv?: readonly string[];
   readonly extra_verify_argv?: readonly (readonly string[])[];
+  readonly hidden_verify_argv?: readonly (readonly string[])[];
   readonly timeout_ms: number;
 }
 
@@ -237,6 +247,7 @@ export interface HarnessEvalReport {
   readonly harness: string;
   readonly harness_kind: 'weave' | 'standard_agent';
   readonly mode: 'live' | 'fixture';
+  readonly plan_mode?: PlanMode;
   readonly script_id: string;
   readonly content_class: ContentClass;
   readonly trace_id: string;
@@ -266,6 +277,54 @@ export interface HarnessEvalReport {
   readonly steps: readonly StepResult[];
   readonly telemetry: readonly CallTelemetry[];
   readonly gauge?: unknown;
+}
+
+export interface MultiTrialMetricStats {
+  readonly mean: number;
+  readonly median: number;
+  readonly min: number;
+  readonly max: number;
+  readonly stddev: number;
+}
+
+export interface MultiTrialStepAggregate {
+  readonly step_id: string;
+  readonly project?: string;
+  readonly category: StepCategory;
+  readonly kind: InteractionStep['kind'];
+  readonly trials: number;
+  readonly passes: number;
+  readonly pass_rate: number;
+  readonly elapsed_ms: MultiTrialMetricStats;
+  readonly calls: MultiTrialMetricStats;
+}
+
+export interface MultiTrialHarnessSummary {
+  readonly harness: string;
+  readonly harness_kind: 'weave' | 'standard_agent';
+  readonly mode: 'live' | 'fixture';
+  readonly plan_mode?: PlanMode;
+  readonly trials: number;
+  readonly trials_all_passed: number;
+  readonly step_pass_rate: number;
+  readonly steps_passed_total: number;
+  readonly steps_total: number;
+  readonly elapsed_ms: MultiTrialMetricStats;
+  readonly impl_elapsed_ms: MultiTrialMetricStats;
+  readonly total_calls: MultiTrialMetricStats;
+  readonly input_tokens: MultiTrialMetricStats;
+  readonly cached_tokens: MultiTrialMetricStats;
+  readonly output_tokens: MultiTrialMetricStats;
+  readonly cache_hit_pct: number;
+  readonly per_step: readonly MultiTrialStepAggregate[];
+  readonly reports: readonly HarnessEvalReport[];
+}
+
+export interface MultiTrialEvalReport {
+  readonly schema: 'weave.multi-trial-report@1';
+  readonly script_id: string;
+  readonly runs: number;
+  readonly harnesses: readonly MultiTrialHarnessSummary[];
 }
 
 export interface HarnessAdapter {
@@ -413,8 +472,38 @@ export function validateScript(raw: unknown): InteractionScript {
         Array.isArray(entry['target_files']) &&
         entry['target_files'].length > 0 &&
         entry['target_files'].every((item) => typeof item === 'string' && item.trim().length > 0);
-      if (!hasSingle && !hasMulti) {
-        throw new Error(`Implement task step ${id} requires non-empty target_file or target_files`);
+      const discoveryMode = entry['discovery_mode'];
+      if (discoveryMode !== undefined && discoveryMode !== 'scoped' && discoveryMode !== 'open_ended') {
+        throw new Error(`Implement task step ${id} has invalid discovery_mode`);
+      }
+      if (discoveryMode === 'scoped' && !hasSingle && !hasMulti) {
+        throw new Error(`Scoped implement task step ${id} requires non-empty target_file or target_files`);
+      }
+      if (
+        entry['max_tool_turns'] !== undefined &&
+        (typeof entry['max_tool_turns'] !== 'number' ||
+          !Number.isSafeInteger(entry['max_tool_turns']) ||
+          entry['max_tool_turns'] < 1)
+      ) {
+        throw new Error(`Implement task step ${id} max_tool_turns must be a positive integer`);
+      }
+      if (entry['hidden_write_files'] !== undefined) {
+        if (
+          !isObject(entry['hidden_write_files']) ||
+          !Object.values(entry['hidden_write_files']).every((v) => typeof v === 'string')
+        ) {
+          throw new Error(`Implement task step ${id} hidden_write_files must be a string record`);
+        }
+      }
+      if (entry['hidden_verify_argv'] !== undefined) {
+        if (
+          !Array.isArray(entry['hidden_verify_argv']) ||
+          !entry['hidden_verify_argv'].every(
+            (argv) => Array.isArray(argv) && argv.length > 0 && argv.every((part) => typeof part === 'string'),
+          )
+        ) {
+          throw new Error(`Implement task step ${id} hidden_verify_argv must be an array of non-empty string arrays`);
+        }
       }
       if (
         typeof entry['timeout_ms'] !== 'number' ||
@@ -446,6 +535,14 @@ export function interpolateAliases(text: string, aliases: ReadonlyMap<string, nu
     if (id === undefined) throw new Error(`Unknown card alias in script template: ${name}`);
     return '#' + id;
   });
+}
+
+export function resolveDiscoveryMode(step: ImplementTaskStep): DiscoveryMode {
+  if (step.discovery_mode) return step.discovery_mode;
+  const hasTargets =
+    (typeof step.target_file === 'string' && step.target_file.trim().length > 0) ||
+    (Array.isArray(step.target_files) && step.target_files.length > 0);
+  return hasTargets ? 'scoped' : 'open_ended';
 }
 
 export function percentile(values: readonly number[], p: number): number {

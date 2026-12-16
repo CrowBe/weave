@@ -7,7 +7,7 @@
     { "path": "packages/agentfabric" },
     { "path": "packages/auth-chatgpt" },
     { "path": "packages/gateway" },
-    { "path": "packages/weave" },
+    { "path": "packages/loom" },
     { "path": "packages/tapestry" },
     { "path": "packages/loom-binding" }
   ]

@@ -3,6 +3,7 @@ import {
   appendFileSync,
   closeSync,
   constants,
+  existsSync,
   fstatSync,
   mkdirSync,
   mkdtempSync,
@@ -19,14 +20,25 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createGrantAuthority, type Grant } from '@weave/agentsop';
 import { AgentFabricHost, REPO_BUILD, REPO_LINT, REPO_TEST, SHELL_RUN } from '@weave/agentfabric';
-import type { Decision, Gateway, Question, Role } from '@weave/gateway';
+import type { Decision, Gateway, Question, Role, TranscriptMessage } from '@weave/gateway';
 import { evaluateInfo, recordDigest, validate, type CaseSet, type InfoCriteriaSet, type Revision } from '@weave/gauge';
 import { bind } from '@weave/loom-binding';
-import { Loom, documents, manifests, type WeftPort, type WeftRecordShape } from '@weave/weave';
+import { Loom, documents, manifests, type WeftPort, type WeftRecordShape } from '@weave/loom';
 import { serializeRecord, validateRecord, type WeftRecord } from '@weave/weft';
 import { localArchive } from '../archive.ts';
 import { adaptiveDeadline, fixture } from '../inspection.ts';
 import { instrumentGateway } from './meta-gateway.ts';
+import {
+  NonProgressTracker,
+  OPEN_ENDED_TOOL_INSTRUCTIONS,
+  OPEN_ENDED_TOOL_SPECS,
+  applyHiddenGradingFiles,
+  executeOpenEndedAction,
+  listWorkspaceFiles,
+  parseNativeToolCalls,
+  parseOpenEndedActionResponse,
+  type OpenEndedAction,
+} from './open-ended-loop.ts';
 import {
   detectLanguageLabel,
   materializeProjects,
@@ -38,12 +50,14 @@ import {
 import {
   interpolateAliases,
   percentile,
+  resolveDiscoveryMode,
   validateScript,
   type AssertionCheck,
   type CallTelemetry,
   type HarnessAdapter,
   type HarnessEvalReport,
   type InteractionScript,
+  type PlanMode,
   type RoleSummary,
   type StepResult,
 } from './schema.ts';
@@ -68,6 +82,7 @@ export interface EditApplicationResult {
 
 export interface WeaveAdapterOptions {
   readonly mode: 'live' | 'fixture';
+  readonly planMode?: PlanMode;
   readonly harnessLabel?: string;
   readonly gateway?: Gateway;
   readonly telemetry?: CallTelemetry[];
@@ -511,11 +526,13 @@ export class WeaveAdapter implements HarnessAdapter {
       readonly contractRev: string;
       readonly outcome: 'succeeded' | 'denied' | 'failed';
       readonly latencyMs: number;
+      readonly failureCode?: string;
+      readonly executionTier?: 'fabric' | 'sandbox';
     }): void => {
       const idx = capabilitySeq++;
       const invocationRef = weftId(params.actionId);
       const status = params.outcome === 'succeeded' ? 'succeeded' : 'failed';
-      const failure = params.outcome === 'denied' ? 'denied' : 'execution_failed';
+      const failure = params.failureCode ?? (params.outcome === 'denied' ? 'denied' : 'execution_failed');
       pushWeftRecord({
         schema: 'weft.record@1',
         trace_id: traceId,
@@ -532,7 +549,7 @@ export class WeaveAdapter implements HarnessAdapter {
           implementation: weftId(params.operation),
           status,
           invocation_ref: invocationRef,
-          execution_tier: 'fabric',
+          execution_tier: params.executionTier ?? 'fabric',
           latency_ms: Math.max(0, params.latencyMs),
           ...(status === 'failed' ? { failure } : {}),
         },
@@ -549,7 +566,11 @@ export class WeaveAdapter implements HarnessAdapter {
       readonly priorAttemptId?: string;
     }): string => {
       const idx = externalCallSeq++;
-      const disclosedBytes = Buffer.byteLength(JSON.stringify(params.question.state) ?? 'null');
+      const payloadParts = [JSON.stringify(params.question.state) ?? 'null'];
+      if (params.question.messages && params.question.messages.length > 0) {
+        payloadParts.push(JSON.stringify(params.question.messages));
+      }
+      const disclosedBytes = Buffer.byteLength(payloadParts.join('\n'));
       const requestRef = weftId(`ext-req-${idx}`);
       const ctxId = weftId(`ext-ctx-${idx}`);
       const routeId = weftId(`ext-route-${idx}`);
@@ -1004,13 +1025,10 @@ export class WeaveAdapter implements HarnessAdapter {
           }
           case 'implement_task': {
             const ws = resolveWorkspace(step.project);
-            const targetFiles = resolveTargetFiles(step);
-            for (const rel of targetFiles) {
-              const full = resolve(ws.dir, rel);
-              if (!full.startsWith(ws.dir + '/')) {
-                throw new Error(`Target file escapes sandbox: ${rel}`);
-              }
-            }
+            const planMode: PlanMode = this.options.planMode ?? 'savant';
+            const discoveryMode = resolveDiscoveryMode(step);
+            const useLiveGateway = this.options.mode === 'live' || this.options.gateway !== undefined;
+
             const writtenTestFiles: Record<string, string> = {};
             if (step.write_files) {
               for (const [rel, body] of Object.entries(step.write_files)) {
@@ -1034,13 +1052,644 @@ export class WeaveAdapter implements HarnessAdapter {
               }
               testCode = readFileSync(testPath, 'utf8');
             }
+
+            type VerifyCmd = {
+              operation: 'repo.test' | 'repo.lint' | 'repo.build' | 'shell.run@1';
+              argv?: readonly string[];
+            };
+            const verifyCommands: VerifyCmd[] = [];
+            if (step.verify_argv && step.verify_argv.length > 0) {
+              verifyCommands.push({
+                operation: 'shell.run@1',
+                argv: ws.mounted
+                  ? resolveProjectArgv(step.verify_argv, ws.dir, ws.mounted.sourcePath)
+                  : step.verify_argv,
+              });
+            } else if (ws.mounted) {
+              const rawArgv =
+                step.verify_operation === 'repo.test'
+                  ? ws.mounted.config.test_argv
+                  : step.verify_operation === 'repo.lint'
+                    ? (ws.mounted.config.lint_argv ?? ws.mounted.config.test_argv)
+                    : (ws.mounted.config.build_argv ?? ws.mounted.config.test_argv);
+              verifyCommands.push({
+                operation: 'shell.run@1',
+                argv: resolveProjectArgv(rawArgv, ws.dir, ws.mounted.sourcePath),
+              });
+            } else {
+              verifyCommands.push({ operation: step.verify_operation });
+            }
+            for (const extra of step.extra_verify_argv ?? []) {
+              verifyCommands.push({
+                operation: 'shell.run@1',
+                argv: ws.mounted ? resolveProjectArgv(extra, ws.dir, ws.mounted.sourcePath) : extra,
+              });
+            }
+
+            const hiddenVerifyCommands: VerifyCmd[] = (step.hidden_verify_argv ?? []).map((argv) => ({
+              operation: 'shell.run@1',
+              argv: ws.mounted ? resolveProjectArgv(argv, ws.dir, ws.mounted.sourcePath) : argv,
+            }));
+
+            const runCommandBatch = async (
+              commands: readonly VerifyCmd[],
+              actionPrefix: string,
+            ): Promise<{
+              outcome: 'succeeded' | 'denied' | 'failed';
+              exit: number | null;
+              stdout: string;
+              rawObserved: string;
+            }> => {
+              let allPassed = true;
+              const combinedOutputs: string[] = [];
+              let lastObserved = '';
+              let lastExit: number | null = 0;
+              let lastOutcome: 'succeeded' | 'denied' | 'failed' = 'succeeded';
+
+              for (const [cmdIndex, cmd] of commands.entries()) {
+                const res = await runShellViaHost({
+                  actionId: `${actionPrefix}-${cmdIndex}`,
+                  operation: cmd.operation,
+                  ...(cmd.argv === undefined ? {} : { argv: cmd.argv }),
+                  cwdRef: ws.cwdRef,
+                  envAllow: [],
+                  timeoutMs: step.timeout_ms,
+                  grantMode: 'authorized',
+                });
+                lastObserved = res.rawObserved;
+                lastExit = res.exit;
+                lastOutcome = res.outcome;
+                const chunk = [res.stdout, res.stderr].filter(Boolean).join('\n').trim();
+                if (chunk) combinedOutputs.push(chunk);
+                if (res.outcome !== 'succeeded' || res.exit !== 0) {
+                  allPassed = false;
+                  break;
+                }
+              }
+
+              return {
+                outcome: allPassed ? 'succeeded' : lastOutcome === 'denied' ? 'denied' : 'failed',
+                exit: allPassed ? 0 : lastExit,
+                stdout: combinedOutputs.join('\n'),
+                rawObserved: lastObserved,
+              };
+            };
+
+            if (discoveryMode === 'open_ended') {
+              const projectLabel = step.project ?? 'shell-repo';
+              const projectStack = ws.mounted?.config.stack ?? 'javascript';
+              const maxTurns = step.max_tool_turns ?? 10;
+              let dispatchPacket: string | undefined;
+
+              const resolveCheckCommandArgv = (rawArgv: readonly string[]): readonly string[] => {
+                const bin = rawArgv[0]!;
+                const rest = rawArgv.slice(1);
+                if (bin === 'python' || bin === 'python3' || bin === 'pytest') {
+                  const configuredBin = ws.mounted
+                    ? resolveProjectArgv(ws.mounted.config.test_argv, ws.dir, ws.mounted.sourcePath)[0]
+                    : undefined;
+                  const pythonBin =
+                    configuredBin && /(?:^|\/)python(?:\d+(?:\.\d+)*)?$/.test(configuredBin)
+                      ? configuredBin
+                      : 'python3';
+                  if (bin === 'pytest') {
+                    return [pythonBin, '-B', '-m', 'pytest', '-p', 'no:cacheprovider', ...rest];
+                  }
+                  return [pythonBin, '-B', ...rest];
+                }
+                if (bin === 'vitest' || bin === 'tsx' || bin === 'tsc') {
+                  const localBin = join(ws.dir, 'node_modules', '.bin', bin);
+                  if (existsSync(localBin)) {
+                    return [`./node_modules/.bin/${bin}`, ...rest];
+                  }
+                }
+                return rawArgv;
+              };
+
+              const parseCompletionGateVerdict = (
+                rawAnswer: string | undefined,
+              ): { readonly verdict: 'accept' | 'needs_verification'; readonly gap?: string } => {
+                if (!rawAnswer) return { verdict: 'accept' };
+                const trimmed = rawAnswer.trim();
+                const fenceMatch = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(trimmed);
+                const body = fenceMatch ? fenceMatch[1]!.trim() : trimmed;
+                try {
+                  const parsed = JSON.parse(body) as Record<string, unknown>;
+                  if (parsed['verdict'] === 'needs_verification') {
+                    const gap =
+                      typeof parsed['gap'] === 'string' && parsed['gap'].trim() ? parsed['gap'].trim() : undefined;
+                    return { verdict: 'needs_verification', ...(gap ? { gap } : {}) };
+                  }
+                  if (parsed['verdict'] === 'accept') return { verdict: 'accept' };
+                } catch {
+                  if (/\bneeds_verification\b/i.test(body)) {
+                    return { verdict: 'needs_verification', gap: body.slice(0, 300) };
+                  }
+                }
+                return { verdict: 'accept' };
+              };
+
+              if (useLiveGateway && planMode === 'savant') {
+                const fastQuestion: Question = {
+                  role: 'fast_decision',
+                  instructions:
+                    'Classify the orchestration posture of this engineering request so Savant can validate coherence and stage a Dispatch Packet.',
+                  options: {
+                    single_module_fix: 'Focused bugfix or edge-case fix within one module',
+                    multi_file_change: 'Coordinated change spanning multiple modules or files',
+                    api_or_policy_change:
+                      'New export, schema, or governance policy behavior alongside existing callers',
+                    ambiguous_needs_review: 'Potentially conflicting constraints or unclear compatibility requirements',
+                  },
+                  state: {
+                    project: projectLabel,
+                    stack: projectStack,
+                    task: step.prompt,
+                    verify_operation: step.verify_operation,
+                  },
+                };
+                const fastStart = elapsedNow();
+                let fastSummary: Record<string, unknown> = { choice: 'unclassified' };
+                try {
+                  const fastDecision = await activeTargetGateway(fastQuestion);
+                  emitExternalInferenceWeft({
+                    stepIndex,
+                    role: 'fast_decision',
+                    question: fastQuestion,
+                    decision: fastDecision,
+                    latencyMs: Math.max(0, Math.round(elapsedNow() - fastStart)),
+                    attemptNo: 1,
+                  });
+                  if (fastDecision.choice) {
+                    fastSummary = {
+                      choice: fastDecision.choice,
+                      ...(fastDecision.confidence !== undefined ? { confidence: fastDecision.confidence } : {}),
+                      ...(fastDecision.probabilities !== undefined
+                        ? { probabilities: fastDecision.probabilities }
+                        : {}),
+                    };
+                  }
+                } catch {
+                  emitExternalInferenceWeft({
+                    stepIndex,
+                    role: 'fast_decision',
+                    question: fastQuestion,
+                    decision: null,
+                    latencyMs: Math.max(0, Math.round(elapsedNow() - fastStart)),
+                    attemptNo: 1,
+                  });
+                }
+
+                const stageQuestion: Question = {
+                  role: 'orchestrator',
+                  instructions:
+                    'You are the Savant orchestrator. Validate whether Fast Decision classified this task coherently and stage a concise, coherent Dispatch Packet for a bounded tool-using Action thread. Do NOT speculate about unread filenames or invent code. Produce: (1) Validated orchestration posture, (2) Crisp requirement checklist preserving every explicit constraint from the user request, (3) Concrete behavioral invariants, edge cases, and existing-caller compatibility constraints that must hold, and (4) Verification contract requiring both run_tests and targeted run_check assertions for every invariant before calling done. Keep under 220 words.',
+                  state: {
+                    project: projectLabel,
+                    stack: projectStack,
+                    fast_decision: fastSummary,
+                    task: step.prompt,
+                    verify_operation: step.verify_operation,
+                  },
+                };
+                const stageStart = elapsedNow();
+                try {
+                  const stageDecision = await activeTargetGateway(stageQuestion);
+                  emitExternalInferenceWeft({
+                    stepIndex,
+                    role: 'orchestrator',
+                    question: stageQuestion,
+                    decision: stageDecision,
+                    latencyMs: Math.max(0, Math.round(elapsedNow() - stageStart)),
+                    attemptNo: 1,
+                  });
+                  dispatchPacket = stageDecision.answer ?? undefined;
+                } catch (err) {
+                  emitExternalInferenceWeft({
+                    stepIndex,
+                    role: 'orchestrator',
+                    question: stageQuestion,
+                    decision: null,
+                    latencyMs: Math.max(0, Math.round(elapsedNow() - stageStart)),
+                    attemptNo: 1,
+                  });
+                  dispatchPacket = `Orchestrator dispatch staging unavailable: ${err instanceof Error ? err.message : String(err)}`;
+                }
+              }
+
+              if (!useLiveGateway) {
+                const workspaceFiles = listWorkspaceFiles(ws.dir, '.', 200);
+                const candidate = workspaceFiles.find((f) => f === 'math.mjs') ?? workspaceFiles[0];
+                if (candidate) {
+                  const full = resolve(ws.dir, candidate);
+                  const updated = fixtureImplement(readFileSync(full, 'utf8'), step.prompt, candidate);
+                  writeFileSync(full, updated, 'utf8');
+                }
+              } else {
+                const tracker = new NonProgressTracker();
+                const messages: TranscriptMessage[] = [
+                  {
+                    role: 'user',
+                    content: JSON.stringify({
+                      project: projectLabel,
+                      stack: projectStack,
+                      task: step.prompt,
+                      verify_operation: step.verify_operation,
+                      ...(dispatchPacket ? { dispatch_packet: dispatchPacket } : {}),
+                    }),
+                  },
+                ];
+                let testRunSeq = 0;
+                let checkRunSeq = 0;
+                let toolCallSeq = 0;
+                let escalationsUsed = 0;
+                let completionBounces = 0;
+                let priorAttemptId: string | undefined;
+                const applyEditsAdapter = (
+                  original: string,
+                  edits: readonly DeterministicEdit[],
+                ): { readonly ok: true; readonly content: string } | { readonly ok: false; readonly error: string } => {
+                  const applied = applyDeterministicEdits(original, edits);
+                  if (applied.ok && applied.content !== undefined) {
+                    return { ok: true, content: applied.content };
+                  }
+                  return { ok: false, error: applied.error ?? 'Failed to apply edit' };
+                };
+
+                const runToolAction = async (
+                  turn: number,
+                  action: OpenEndedAction,
+                ): Promise<{ readonly ok: boolean; readonly finished: boolean; readonly output: unknown }> => {
+                  const toolStart = elapsedNow();
+                  const seq = ++toolCallSeq;
+                  const guard = tracker.checkBeforeExecute(action);
+                  if (!guard.allowed) {
+                    const blockedExec = {
+                      ok: false,
+                      finished: false,
+                      failureCode: guard.failureCode,
+                      output: { error: guard.error },
+                    };
+                    emitCapabilityWeft({
+                      actionId: `eval-open-tool-${step.id}-${turn}-${seq}`,
+                      operation: `action.${action.tool}`,
+                      contractRev: `action.${action.tool}@1`,
+                      outcome: 'failed',
+                      failureCode: guard.failureCode,
+                      executionTier: 'sandbox',
+                      latencyMs: Math.max(0, Math.round(elapsedNow() - toolStart)),
+                    });
+                    tracker.record(turn, action.tool, blockedExec);
+                    return blockedExec;
+                  }
+
+                  const exec = await executeOpenEndedAction(action, {
+                    workspaceDir: ws.dir,
+                    applyEdits: applyEditsAdapter,
+                    runTests: async () => {
+                      testRunSeq += 1;
+                      const batch = await runCommandBatch(
+                        verifyCommands,
+                        `eval-open-test-${step.id}-${turn}-${testRunSeq}`,
+                      );
+                      return {
+                        ok: batch.outcome === 'succeeded' && batch.exit === 0,
+                        outcome: batch.outcome,
+                        exit: batch.exit,
+                        output: batch.stdout || batch.rawObserved,
+                      };
+                    },
+                    runCheck: async (argv) => {
+                      checkRunSeq += 1;
+                      const resolvedArgv = resolveCheckCommandArgv(argv);
+                      const res = await runShellViaHost({
+                        actionId: `eval-open-check-${step.id}-${turn}-${checkRunSeq}`,
+                        operation: 'shell.run@1',
+                        argv: resolvedArgv,
+                        cwdRef: ws.cwdRef,
+                        envAllow: [],
+                        timeoutMs: Math.min(step.timeout_ms, 20_000),
+                        grantMode: 'authorized',
+                      });
+                      const out = [res.stdout, res.stderr].filter(Boolean).join('\n').trim();
+                      return {
+                        ok: res.outcome === 'succeeded' && res.exit === 0,
+                        outcome: res.outcome,
+                        exit: res.exit,
+                        output: out || res.rawObserved,
+                      };
+                    },
+                  });
+
+                  if (action.tool !== 'run_tests' && action.tool !== 'run_check') {
+                    emitCapabilityWeft({
+                      actionId: `eval-open-tool-${step.id}-${turn}-${seq}`,
+                      operation: `action.${action.tool}`,
+                      contractRev: `action.${action.tool}@1`,
+                      outcome: exec.ok ? 'succeeded' : 'failed',
+                      ...(exec.failureCode ? { failureCode: exec.failureCode } : {}),
+                      executionTier: 'sandbox',
+                      latencyMs: Math.max(0, Math.round(elapsedNow() - toolStart)),
+                    });
+                  }
+
+                  tracker.record(turn, action.tool, exec);
+
+                  if (exec.finished && planMode === 'savant' && completionBounces < 1 && turn < maxTurns) {
+                    const gateQuestion: Question = {
+                      role: 'orchestrator',
+                      instructions:
+                        'You are the Savant orchestrator validating Action completion evidence against the staged Dispatch Packet. Return strictly valid JSON inside the `answer` field: {"verdict":"accept"} if edited files, run_tests, and targeted run_check evidence convincingly prove every explicit requirement, edge case, and backwards-compatibility invariant; or {"verdict":"needs_verification","gap":"concise description of the exact unverified or missing invariant"} if any requirement lacks verification evidence or appears incomplete. If targeted_checks_passed_after_last_edit is 0 and existing repo tests may not cover the newly requested edge cases, return needs_verification asking Action to run a targeted run_check verifying those invariants.',
+                      state: {
+                        project: projectLabel,
+                        task: step.prompt,
+                        ...(dispatchPacket ? { dispatch_packet: dispatchPacket } : {}),
+                        edited_files: [...tracker.editedFiles],
+                        done_output: exec.output,
+                        tests_passed_after_last_edit: tracker.testsPassedAfterLastEdit,
+                        targeted_checks_passed_after_last_edit: tracker.checksPassedAfterLastEdit,
+                        last_test_output: tracker.lastTestOutput,
+                        last_check_output: tracker.lastCheckOutput,
+                        recent_evidence: tracker.evidence.slice(-10),
+                      },
+                    };
+                    const gateStart = elapsedNow();
+                    try {
+                      const gateDecision = await activeTargetGateway(gateQuestion);
+                      emitExternalInferenceWeft({
+                        stepIndex,
+                        role: 'orchestrator',
+                        question: gateQuestion,
+                        decision: gateDecision,
+                        latencyMs: Math.max(0, Math.round(elapsedNow() - gateStart)),
+                        attemptNo: completionBounces + 1,
+                      });
+                      const parsedVerdict = parseCompletionGateVerdict(gateDecision.answer);
+                      if (parsedVerdict.verdict === 'needs_verification') {
+                        completionBounces += 1;
+                        emitCapabilityWeft({
+                          actionId: `eval-open-gate-${step.id}-${turn}-${completionBounces}`,
+                          operation: 'action.completion_gate',
+                          contractRev: 'action.completion_gate@1',
+                          outcome: 'failed',
+                          failureCode: 'unverified_completion',
+                          executionTier: 'sandbox',
+                          latencyMs: Math.max(0, Math.round(elapsedNow() - gateStart)),
+                        });
+                        return {
+                          ok: false,
+                          finished: false,
+                          output: {
+                            error: `Orchestrator completion gate rejected done: ${parsedVerdict.gap ?? 'Run targeted run_check assertions verifying all requested invariants and edge cases before calling done.'}`,
+                          },
+                        };
+                      }
+                    } catch {
+                      emitExternalInferenceWeft({
+                        stepIndex,
+                        role: 'orchestrator',
+                        question: gateQuestion,
+                        decision: null,
+                        latencyMs: Math.max(0, Math.round(elapsedNow() - gateStart)),
+                        attemptNo: completionBounces + 1,
+                      });
+                    }
+                  }
+
+                  return exec;
+                };
+
+                for (let turn = 1; turn <= maxTurns; turn += 1) {
+                  const actionQuestion: Question = {
+                    role: 'action',
+                    instructions: OPEN_ENDED_TOOL_INSTRUCTIONS,
+                    state: {
+                      project: projectLabel,
+                      turn,
+                      max_turns: maxTurns,
+                    },
+                    tools: OPEN_ENDED_TOOL_SPECS,
+                    messages,
+                  };
+                  const actionStart = elapsedNow();
+                  let decision: Decision | null = null;
+                  let callError = '';
+                  try {
+                    decision = await activeTargetGateway(actionQuestion);
+                  } catch (err) {
+                    callError = err instanceof Error ? err.message : String(err);
+                  }
+                  const attemptId = emitExternalInferenceWeft({
+                    stepIndex,
+                    role: 'action',
+                    question: actionQuestion,
+                    decision,
+                    latencyMs: Math.max(0, Math.round(elapsedNow() - actionStart)),
+                    attemptNo: turn,
+                    ...(priorAttemptId ? { priorAttemptId } : {}),
+                  });
+                  priorAttemptId = attemptId;
+
+                  if (!decision) {
+                    const failExec = {
+                      ok: false,
+                      finished: false,
+                      failureCode: 'inference_failed',
+                      output: { error: callError || 'Action model call failed' },
+                    };
+                    tracker.record(turn, 'inference', failExec);
+                    messages.push({
+                      role: 'user',
+                      content: JSON.stringify({
+                        error: callError || 'Action model call failed; retry with a tool call.',
+                      }),
+                    });
+                    continue;
+                  }
+
+                  let finished = false;
+                  if (decision.toolCalls && decision.toolCalls.length > 0) {
+                    messages.push({
+                      role: 'assistant',
+                      content: decision.answer ?? null,
+                      toolCalls: decision.toolCalls,
+                    });
+                    const parsedCalls = parseNativeToolCalls(decision.toolCalls);
+                    for (const parsedCall of parsedCalls) {
+                      if (!parsedCall.ok) {
+                        const errExec = {
+                          ok: false,
+                          finished: false,
+                          failureCode: 'parse_error',
+                          output: { error: parsedCall.error },
+                        };
+                        emitCapabilityWeft({
+                          actionId: `eval-open-parse-${step.id}-${turn}-${++toolCallSeq}`,
+                          operation: `action.${parsedCall.name}`,
+                          contractRev: 'action.parse_error@1',
+                          outcome: 'failed',
+                          failureCode: 'parse_error',
+                          executionTier: 'sandbox',
+                          latencyMs: 0,
+                        });
+                        tracker.record(turn, parsedCall.name, errExec);
+                        messages.push({
+                          role: 'tool',
+                          toolCallId: parsedCall.id,
+                          name: parsedCall.name,
+                          content: JSON.stringify(errExec.output),
+                        });
+                        continue;
+                      }
+                      const result = await runToolAction(turn, parsedCall.action);
+                      messages.push({
+                        role: 'tool',
+                        toolCallId: parsedCall.id,
+                        name: parsedCall.name,
+                        content: JSON.stringify(result.output),
+                      });
+                      if (result.finished) {
+                        finished = true;
+                      }
+                    }
+                  } else {
+                    const rawAnswer = decision.answer ?? '';
+                    const parsedFallback = parseOpenEndedActionResponse(rawAnswer);
+                    messages.push({ role: 'assistant', content: rawAnswer });
+                    if (parsedFallback.ok) {
+                      const fallbackResults: Array<{ tool: string; ok: boolean; output: unknown }> = [];
+                      for (const action of parsedFallback.actions) {
+                        const result = await runToolAction(turn, action);
+                        fallbackResults.push({ tool: action.tool, ok: result.ok, output: result.output });
+                        if (result.finished) {
+                          finished = true;
+                          break;
+                        }
+                      }
+                      if (!finished) {
+                        messages.push({
+                          role: 'user',
+                          content: JSON.stringify({ tool_results: fallbackResults }),
+                        });
+                      }
+                    } else if (tracker.editedFiles.size > 0 && tracker.testsPassedAfterLastEdit) {
+                      const syntheticDone = await runToolAction(turn, {
+                        tool: 'done',
+                        summary: rawAnswer.slice(0, 400),
+                      });
+                      if (syntheticDone.finished) {
+                        finished = true;
+                      } else {
+                        messages.push({
+                          role: 'user',
+                          content: JSON.stringify(syntheticDone.output),
+                        });
+                      }
+                    } else {
+                      const errExec = {
+                        ok: false,
+                        finished: false,
+                        failureCode: 'parse_error',
+                        output: { error: parsedFallback.error },
+                      };
+                      emitCapabilityWeft({
+                        actionId: `eval-open-parse-${step.id}-${turn}-${++toolCallSeq}`,
+                        operation: 'action.parse_error',
+                        contractRev: 'action.parse_error@1',
+                        outcome: 'failed',
+                        failureCode: 'parse_error',
+                        executionTier: 'sandbox',
+                        latencyMs: 0,
+                      });
+                      tracker.record(turn, 'parse_error', errExec);
+                      messages.push({
+                        role: 'user',
+                        content:
+                          'Use the provided tools (list_files, grep, read_file, edit_file, run_tests, run_check, done) rather than plain prose.',
+                      });
+                    }
+                  }
+
+                  if (finished) break;
+
+                  const escalation = tracker.shouldEscalate();
+                  if (escalation.escalate && turn < maxTurns) {
+                    if (planMode === 'savant' && escalationsUsed < 1) {
+                      escalationsUsed += 1;
+                      const steerQuestion: Question = {
+                        role: 'orchestrator',
+                        instructions:
+                          'You are the Savant orchestrator. Loom detected a deterministic non-progress stall in the Action thread. Given the staged Dispatch Packet and recent failure evidence, give a crisp recovery steer (<100 words) pointing Action to the exact corrective step (e.g., re-read the exact lines around a failed edit, check caller signatures, or isolate the failing assertion with run_check).',
+                        state: {
+                          project: projectLabel,
+                          task: step.prompt,
+                          ...(dispatchPacket ? { dispatch_packet: dispatchPacket } : {}),
+                          stall_reason: escalation.reason,
+                          edited_files: [...tracker.editedFiles],
+                          last_test_output: tracker.lastTestOutput,
+                          last_check_output: tracker.lastCheckOutput,
+                          recent_evidence: tracker.evidence.slice(-6),
+                        },
+                      };
+                      const steerStart = elapsedNow();
+                      try {
+                        const steerDecision = await activeTargetGateway(steerQuestion);
+                        emitExternalInferenceWeft({
+                          stepIndex,
+                          role: 'orchestrator',
+                          question: steerQuestion,
+                          decision: steerDecision,
+                          latencyMs: Math.max(0, Math.round(elapsedNow() - steerStart)),
+                          attemptNo: escalationsUsed,
+                        });
+                        if (steerDecision.answer) {
+                          messages.push({
+                            role: 'user',
+                            content: `Orchestrator escalation steer: ${steerDecision.answer}`,
+                          });
+                        }
+                      } catch {
+                        emitExternalInferenceWeft({
+                          stepIndex,
+                          role: 'orchestrator',
+                          question: steerQuestion,
+                          decision: null,
+                          latencyMs: Math.max(0, Math.round(elapsedNow() - steerStart)),
+                          attemptNo: escalationsUsed,
+                        });
+                      }
+                    } else if (planMode === 'none' && escalationsUsed < 1) {
+                      escalationsUsed += 1;
+                      messages.push({
+                        role: 'user',
+                        content: `Runtime non-progress guard: ${escalation.reason ?? 'Repeated failures detected.'} Re-read the relevant code lines and verify your assumptions with run_check before retrying.`,
+                      });
+                    }
+                  }
+                }
+              }
+
+              applyHiddenGradingFiles(ws.dir, step);
+              const finalCommands =
+                hiddenVerifyCommands.length > 0 ? [...verifyCommands, ...hiddenVerifyCommands] : verifyCommands;
+              shellResult = await runCommandBatch(finalCommands, `eval-open-grade-${step.id}`);
+              break;
+            }
+
+            const targetFiles = resolveTargetFiles(step);
+            for (const rel of targetFiles) {
+              const full = resolve(ws.dir, rel);
+              if (!full.startsWith(ws.dir + '/')) {
+                throw new Error(`Target file escapes sandbox: ${rel}`);
+              }
+            }
             const initialTargets = readProjectFiles(ws.dir, targetFiles);
             const contextFiles = step.context_files ? readProjectFiles(ws.dir, step.context_files) : {};
 
             let assignment = step.prompt;
-            if (this.options.mode === 'fixture') {
+            if (!useLiveGateway) {
               assignment = `Implement the requested changes in ${targetFiles.join(', ')} so verification passes.`;
-            } else {
+            } else if (planMode === 'savant') {
               const specQuestion: Question = {
                 role: 'orchestrator',
                 instructions:
@@ -1081,38 +1730,6 @@ export class WeaveAdapter implements HarnessAdapter {
               }
             }
 
-            const verifyCommands: Array<{
-              operation: 'repo.test' | 'repo.lint' | 'repo.build' | 'shell.run@1';
-              argv?: readonly string[];
-            }> = [];
-            if (step.verify_argv && step.verify_argv.length > 0) {
-              verifyCommands.push({
-                operation: 'shell.run@1',
-                argv: ws.mounted
-                  ? resolveProjectArgv(step.verify_argv, ws.dir, ws.mounted.sourcePath)
-                  : step.verify_argv,
-              });
-            } else if (ws.mounted) {
-              const rawArgv =
-                step.verify_operation === 'repo.test'
-                  ? ws.mounted.config.test_argv
-                  : step.verify_operation === 'repo.lint'
-                    ? (ws.mounted.config.lint_argv ?? ws.mounted.config.test_argv)
-                    : (ws.mounted.config.build_argv ?? ws.mounted.config.test_argv);
-              verifyCommands.push({
-                operation: 'shell.run@1',
-                argv: resolveProjectArgv(rawArgv, ws.dir, ws.mounted.sourcePath),
-              });
-            } else {
-              verifyCommands.push({ operation: step.verify_operation });
-            }
-            for (const extra of step.extra_verify_argv ?? []) {
-              verifyCommands.push({
-                operation: 'shell.run@1',
-                argv: ws.mounted ? resolveProjectArgv(extra, ws.dir, ws.mounted.sourcePath) : extra,
-              });
-            }
-
             let priorError = '';
             const priorErrorByFile = new Map<string, string>();
             const appliedByFile = new Map<string, string>();
@@ -1125,7 +1742,7 @@ export class WeaveAdapter implements HarnessAdapter {
               const fileOutcomes = await Promise.all(
                 filesToEdit.map(async (rel) => {
                   const currentCode = currentTargets[rel] ?? '';
-                  if (this.options.mode === 'fixture') {
+                  if (!useLiveGateway) {
                     return {
                       rel,
                       ok: true as const,
@@ -1231,41 +1848,17 @@ export class WeaveAdapter implements HarnessAdapter {
               appliedByFile.clear();
               priorErrorByFile.clear();
 
-              let allPassed = true;
-              const combinedOutputs: string[] = [];
-              let lastObserved = '';
-              let lastExit: number | null = 0;
-              let lastOutcome: 'succeeded' | 'denied' | 'failed' = 'succeeded';
+              const batch = await runCommandBatch(verifyCommands, `eval-impl-${step.id}-${attempt}`);
+              shellResult = batch;
+              if (batch.outcome === 'succeeded' && batch.exit === 0) break;
+              priorError = batch.stdout.slice(0, 2500) || batch.rawObserved.slice(0, 2500);
+            }
 
-              for (const [cmdIndex, cmd] of verifyCommands.entries()) {
-                const res = await runShellViaHost({
-                  actionId: `eval-impl-${step.id}-${attempt}-${cmdIndex}`,
-                  operation: cmd.operation,
-                  ...(cmd.argv === undefined ? {} : { argv: cmd.argv }),
-                  cwdRef: ws.cwdRef,
-                  envAllow: [],
-                  timeoutMs: step.timeout_ms,
-                  grantMode: 'authorized',
-                });
-                lastObserved = res.rawObserved;
-                lastExit = res.exit;
-                lastOutcome = res.outcome;
-                const chunk = [res.stdout, res.stderr].filter(Boolean).join('\n').trim();
-                if (chunk) combinedOutputs.push(chunk);
-                if (res.outcome !== 'succeeded' || res.exit !== 0) {
-                  allPassed = false;
-                  priorError = chunk.slice(0, 2500) || res.rawObserved.slice(0, 2500);
-                  break;
-                }
-              }
-
-              shellResult = {
-                outcome: allPassed ? 'succeeded' : lastOutcome === 'denied' ? 'denied' : 'failed',
-                exit: allPassed ? 0 : lastExit,
-                stdout: combinedOutputs.join('\n'),
-                rawObserved: lastObserved,
-              };
-              if (allPassed) break;
+            if (step.hidden_write_files || step.hidden_append_test_code || hiddenVerifyCommands.length > 0) {
+              applyHiddenGradingFiles(ws.dir, step);
+              const finalCommands =
+                hiddenVerifyCommands.length > 0 ? [...verifyCommands, ...hiddenVerifyCommands] : verifyCommands;
+              shellResult = await runCommandBatch(finalCommands, `eval-grade-${step.id}`);
             }
             break;
           }
@@ -1475,6 +2068,7 @@ export class WeaveAdapter implements HarnessAdapter {
         harness: this.name,
         harness_kind: this.kind,
         mode: this.options.mode,
+        plan_mode: this.options.planMode ?? 'savant',
         script_id: script.id,
         content_class: script.content_class,
         trace_id: traceId,

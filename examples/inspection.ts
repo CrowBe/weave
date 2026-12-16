@@ -6,7 +6,7 @@ import { createGrantAuthority } from '@weave/agentsop';
 import { AgentFabricHost } from '@weave/agentfabric';
 import { subq, type Gateway } from '@weave/gateway';
 import { bind } from '@weave/loom-binding';
-import { Loom, documents, manifests, type WeftPort } from '@weave/weave';
+import { Loom, documents, manifests, type WeftPort } from '@weave/loom';
 import { localArchive } from './archive.ts';
 
 interface ProjectedObjective {

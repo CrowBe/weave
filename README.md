@@ -4,7 +4,7 @@
 
 Weave is a composable delegation system built around three subsystems:
 
-- **Loom** (`packages/weave`) — the reference runtime. A single-writer deterministic **Runtime Committer** coordinates a fast **Interaction** stream (plus a tight high-context **read-inference** path), a parallel **Fast High-Context Decision Layer**, a central high-context **Orchestrator** (global read, objective- and branch-scoped optimistic commits), a read-only **Context** system, and bounded **Action** threads.
+- **Loom** (`packages/loom`) — the reference runtime. A single-writer deterministic **Runtime Committer** coordinates a fast **Interaction** stream (plus a tight high-context **read-inference** path), a parallel **Fast High-Context Decision Layer**, a central high-context **Orchestrator** (global read, objective- and branch-scoped optimistic commits), a read-only **Context** system, and bounded **Action** threads.
 - **Tapestry** (`packages/tapestry`, `packages/tapestry-web`, via `packages/loom-binding`) — the reference presentation layer. Combines chronological chat with an **Attention Deck** of revisioned cards for decisions, results, failures, and inspectable automatic choices.
 - **Fabric** (`packages/agentfabric`, with `packages/agentsop` contracts) — the bounded capability subsystem. Enforces capability contracts, effects, and grants behind a narrow capability host port; future capability crystallization lives behind this boundary as an Action-layer implementation concern.
 

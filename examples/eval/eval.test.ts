@@ -17,9 +17,22 @@ import {
   SUBQ_FAST_MODEL,
   SUBQ_ORCHESTRATOR_MODEL,
 } from './meta-gateway.ts';
+import {
+  NonProgressTracker,
+  aggregateMultiTrialReports,
+  applyHiddenGradingFiles,
+  computeMultiTrialStats,
+  executeOpenEndedAction,
+  grepWorkspace,
+  listWorkspaceFiles,
+  parseNativeToolCalls,
+  parseOpenEndedActionResponse,
+  readWorkspaceFile,
+  validateCheckArgv,
+} from './open-ended-loop.ts';
 import { isForbiddenPathEntry, materializeProjects } from './project-sandbox.ts';
-import { buildComparisonReport } from './run.ts';
-import { interpolateAliases, validateScript } from './schema.ts';
+import { buildComparisonReport, runCli } from './run.ts';
+import { interpolateAliases, resolveDiscoveryMode, validateScript, type MultiTrialEvalReport } from './schema.ts';
 import {
   ACTION_IMPLEMENT_INSTRUCTIONS,
   applyActionOutput,
@@ -30,6 +43,8 @@ import {
 
 const SCRIPT_PATH = fileURLToPath(new URL('./scripts/realistic-session.json', import.meta.url));
 const REAL_PROJECTS_SCRIPT_PATH = fileURLToPath(new URL('./scripts/real-projects-suite.json', import.meta.url));
+const OPEN_ENDED_SCRIPT_PATH = fileURLToPath(new URL('./scripts/open-ended-engineering.json', import.meta.url));
+const OPEN_ENDED_10_SCRIPT_PATH = fileURLToPath(new URL('./scripts/open-ended-10-tasks.json', import.meta.url));
 
 test('realistic-session.json validates against weave.interaction-script@1 and invalid scripts fail closed', () => {
   const raw = JSON.parse(readFileSync(SCRIPT_PATH, 'utf8'));
@@ -892,6 +907,643 @@ test('WeaveAdapter preserves byte-identical Action prompt prefixes, dispatches m
     for (const cap of capabilities) {
       assert.ok((cap.fields.latency_ms ?? 0) > 0);
     }
+  } finally {
+    rmSync(dummySrc, { recursive: true, force: true });
+  }
+});
+
+test('open-ended-engineering.json validates cleanly and enforces open_ended vs scoped discovery rules', () => {
+  const raw = JSON.parse(readFileSync(OPEN_ENDED_SCRIPT_PATH, 'utf8'));
+  const script = validateScript(raw);
+  assert.equal(script.id, 'open-ended-engineering-v1');
+  assert.equal(script.steps.length, 5);
+  for (const step of script.steps) {
+    assert.equal(step.kind, 'implement_task');
+    assert.equal(resolveDiscoveryMode(step), 'open_ended');
+    assert.equal(step.target_file, undefined);
+    assert.equal(step.target_files, undefined);
+    assert.ok(step.hidden_write_files && Object.keys(step.hidden_write_files).length > 0);
+  }
+
+  assert.throws(
+    () =>
+      validateScript({
+        ...raw,
+        steps: [
+          {
+            id: 'bad-scoped',
+            phase: 'p',
+            category: 'coding_shell',
+            kind: 'implement_task',
+            discovery_mode: 'scoped',
+            description: 'Missing targets',
+            prompt: 'Fix bug',
+            verify_operation: 'repo.test',
+            timeout_ms: 5000,
+          },
+        ],
+      }),
+    /requires non-empty target_file or target_files/,
+  );
+});
+
+test('open-ended-10-tasks.json validates cleanly across all 5 repos and 2D complexity x clarity tiers', () => {
+  const raw = JSON.parse(readFileSync(OPEN_ENDED_10_SCRIPT_PATH, 'utf8'));
+  const script = validateScript(raw);
+  assert.equal(script.id, 'open-ended-10-tasks-v1');
+  assert.equal(script.steps.length, 10);
+
+  const byProject = new Map<string, number>();
+  const byPhase = new Map<string, number>();
+  for (const step of script.steps) {
+    assert.equal(step.kind, 'implement_task');
+    assert.equal(resolveDiscoveryMode(step), 'open_ended');
+    assert.equal(step.target_file, undefined);
+    assert.equal(step.target_files, undefined);
+    assert.ok(step.project);
+    assert.ok(step.hidden_write_files && Object.keys(step.hidden_write_files).length > 0);
+    assert.ok(step.hidden_verify_argv && step.hidden_verify_argv.length > 0);
+    for (const rel of Object.keys(step.hidden_write_files)) {
+      assert.ok(rel.startsWith('_grading/'), `Expected hidden grading file under _grading/: ${rel}`);
+    }
+    assert.equal(/\b(?:src|lib|tests)\//.test(step.prompt), false, `Prompt leaks path in ${step.id}`);
+    assert.equal(/\.[tj]s\b|\.py\b/.test(step.prompt), false, `Prompt leaks extension in ${step.id}`);
+    byProject.set(step.project, (byProject.get(step.project) ?? 0) + 1);
+    byPhase.set(step.phase, (byPhase.get(step.phase) ?? 0) + 1);
+  }
+
+  assert.equal(byProject.size, 5);
+  for (const [project, count] of byProject.entries()) {
+    assert.equal(count, 2, `Expected 2 tasks for project ${project}`);
+  }
+  assert.equal(byPhase.get('low-complexity-high-clarity'), 2);
+  assert.equal(byPhase.get('medium-complexity-high-clarity'), 2);
+  assert.equal(byPhase.get('medium-complexity-low-clarity'), 3);
+  assert.equal(byPhase.get('high-complexity-mixed-clarity'), 3);
+});
+
+test('open-ended loop tools enforce sandbox boundaries, parse batched actions, and apply hidden grading files', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'weave-open-tools-'));
+  try {
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    mkdirSync(join(dir, '.git'), { recursive: true });
+    writeFileSync(join(dir, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+    writeFileSync(join(dir, 'src', 'calc.js'), 'export function double(n) {\n  return n + 1;\n}\n', 'utf8');
+
+    const files = listWorkspaceFiles(dir);
+    assert.deepEqual(files, ['src/calc.js']);
+
+    const matches = grepWorkspace(dir, 'function double');
+    assert.equal(matches.matches.length, 1);
+    assert.match(matches.matches[0]!, /^src\/calc\.js:1:/);
+
+    const readRes = readWorkspaceFile(dir, 'src/calc.js', 1, 10);
+    assert.equal(readRes.total_lines, 4);
+    assert.match(readRes.content, /2\|  return n \+ 1;/);
+
+    const escaped = await executeOpenEndedAction(
+      { tool: 'read_file', path: '../../etc/passwd' },
+      {
+        workspaceDir: dir,
+        applyEdits: (orig, edits) => {
+          const r = applyDeterministicEdits(orig, edits);
+          return r.ok && r.content !== undefined
+            ? { ok: true, content: r.content }
+            : { ok: false, error: r.error ?? 'err' };
+        },
+        runTests: async () => ({ ok: true, outcome: 'succeeded', exit: 0, output: 'ok' }),
+      },
+    );
+    assert.equal(escaped.ok, false);
+    assert.match(JSON.stringify(escaped.output), /escapes workspace sandbox/);
+
+    const batched = parseOpenEndedActionResponse(
+      JSON.stringify({
+        actions: [
+          { tool: 'edit_file', path: 'src/calc.js', edits: [{ find: 'return n + 1;', replace: 'return n * 2;' }] },
+          { tool: 'run_tests' },
+          { tool: 'done', summary: 'Fixed double' },
+        ],
+      }),
+    );
+    assert.equal(batched.ok, true);
+    assert.equal(batched.ok && batched.actions.length, 3);
+
+    const written = applyHiddenGradingFiles(dir, {
+      id: 'h1',
+      phase: 'p',
+      category: 'coding_shell',
+      kind: 'implement_task',
+      description: 'd',
+      prompt: 'p',
+      verify_operation: 'repo.test',
+      timeout_ms: 5000,
+      hidden_write_files: { 'tests/hidden.test.js': 'export const graded = true;\n' },
+    });
+    assert.deepEqual(written, ['tests/hidden.test.js']);
+    assert.equal(existsSync(join(dir, 'tests', 'hidden.test.js')), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WeaveAdapter open-ended loop supports planMode savant vs none, hides grading tests until completion, and matches CopilotFusion open-ended prompt rules', async () => {
+  const dummySrc = mkdtempSync(join(tmpdir(), 'weave-open-repo-'));
+  try {
+    writeFileSync(join(dummySrc, 'calc.mjs'), 'export function triple(n) {\n  return n * 2;\n}\n', 'utf8');
+    writeFileSync(
+      join(dummySrc, 'smoke.test.mjs'),
+      "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { triple } from './calc.mjs';\ntest('smoke', () => { assert.equal(typeof triple, 'function'); });\n",
+      'utf8',
+    );
+
+    const openScript = validateScript({
+      schema: 'weave.interaction-script@1',
+      id: 'open-ended-unit-test',
+      title: 'Open-ended unit test',
+      description: 'Verify open-ended tool loop and Savant plan-mode ablation.',
+      content_class: 'public',
+      workspace: {
+        context_scale: { history_objectives: 0, doc_extra_lines: 0 },
+        shell_repo: {
+          files: { 'package.json': '{"type":"module"}\n' },
+          test_argv: ['node', '-e', 'console.log("ok")'],
+          lint_argv: ['node', '-e', 'console.log("ok")'],
+          build_argv: ['node', '-e', 'console.log("ok")'],
+        },
+        projects: {
+          'calc-demo': {
+            source_path: dummySrc,
+            stack: 'typescript',
+            include_paths: ['calc.mjs', 'smoke.test.mjs'],
+            test_argv: ['node', '--test', 'smoke.test.mjs'],
+          },
+        },
+      },
+      steps: [
+        {
+          id: 'open-01',
+          phase: 'open',
+          category: 'coding_shell',
+          project: 'calc-demo',
+          task_type: 'open_ended_bugfix',
+          kind: 'implement_task',
+          discovery_mode: 'open_ended',
+          max_tool_turns: 8,
+          description: 'Fix triple() without naming calc.mjs.',
+          prompt: 'Fix the triple(n) function so it returns n * 3 instead of n * 2.',
+          hidden_write_files: {
+            'hidden.test.mjs':
+              "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { triple } from './calc.mjs';\ntest('triple multiplies by 3', () => { assert.equal(triple(4), 12); });\n",
+          },
+          verify_operation: 'repo.test',
+          hidden_verify_argv: [['node', '--test', 'hidden.test.mjs']],
+          timeout_ms: 15000,
+          expect: { shell_outcome: { outcome: 'succeeded', exit: 0 } },
+        },
+      ],
+    });
+
+    const runWithPlanMode = async (planMode: 'savant' | 'none') => {
+      let clock = 500;
+      const elapsedNow = () => {
+        clock += 10;
+        return clock;
+      };
+      let fastDecisionCalls = 0;
+      let orchestratorCalls = 0;
+      let actionTurn = 0;
+      let sawHiddenDuringLoop = false;
+      const actionMessagesHistory: Array<readonly unknown[]> = [];
+
+      const instrumented = instrumentGateway(async (q) => {
+        clock += 20;
+        if (q.role === 'fast_decision') {
+          fastDecisionCalls += 1;
+          return {
+            choice: 'single_module_fix',
+            confidence: 0.92,
+            model: SUBQ_FAST_MODEL,
+            inputTokens: 80,
+            outputTokens: 6,
+          };
+        }
+        if (q.role === 'orchestrator') {
+          orchestratorCalls += 1;
+          if (orchestratorCalls === 1) {
+            return {
+              answer:
+                'Posture: single_module_fix. Invariant: triple(n) must return n * 3. Verify via run_tests and run_check.',
+              model: SUBQ_ORCHESTRATOR_MODEL,
+              inputTokens: 150,
+              outputTokens: 25,
+            };
+          }
+          return {
+            answer: JSON.stringify({ verdict: 'accept' }),
+            model: SUBQ_ORCHESTRATOR_MODEL,
+            inputTokens: 160,
+            outputTokens: 12,
+          };
+        }
+        actionTurn += 1;
+        const msgSnapshot = q.messages ? [...q.messages] : [];
+        actionMessagesHistory.push(msgSnapshot);
+        if (JSON.stringify(msgSnapshot).includes('hidden.test.mjs')) sawHiddenDuringLoop = true;
+
+        if (actionTurn === 1) {
+          return {
+            toolCalls: [{ id: 'tc-1', name: 'list_files', arguments: '{}' }],
+            model: DEFAULT_META_ACTION_MODEL,
+            inputTokens: 200,
+            outputTokens: 12,
+          };
+        }
+        if (actionTurn === 2) {
+          return {
+            toolCalls: [{ id: 'tc-2', name: 'read_file', arguments: JSON.stringify({ path: 'calc.mjs' }) }],
+            model: DEFAULT_META_ACTION_MODEL,
+            inputTokens: 260,
+            outputTokens: 16,
+            cachedTokens: 180,
+          };
+        }
+        return {
+          toolCalls: [
+            {
+              id: 'tc-3',
+              name: 'edit_file',
+              arguments: JSON.stringify({
+                path: 'calc.mjs',
+                edits: [{ find: 'return n * 2;', replace: 'return n * 3;' }],
+              }),
+            },
+            { id: 'tc-4', name: 'run_tests', arguments: '{}' },
+            {
+              id: 'tc-5',
+              name: 'run_check',
+              arguments: JSON.stringify({
+                argv: ['node', '-e', "import('./calc.mjs').then(m => { if (m.triple(4) !== 12) process.exit(1); })"],
+              }),
+            },
+            {
+              id: 'tc-6',
+              name: 'done',
+              arguments: JSON.stringify({
+                summary: 'Updated triple to return n * 3.',
+                verified_checks: ['triple(4) === 12'],
+              }),
+            },
+          ],
+          model: DEFAULT_META_ACTION_MODEL,
+          inputTokens: 320,
+          outputTokens: 45,
+          cachedTokens: 240,
+        };
+      }, elapsedNow);
+
+      const adapter = new WeaveAdapter({
+        mode: 'live',
+        planMode,
+        gateway: instrumented.gateway,
+        telemetry: instrumented.telemetry,
+        disclosedModels: [SUBQ_FAST_MODEL, SUBQ_ORCHESTRATOR_MODEL, DEFAULT_META_ACTION_MODEL],
+        elapsedNow,
+      });
+      const result = await adapter.run(openScript);
+      return {
+        ...result,
+        fastDecisionCalls,
+        orchestratorCalls,
+        actionTurn,
+        sawHiddenDuringLoop,
+        actionMessagesHistory,
+      };
+    };
+
+    const withSavant = await runWithPlanMode('savant');
+    assert.equal(withSavant.report.passed, true, JSON.stringify(withSavant.report.steps, null, 2));
+    assert.equal(withSavant.report.plan_mode, 'savant');
+    assert.equal(withSavant.fastDecisionCalls, 1);
+    assert.equal(withSavant.orchestratorCalls, 2);
+    assert.equal(withSavant.actionTurn, 3);
+    assert.equal(withSavant.sawHiddenDuringLoop, false);
+    assert.equal(withSavant.report.summary.weft_valid, true);
+    const withSavantRecords = withSavant.weftJsonl
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as WeftRecord);
+    const capImpls = withSavantRecords
+      .filter((r) => r.kind === 'capability.invoked')
+      .map((r) => r.fields['implementation']);
+    assert.ok(capImpls.includes('action.list_files'));
+    assert.ok(capImpls.includes('action.read_file'));
+    assert.ok(capImpls.includes('action.edit_file'));
+    assert.ok(capImpls.includes('action.done'));
+
+    const withoutSavant = await runWithPlanMode('none');
+    assert.equal(withoutSavant.report.passed, true, JSON.stringify(withoutSavant.report.steps, null, 2));
+    assert.equal(withoutSavant.report.plan_mode, 'none');
+    assert.equal(withoutSavant.fastDecisionCalls, 0);
+    assert.equal(withoutSavant.orchestratorCalls, 0);
+    assert.equal(withoutSavant.actionTurn, 3);
+    assert.equal(withoutSavant.sawHiddenDuringLoop, false);
+
+    assert.deepEqual(
+      withoutSavant.actionMessagesHistory[1]!.slice(0, withoutSavant.actionMessagesHistory[0]!.length),
+      withoutSavant.actionMessagesHistory[0],
+    );
+
+    let capturedPrompt = '';
+    const copilot = new CopilotFusionAdapter({
+      mode: 'live',
+      runner: async (req: CopilotTurnRequest): Promise<CopilotTurnResponse> => {
+        capturedPrompt = req.prompt;
+        assert.equal(existsSync(join(req.cwd, 'projects', 'calc-demo', 'hidden.test.mjs')), false);
+        writeFileSync(
+          join(req.cwd, 'projects', 'calc-demo', 'calc.mjs'),
+          'export function triple(n) {\n  return n * 3;\n}\n',
+          'utf8',
+        );
+        return {
+          exitCode: 0,
+          sessionId: 'open-1',
+          reply: 'Fixed triple in calc.mjs.',
+          rawOutput: '',
+          stderr: '',
+          toolCalls: [{ name: 'bash', args: {}, output: 'ok', success: true }],
+          usage: {
+            requests: 2,
+            inputTokens: 800,
+            outputTokens: 60,
+            cacheReadTokens: 500,
+            reasoningTokens: 0,
+            totalApiDurationMs: 120,
+            premiumRequestCost: 0,
+            models: ['qwen-local/qwen3.8-flash-next-local'],
+          },
+          elapsedMs: 150,
+        };
+      },
+    });
+    const { report: copilotReport } = await copilot.run(openScript);
+    assert.equal(copilotReport.passed, true, JSON.stringify(copilotReport.steps, null, 2));
+    assert.equal(capturedPrompt.includes('calc.mjs'), false);
+    assert.match(capturedPrompt, /Discover the relevant file\(s\)/);
+  } finally {
+    rmSync(dummySrc, { recursive: true, force: true });
+  }
+});
+
+test('multi-trial stats and runCli --runs 2 aggregate independent fixture trials accurately', async () => {
+  const stats = computeMultiTrialStats([100, 200, 300]);
+  assert.equal(stats.mean, 200);
+  assert.equal(stats.median, 200);
+  assert.equal(stats.min, 100);
+  assert.equal(stats.max, 300);
+  assert.ok(stats.stddev > 81 && stats.stddev < 82);
+
+  const outDir = mkdtempSync(join(tmpdir(), 'weave-multi-run-'));
+  const outPath = join(outDir, 'multi.json');
+  try {
+    const result = (await runCli([
+      '--fixture',
+      '--harness',
+      'weave',
+      '--plan-mode',
+      'none',
+      '--runs',
+      '2',
+      '--history',
+      '8',
+      '--out',
+      outPath,
+    ])) as MultiTrialEvalReport;
+    assert.equal(result.schema, 'weave.multi-trial-report@1');
+    assert.equal(result.runs, 2);
+    assert.equal(result.harnesses.length, 1);
+    const summary = result.harnesses[0]!;
+    assert.equal(summary.plan_mode, 'none');
+    assert.equal(summary.trials, 2);
+    assert.equal(summary.trials_all_passed, 2);
+    assert.equal(summary.step_pass_rate, 1);
+    assert.equal(summary.reports.length, 2);
+    assert.equal(existsSync(outPath), true);
+
+    const recomputed = aggregateMultiTrialReports(result.script_id, 2, [summary.reports]);
+    assert.equal(recomputed.harnesses[0]?.steps_passed_total, summary.steps_passed_total);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('run_check allowlist, parseNativeToolCalls, NonProgressTracker guards, and Savant completion gate bounce', async () => {
+  assert.equal(validateCheckArgv(['node', '-e', 'console.log(1)']).ok, true);
+  assert.equal(validateCheckArgv(['pytest', '-q', 'tests/test_a.py']).ok, true);
+  assert.equal(validateCheckArgv(['rm', '-rf', '.']).ok, false);
+  assert.equal(validateCheckArgv(['bash', '-c', 'echo hi']).ok, false);
+  assert.equal(validateCheckArgv([]).ok, false);
+
+  const parsedNative = parseNativeToolCalls([
+    { id: 'c1', name: 'run_check', arguments: JSON.stringify({ argv: ['python3', '-c', 'assert 1 == 1'] }) },
+    { id: 'c2', name: 'edit_file', arguments: '{not-json' },
+  ]);
+  assert.equal(parsedNative[0]?.ok, true);
+  assert.equal(parsedNative[1]?.ok, false);
+
+  const tracker = new NonProgressTracker();
+  assert.equal(tracker.checkBeforeExecute({ tool: 'done' }).allowed, false);
+  tracker.record(1, 'run_tests', {
+    ok: false,
+    finished: false,
+    failureCode: 'tests_failed',
+    ranTests: true,
+    testsPassed: false,
+    output: { exit: 1, output: 'fail' },
+  });
+  const dupGuard = tracker.checkBeforeExecute({ tool: 'run_tests' });
+  assert.equal(dupGuard.allowed, false);
+  if (!dupGuard.allowed) assert.equal(dupGuard.failureCode, 'non_progress_guard');
+
+  tracker.record(2, 'edit_file', {
+    ok: false,
+    finished: false,
+    failureCode: 'edit_mismatch',
+    output: { error: 'no match' },
+  });
+  tracker.record(3, 'edit_file', {
+    ok: false,
+    finished: false,
+    failureCode: 'edit_mismatch',
+    output: { error: 'no match' },
+  });
+  assert.equal(tracker.shouldEscalate().escalate, true);
+
+  const dummySrc = mkdtempSync(join(tmpdir(), 'weave-gate-repo-'));
+  try {
+    writeFileSync(join(dummySrc, 'calc.mjs'), 'export function triple(n) {\n  return n * 2;\n}\n', 'utf8');
+    writeFileSync(
+      join(dummySrc, 'smoke.test.mjs'),
+      "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { triple } from './calc.mjs';\ntest('smoke', () => { assert.equal(typeof triple, 'function'); });\n",
+      'utf8',
+    );
+    const script = validateScript({
+      schema: 'weave.interaction-script@1',
+      id: 'gate-bounce-test',
+      title: 'Savant completion gate bounce test',
+      description: 'Verify Savant bounces unverified completion and accepts once verified.',
+      content_class: 'public',
+      workspace: {
+        context_scale: { history_objectives: 0, doc_extra_lines: 0 },
+        shell_repo: {
+          files: { 'package.json': '{"type":"module"}\n' },
+          test_argv: ['node', '-e', 'console.log("ok")'],
+          lint_argv: ['node', '-e', 'console.log("ok")'],
+          build_argv: ['node', '-e', 'console.log("ok")'],
+        },
+        projects: {
+          'calc-demo': {
+            source_path: dummySrc,
+            stack: 'typescript',
+            include_paths: ['calc.mjs', 'smoke.test.mjs'],
+            test_argv: ['node', '--test', 'smoke.test.mjs'],
+          },
+        },
+      },
+      steps: [
+        {
+          id: 'gate-01',
+          phase: 'open',
+          category: 'coding_shell',
+          project: 'calc-demo',
+          task_type: 'open_ended_bugfix',
+          kind: 'implement_task',
+          discovery_mode: 'open_ended',
+          max_tool_turns: 6,
+          description: 'Fix triple() and verify with run_check.',
+          prompt: 'Fix triple(n) to return n * 3.',
+          hidden_write_files: {
+            'hidden.test.mjs':
+              "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { triple } from './calc.mjs';\ntest('triple', () => { assert.equal(triple(5), 15); });\n",
+          },
+          verify_operation: 'repo.test',
+          hidden_verify_argv: [['node', '--test', 'hidden.test.mjs']],
+          timeout_ms: 15000,
+          expect: { shell_outcome: { outcome: 'succeeded', exit: 0 } },
+        },
+      ],
+    });
+
+    let clock = 100;
+    const elapsedNow = () => {
+      clock += 10;
+      return clock;
+    };
+    let orchTurn = 0;
+    let actionTurn = 0;
+    const instrumented = instrumentGateway(async (q) => {
+      if (q.role === 'fast_decision') {
+        return {
+          choice: 'single_module_fix',
+          confidence: 0.9,
+          model: SUBQ_FAST_MODEL,
+          inputTokens: 50,
+          outputTokens: 5,
+        };
+      }
+      if (q.role === 'orchestrator') {
+        orchTurn += 1;
+        if (orchTurn === 1) {
+          return {
+            answer: 'Invariant: triple(n) === n * 3. Verify with run_check.',
+            model: SUBQ_ORCHESTRATOR_MODEL,
+            inputTokens: 80,
+            outputTokens: 15,
+          };
+        }
+        if (orchTurn === 2) {
+          return {
+            answer: JSON.stringify({
+              verdict: 'needs_verification',
+              gap: 'No run_check verified triple(5) === 15 yet.',
+            }),
+            model: SUBQ_ORCHESTRATOR_MODEL,
+            inputTokens: 100,
+            outputTokens: 20,
+          };
+        }
+        return {
+          answer: JSON.stringify({ verdict: 'accept' }),
+          model: SUBQ_ORCHESTRATOR_MODEL,
+          inputTokens: 110,
+          outputTokens: 10,
+        };
+      }
+      actionTurn += 1;
+      if (actionTurn === 1) {
+        return {
+          toolCalls: [
+            {
+              id: 'b1',
+              name: 'edit_file',
+              arguments: JSON.stringify({
+                path: 'calc.mjs',
+                edits: [{ find: 'return n * 2;', replace: 'return n * 3;' }],
+              }),
+            },
+            { id: 'b2', name: 'run_tests', arguments: '{}' },
+            { id: 'b3', name: 'done', arguments: JSON.stringify({ summary: 'Edited calc.mjs' }) },
+          ],
+          model: DEFAULT_META_ACTION_MODEL,
+          inputTokens: 150,
+          outputTokens: 40,
+        };
+      }
+      return {
+        toolCalls: [
+          {
+            id: 'b4',
+            name: 'run_check',
+            arguments: JSON.stringify({
+              argv: ['node', '-e', "import('./calc.mjs').then(m => { if (m.triple(5) !== 15) process.exit(1); })"],
+            }),
+          },
+          {
+            id: 'b5',
+            name: 'done',
+            arguments: JSON.stringify({ summary: 'Verified triple(5) === 15', verified_checks: ['triple(5) === 15'] }),
+          },
+        ],
+        model: DEFAULT_META_ACTION_MODEL,
+        inputTokens: 220,
+        outputTokens: 35,
+      };
+    }, elapsedNow);
+
+    const adapter = new WeaveAdapter({
+      mode: 'live',
+      planMode: 'savant',
+      gateway: instrumented.gateway,
+      telemetry: instrumented.telemetry,
+      disclosedModels: [SUBQ_FAST_MODEL, SUBQ_ORCHESTRATOR_MODEL, DEFAULT_META_ACTION_MODEL],
+      elapsedNow,
+    });
+    const res = await adapter.run(script);
+    assert.equal(res.report.passed, true, JSON.stringify(res.report.steps, null, 2));
+    assert.equal(actionTurn, 2);
+    assert.equal(orchTurn, 2);
+    assert.equal(res.report.summary.weft_valid, true);
+    const resRecords = res.weftJsonl
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as WeftRecord);
+    const gateFail = resRecords
+      .filter((r): r is Extract<WeftRecord, { kind: 'capability.invoked' }> => r.kind === 'capability.invoked')
+      .find((r) => r.fields.implementation === 'action.completion_gate');
+    assert.ok(gateFail, 'Expected action.completion_gate Weft record when Savant bounced done');
+    assert.equal(gateFail.fields.failure, 'unverified_completion');
   } finally {
     rmSync(dummySrc, { recursive: true, force: true });
   }

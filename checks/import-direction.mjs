@@ -12,16 +12,16 @@ const ALLOWED = {
   gauge: new Set(['weft']),
   agentfabric: new Set(['agentsop']),
   gateway: new Set(),
-  weave: new Set(['agentsop', 'gateway']),
+  loom: new Set(['agentsop', 'gateway']),
   tapestry: new Set(),
   'tapestry-web': new Set(['tapestry']),
-  'loom-binding': new Set(['weave', 'tapestry']),
+  'loom-binding': new Set(['loom', 'tapestry']),
 };
 
 const TEST_EXTRA = {};
 
 const TAPESTRY_TOOLKIT =
-  /^(react|react-dom|react\/jsx-runtime|vite|@radix-ui\/|class-variance-authority|tailwindcss|lucide-react|shadcn|@weave\/weave|@weave\/agentfabric|@weave\/gateway)(?:\/|$)/;
+  /^(react|react-dom|react\/jsx-runtime|vite|@radix-ui\/|class-variance-authority|tailwindcss|lucide-react|shadcn|@weave\/loom|@weave\/agentfabric|@weave\/gateway)(?:\/|$)/;
 
 const FAKE_HOST_ALLOWED = new Set(['agentsop']);
 
@@ -81,7 +81,7 @@ for (const pkg of Object.keys(ALLOWED)) {
   for (const file of walk(pkgDir)) {
     filesChecked += 1;
     const text = readFileSync(file, 'utf8');
-    const isFakeHost = pkg === 'weave' && relative(pkgDir, file).replace(/\\/g, '/') === 'test/fake-host.ts';
+    const isFakeHost = pkg === 'loom' && relative(pkgDir, file).replace(/\\/g, '/') === 'test/fake-host.ts';
     const isTest = relative(pkgDir, file).split(sep)[0] === 'test';
     for (const match of text.matchAll(IMPORT_RE)) {
       const specifier = match[1] ?? match[2];

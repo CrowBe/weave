@@ -167,7 +167,7 @@ Keep package ownership and repository hygiene strict and enforced by static chec
 ### Core runtime and presentation packages (vertical slices)
 
 - **`packages/gateway`:** Replaceable, provider-independent inference gateway serving the named inference roles (`interaction`, `fast_decision`, `orchestrator`, `action`) with deterministic routing, budgets, and privacy filters.
-- **`packages/weave` (Loom):** Single-writer Runtime Committer, Outbox/Inbox, immutable Packets, responsibility engine, baseline attention policy, Orchestrator/Decision/Interaction/Context/Action coordination, and replayable decision ledger.
+- **`packages/loom` (Loom):** Single-writer Runtime Committer, Outbox/Inbox, immutable Packets, responsibility engine, baseline attention policy, Orchestrator/Decision/Interaction/Context/Action coordination, and replayable decision ledger.
 - **`packages/loom-binding`:** Disclosed read projections (chat, objectives, responsibility, deck, provenance) and the idempotent revisioned Outbox write port.
 - **`packages/tapestry` & `packages/tapestry-web`:** Presentation model and web UI (chronological chat, mobile/desktop Attention Deck, objective detail, provenance drill-down, accessibility).
 

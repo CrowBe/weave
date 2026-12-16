@@ -45,11 +45,11 @@ test('no-ambient-entropy is red on Loom source that draws entropy after a // in 
   const { status, findings } = run('no-ambient-entropy', 'red');
   assert.equal(status, 1);
   assert.deepEqual(findings, [
-    'packages/weave/src/url.ts:2: randomUUID',
-    'packages/weave/src/url.ts:3: randomUUID',
-    'packages/weave/src/url.ts:4: Math.random',
-    'packages/weave/src/url.ts:5: getRandomValues',
-    'packages/weave/src/url.ts:6: Math.random',
+    'packages/loom/src/url.ts:2: randomUUID',
+    'packages/loom/src/url.ts:3: randomUUID',
+    'packages/loom/src/url.ts:4: Math.random',
+    'packages/loom/src/url.ts:5: getRandomValues',
+    'packages/loom/src/url.ts:6: Math.random',
   ]);
 });
 
