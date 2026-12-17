@@ -19,12 +19,36 @@ export function start(newKey, schedule) {
   function paint(view) {
     $('#mode').textContent = view.failed
       ? 'Processing stopped · restart to recover'
-      : view.live
-        ? 'SubQ · chat and report metadata sent to SubQ'
-        : '● Offline · local fixtures';
+      : view.models
+        ? '● Online · 4 roles live'
+        : view.live
+          ? '● SubQ · live'
+          : '● Offline · local fixtures';
     if (view.budget && !view.failed) {
       const { remaining, limit } = view.budget;
-      $('#mode').textContent += ' · ' + remaining + ' of ' + limit + ' model calls left';
+      $('#mode').textContent += ' · ' + remaining + '/' + limit + ' Loom calls left';
+    }
+    const modelBar = $('#models');
+    if (modelBar) {
+      if (view.models) {
+        modelBar.hidden = false;
+        const roles = [
+          ['Chat (CF via cf)', view.models.interaction],
+          ['Fast Decision (SubQ)', view.models.fast_decision],
+          ['Orchestrator (SubQ)', view.models.orchestrator],
+          ['Implementation (Meta)', view.models.action],
+        ];
+        modelBar.replaceChildren(
+          ...roles.map(([label, model]) => {
+            const chip = element('span', '');
+            chip.className = 'role-pill';
+            chip.append(element('b', label), ' ', element('code', model));
+            return chip;
+          }),
+        );
+      } else {
+        modelBar.hidden = true;
+      }
     }
     const chat = $('#chat');
     const follow = chat.scrollHeight - chat.clientHeight - chat.scrollTop < 32;
@@ -36,10 +60,11 @@ export function start(newKey, schedule) {
       item.id = 'message-' + line.id;
       item.tabIndex = -1;
       item.className = 'message ' + line.from;
-      const header = element(
-        'small',
-        [line.from === 'user' ? 'You · message ' + line.seq : 'Loom', ...line.reports.map((n) => '#' + n)].join(' · '),
-      );
+      const headerParts =
+        line.from === 'user'
+          ? ['You · message ' + line.seq]
+          : ['Weave', ...(line.role ? [line.role] : []), ...(line.model ? [line.model] : [])];
+      const header = element('small', [...headerParts, ...line.reports.map((n) => '#' + n)].join(' · '));
       if (line.supersededBy || line.correctsReply) {
         const link = element('a', line.supersededBy ? 'Superseded · view correction' : 'View earlier reply');
         link.href = '#message-' + (line.supersededBy ?? line.correctsReply);
@@ -63,13 +88,81 @@ export function start(newKey, schedule) {
     const deck = $('#cards');
     const expanded = new Set([...deck.querySelectorAll('details[open]')].map((d) => d.dataset.card));
     deck.replaceChildren();
-    $('#count').textContent = view.cards.filter(
+    const impls = view.implementations ?? [];
+    const activeLoom = view.cards.filter(
       (c) => (c.canCancel || c.status === 'uncertain_effect' || c.status === 'dispatched') && !c.deferred,
     ).length;
-    if (view.pending) deck.append(element('p', 'Classifying input · saves and archives paused'));
+    const activeImpl = impls.filter(
+      (r) => r.status === 'planning' || r.status === 'implementing' || r.status === 'ready',
+    ).length;
+    $('#count').textContent = activeLoom + activeImpl;
+    if (view.pending) deck.append(element('p', 'Routing message · waiting on model…'));
     for (const seq of view.stalled)
       deck.append(action('Routing stalled · withdraw message ' + seq, { kind: 'withdraw', seq }));
-    if (!view.cards.length) deck.append(element('p', 'Reports and decisions will appear here.'));
+    if (!view.cards.length && !impls.length)
+      deck.append(element('p', 'Inspection reports and sandbox implementation cards will appear here.'));
+    for (const run of [...impls].reverse()) {
+      const card = document.createElement('article');
+      card.className = 'impl-card' + (run.status === 'failed' ? ' blocker' : '');
+      card.append(
+        element(
+          'small',
+          'Impl #' +
+            run.id +
+            ' / ' +
+            run.status +
+            ' · ' +
+            run.responsible_party +
+            ' · step ' +
+            run.steps +
+            '/' +
+            run.maxSteps,
+        ),
+        element('h3', run.prompt),
+        element('small', 'Plan: ' + run.planModel + ' · Action: ' + run.actionModel),
+      );
+      if (run.summary) card.append(element('p', run.summary));
+      if (run.error) card.append(element('p', 'Error: ' + run.error));
+      if (run.plan) {
+        const planBox = document.createElement('details');
+        planBox.dataset.card = 'impl-plan-' + run.id;
+        planBox.open = expanded.has('impl-plan-' + run.id);
+        planBox.append(element('summary', 'Orchestrator plan'), element('pre', run.plan));
+        card.append(planBox);
+      }
+      if (run.diffs?.length) {
+        const diffBox = document.createElement('details');
+        diffBox.dataset.card = 'impl-diff-' + run.id;
+        diffBox.open = expanded.has('impl-diff-' + run.id) || run.status === 'ready';
+        diffBox.append(
+          element(
+            'summary',
+            'Sandbox edits (' + run.diffs.length + ' file' + (run.diffs.length === 1 ? '' : 's') + ')',
+          ),
+        );
+        for (const d of run.diffs) {
+          diffBox.append(element('small', d.path + ' (' + d.beforeLines + ' → ' + d.afterLines + ' lines)'));
+          const pre = element('pre', d.preview);
+          pre.className = 'diff';
+          diffBox.append(pre);
+        }
+        card.append(diffBox);
+      }
+      if (run.checks?.length) {
+        const list = element('ul', '');
+        list.className = 'check-list';
+        for (const chk of run.checks) {
+          list.append(element('li', (chk.ok ? '✓ ' : '✗ ') + chk.command));
+        }
+        card.append(list);
+      }
+      const buttons = document.createElement('div');
+      buttons.className = 'actions';
+      if (run.canCancel) buttons.append(action('Cancel', { kind: 'cancel_impl', id: run.id }));
+      else buttons.append(action('Dismiss', { kind: 'dismiss_impl', id: run.id }));
+      card.append(buttons);
+      deck.append(card);
+    }
     const later = element('details', '');
     later.dataset.card = 'later';
     later.open = expanded.has('later');

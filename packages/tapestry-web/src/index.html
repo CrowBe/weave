@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Weave · Document inspection</title>
+    <title>Weave · Live Workspace</title>
     <link rel="stylesheet" href="/style.css" />
     <script type="module" src="/client.js"></script>
   </head>
@@ -11,27 +11,31 @@
     <header>
       <strong><span aria-hidden="true">✳</span> Weave</strong><span id="mode">Connecting…</span>
     </header>
+    <div id="models" class="models" hidden></div>
     <main>
       <section>
-        <p class="eyebrow">Workspace / 01</p>
-        <h1>Document inspection</h1>
+        <p class="eyebrow">Weave Control Plane · Multi-Model Workspace</p>
+        <h1>Conversation</h1>
         <p class="intro">
-          Inspect Vision, Architecture or Glossary, or compare three package manifests in one repository report.
+          Talk on the left; track live work, diffs, and approval gates on the right. Every message is fast-routed
+          between chat, document/repository inspection, and sandboxed code implementation.
         </p>
         <div id="chat" role="log" aria-label="Conversation"></div>
         <form>
           <div class="prompts">
+            <button type="button">What can you do in this workspace?</button>
             <button type="button">Inspect Vision and Architecture</button>
-            <button type="button">Use Glossary for #2 instead</button>
             <button type="button">Which has the most lines?</button>
             <button type="button">Inspect repository</button>
-            <button type="button">Which packages depend on Weft?</button>
+            <button type="button">
+              Implement: add a short summarizeCard helper in packages/tapestry/src/index.ts and verify with a node check
+            </button>
             <button type="button">Status</button>
           </div>
           <div class="compose">
             <input
               aria-label="Message"
-              placeholder="Ask about a document…"
+              placeholder="Chat, inspect docs/packages, or ask to implement code…"
               maxlength="4000"
               required
               autocomplete="off"
@@ -40,20 +44,24 @@
           <div id="notice" role="status"></div>
         </form>
         <details class="downloads">
-          <summary>Decision records</summary>
-          <p>Download local records without chat text or document contents.</p>
+          <summary>Decision records &amp; Weft traces</summary>
+          <p>Download local Loom decision snapshots and Weft trace JSONL without chat text or document contents.</p>
           <a href="/decisions.json">Decision snapshots (JSON)</a>
           <a href="/decisions.jsonl">Weft trace (JSONL)</a>
         </details>
       </section>
       <aside>
         <h2>Attention Deck <span id="count"></span></h2>
+        <p class="deck-intro">
+          Active inspections and sandboxed implementation runs appear here as revisioned cards. Review evidence or
+          diffs, redirect, save, or cancel.
+        </p>
         <button type="button" id="attention-mode" aria-pressed="false" aria-describedby="quiet-help">
           Quiet mode off
         </button>
         <p id="quiet-help">
-          Quiet mode keeps routine results and questions in the deck. Direct answers and corrections still appear in
-          chat.
+          Quiet mode keeps routine completion notices out of chat and leaves cards in this deck. Direct answers and
+          blockers still appear in chat.
         </p>
         <div id="cards"></div>
       </aside>

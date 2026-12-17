@@ -282,3 +282,63 @@ article.blocker strong {
   outline: 2px solid var(--green);
   outline-offset: -2px;
 }
+
+.models {
+  width: min(1180px, 94%);
+  margin: 0 auto;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.role-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: white;
+  font-size: 12px;
+  color: var(--muted);
+}
+.role-pill b {
+  color: #212922;
+  font-weight: 600;
+}
+.role-pill code {
+  font:
+    11px/1.4 ui-monospace,
+    monospace;
+  color: var(--green);
+}
+.deck-intro {
+  font-size: 13px;
+  color: var(--muted);
+  margin: -10px 0 14px;
+}
+.impl-card {
+  border-left: 4px solid var(--green);
+}
+.impl-card pre {
+  margin: 8px 0 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: #f3f6f1;
+  font:
+    12px/1.45 ui-monospace,
+    monospace;
+  white-space: pre-wrap;
+  overflow-x: auto;
+  color: #212922;
+}
+.check-list {
+  list-style: none;
+  padding: 0;
+  margin: 10px 0 0;
+  font:
+    12px/1.5 ui-monospace,
+    monospace;
+  color: #273d31;
+}

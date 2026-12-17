@@ -12,6 +12,7 @@ import type { WeftPort, WeftRecordShape } from '@weave/loom';
 import { evaluateAttention } from './attention-eval.ts';
 import { weftLines } from './decisions.ts';
 import { fixture, workspace } from './inspection.ts';
+import { DEFAULT_CF_CHAT_MODEL, cloudflareCfGateway, createOnlineWorkspaceGateway } from './live-workspace-gateway.ts';
 import { liveCallLimit, serve } from './workspace.ts';
 
 function tempDir(t: test.TestContext) {
@@ -493,4 +494,130 @@ test('live WeftPort validates emitted records, suppresses SQLite replay, resumes
   const read2 = second.port.read();
   assert.equal(second.loom.stateVersion(), v1);
   assert.deepEqual(read1, read2);
+});
+
+test('cloudflareCfGateway parses cf ai run output and online 4-role workspace routes chat, inspect, and implement lanes', async (t) => {
+  const cfCalls: Array<{ file: string; args: readonly string[] }> = [];
+  const cfGw = cloudflareCfGateway({
+    model: DEFAULT_CF_CHAT_MODEL,
+    exec: async (file, args) => {
+      cfCalls.push({ file, args });
+      return {
+        stdout: JSON.stringify({
+          model: '@cf/meta/llama-3.2-3b-instruct-v2',
+          choices: [{ message: { content: 'Hi from Cloudflare Workers AI!' } }],
+          usage: { prompt_tokens: 12, completion_tokens: 6 },
+        }),
+        stderr: '',
+      };
+    },
+  });
+  const cfDecision = await cfGw({ role: 'interaction', instructions: 'Be helpful.', state: { text: 'Hello' } });
+  assert.equal(cfDecision.answer, 'Hi from Cloudflare Workers AI!');
+  assert.equal(cfDecision.model, '@cf/meta/llama-3.2-3b-instruct-v2');
+  assert.equal(cfCalls[0]?.file, 'cf');
+  assert.equal(cfCalls[0]?.args[0], '--quiet');
+  assert.equal(cfCalls[0]?.args[1], 'ai');
+  assert.equal(cfCalls[0]?.args[2], 'run');
+
+  const routedRoles: string[] = [];
+  const multi = createOnlineWorkspaceGateway({
+    subqApiKey: 'subq-test',
+    metaApiKey: 'meta-test',
+    exec: async () => {
+      routedRoles.push('interaction');
+      return {
+        stdout: JSON.stringify({
+          model: DEFAULT_CF_CHAT_MODEL,
+          choices: [{ message: { content: 'Hello from CF chat.' } }],
+          usage: { prompt_tokens: 5, completion_tokens: 4 },
+        }),
+        stderr: '',
+      };
+    },
+    post: async (url) => {
+      if (url.includes('systemone')) {
+        routedRoles.push('fast_decision');
+        return Response.json({
+          answers: { route: { type: 'choice', choice: 'chat' } },
+          usage: { input_tokens: 4, output_tokens: 1 },
+        });
+      }
+      if (url.includes('api.subq.ai')) {
+        routedRoles.push('orchestrator');
+        return Response.json({
+          choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ answer: 'Planned by Savant.' }) } }],
+          usage: { prompt_tokens: 8, completion_tokens: 4 },
+        });
+      }
+      routedRoles.push('action');
+      return Response.json({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: null,
+              tool_calls: [
+                {
+                  id: 'c1',
+                  type: 'function',
+                  function: { name: 'done', arguments: JSON.stringify({ summary: 'Done.' }) },
+                },
+              ],
+            },
+          },
+        ],
+        usage: { prompt_tokens: 9, completion_tokens: 3 },
+      });
+    },
+  });
+  assert.equal(multi.models.interaction, DEFAULT_CF_CHAT_MODEL);
+  assert.equal(multi.models.fast_decision, 'subq-snap-1.3');
+  assert.equal(multi.models.orchestrator, 'subq-savant-1.4');
+  assert.equal(multi.models.action, 'muse-ember-1.1');
+
+  await multi.gateway({ role: 'interaction', instructions: 'Hi', state: 'hi' });
+  await multi.gateway({ role: 'fast_decision', instructions: 'Pick', options: { chat: 'chat' }, state: {} });
+  await multi.gateway({ role: 'orchestrator', instructions: 'Plan', state: {} });
+  await multi.gateway({
+    role: 'action',
+    instructions: 'Act',
+    state: {},
+    tools: [{ name: 'done', description: 'Done', parameters: { type: 'object', properties: {} } }],
+    messages: [{ role: 'user', content: 'finish' }],
+  });
+  assert.deepEqual(routedRoles, ['interaction', 'fast_decision', 'orchestrator', 'action']);
+
+  const dir = tempDir(t);
+  const server = serve(join(dir, 'online.sqlite'), undefined, 16, {
+    subqApiKey: 'subq-test',
+    metaApiKey: 'meta-test',
+    gateway: multi.gateway,
+    models: multi.models,
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const postRes = await fetch(base + '/outbox', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind: 'chat', key: 'online-1', text: 'What can you do?' }),
+  });
+  assert.equal(postRes.status, 202);
+  let state: {
+    live: boolean;
+    models?: Record<string, string>;
+    chat: Array<{ from: string; text: string; role?: string }>;
+  };
+  for (let i = 0; i < 100; i++) {
+    state = (await (await fetch(base + '/state')).json()) as typeof state;
+    if (state.chat.some((m) => m.from === 'loom' && m.text.includes('Hello from CF chat.'))) break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(state!.live, true);
+  assert.equal(state!.models?.action, 'muse-ember-1.1');
+  assert.ok(state!.chat.some((m) => m.from === 'loom' && m.role === 'interaction'));
 });

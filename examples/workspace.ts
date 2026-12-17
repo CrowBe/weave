@@ -3,15 +3,46 @@ import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import type { Gateway } from '@weave/gateway';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import type { Gateway, TranscriptMessage } from '@weave/gateway';
 import { liveGateway, workspace, fixture } from './inspection.ts';
+import { DEFAULT_CF_CHAT_MODEL, createOnlineWorkspaceGateway, type OnlineModelMap } from './live-workspace-gateway.ts';
+import { DEFAULT_META_ACTION_MODEL } from './eval/meta-gateway.ts';
+import { ImplementationManager, type ImplementationRunView } from './workspace-implement.ts';
 
 const assets = new Map([
   ['/', ['index.html', 'text/html']],
   ['/app.js', ['app.js', 'text/javascript']],
   ['/style.css', ['style.css', 'text/css']],
 ] as const);
+
+export interface OnlineWorkspaceConfig {
+  readonly subqApiKey: string;
+  readonly metaApiKey: string;
+  readonly cfModel?: string;
+  readonly actionModel?: string;
+  readonly gateway?: Gateway;
+  readonly models?: OnlineModelMap;
+  readonly repoRoot?: string;
+}
+
+interface ExtraChatMessage {
+  readonly id: number;
+  readonly from: 'user' | 'loom';
+  readonly text: string;
+  readonly seq: number;
+  readonly reports: number[];
+  readonly role?: string;
+  readonly model?: string;
+  readonly order: number;
+}
+
+const workspaceRoutes = {
+  chat: 'General conversation, greeting, explanation of Weave or the workspace interface, or open chat',
+  inspect:
+    'Inspect Vision, Architecture, Glossary, or Repository docs/manifests, redirect report #N, ask Status, or ask read-only questions about finished reports (line counts, dependencies, changes)',
+  implement: 'Write, edit, add, fix, refactor, or test code or files in the Weave codebase (implementation work)',
+};
 
 export function liveCallLimit(value: string | undefined) {
   if (value === undefined) return 32;
@@ -20,23 +51,236 @@ export function liveCallLimit(value: string | undefined) {
   return Number(value);
 }
 
-export function serve(path: string, key?: string, maxCalls = key ? liveCallLimit(undefined) : undefined) {
+export function serve(
+  path: string,
+  key?: string,
+  maxCalls = key ? liveCallLimit(undefined) : undefined,
+  online?: OnlineWorkspaceConfig,
+) {
   if (key !== undefined && !key.trim()) throw new Error('Missing SubQ key');
   const traceId = randomUUID();
   let activeGateway: Gateway = fixture;
+  let activeModels: OnlineModelMap | undefined;
   const { loom, port } = workspace(path, (question, signal) => activeGateway(question, signal), undefined, {
     traceId,
     ...(maxCalls === undefined ? {} : { maxCalls }),
   });
   const sessionId = port.decisions().trace_id ?? traceId;
-  if (key) activeGateway = liveGateway(key, sessionId);
+  if (online) {
+    if (online.gateway && online.models) {
+      activeGateway = online.gateway;
+      activeModels = online.models;
+    } else {
+      const wired = createOnlineWorkspaceGateway({
+        subqApiKey: online.subqApiKey,
+        metaApiKey: online.metaApiKey,
+        ...(online.cfModel ? { cfModel: online.cfModel } : {}),
+        ...(online.actionModel ? { actionModel: online.actionModel } : {}),
+        sessionId,
+      });
+      activeGateway = wired.gateway;
+      activeModels = wired.models;
+    }
+  } else if (key) {
+    activeGateway = liveGateway(key, sessionId);
+  }
+
   let failed = false;
+  let onlineOrder = 1;
+  let onlineMessageId = 100_000;
+  let onlinePending = 0;
+  const handledKeys = new Set<string>();
+  const extraChat: ExtraChatMessage[] = [];
+  const loomMessageOrder = new Map<number, number>();
+  const repoRoot = online?.repoRoot ?? fileURLToPath(new URL('../', import.meta.url));
+  const implManager = activeModels
+    ? new ImplementationManager({
+        repoRoot,
+        gateway: activeGateway,
+        planModel: activeModels.orchestrator,
+        actionModel: activeModels.action,
+        onComplete(run: ImplementationRunView) {
+          const text =
+            run.status === 'ready'
+              ? `Implementation #${run.id} ready in sandbox (${run.editedFiles.length} file${run.editedFiles.length === 1 ? '' : 's'} edited, ${run.checks.length} check${run.checks.length === 1 ? '' : 's'} run).\n${run.summary ?? ''}`.trim()
+              : `Implementation #${run.id} ${run.status}: ${run.error ?? run.summary ?? 'Stopped.'}`;
+          extraChat.push({
+            id: ++onlineMessageId,
+            from: 'loom',
+            text,
+            seq: 0,
+            reports: [],
+            role: 'action',
+            model: run.actionModel,
+            order: ++onlineOrder,
+          });
+        },
+      })
+    : undefined;
+
   function wake() {
     void loom.run().catch(() => {
       failed = true;
       console.error('Workspace processing stopped. Restart to recover.');
     });
   }
+
+  function buildStatePayload() {
+    const base = port.read();
+    for (const msg of base.chat) {
+      if (!loomMessageOrder.has(msg.id)) {
+        loomMessageOrder.set(msg.id, ++onlineOrder);
+      }
+    }
+    const mergedChat = [
+      ...base.chat.map((msg) => ({
+        ...msg,
+        ...(activeModels && msg.from === 'loom' ? { role: 'orchestrator', model: activeModels.orchestrator } : {}),
+        _order: loomMessageOrder.get(msg.id) ?? 0,
+      })),
+      ...extraChat.map((msg) => ({
+        id: msg.id,
+        from: msg.from,
+        text: msg.text,
+        seq: msg.seq,
+        reports: msg.reports,
+        ...(msg.role ? { role: msg.role } : {}),
+        ...(msg.model ? { model: msg.model } : {}),
+        _order: msg.order,
+      })),
+    ]
+      .sort((a, b) => a._order - b._order)
+      .map(({ _order: _unused, ...rest }) => rest);
+
+    return {
+      ...base,
+      chat: mergedChat,
+      pending: base.pending + onlinePending,
+      failed,
+      live: !!key || !!online,
+      ...(activeModels ? { models: activeModels } : {}),
+      ...(implManager ? { implementations: implManager.list() } : {}),
+    };
+  }
+
+  async function routeOnlineChat(keyId: string, text: string) {
+    onlinePending++;
+    try {
+      const current = port.read();
+      const summaryState = {
+        text,
+        existingReports: current.cards.map((c) => ({ id: c.id, source: c.source, status: c.status })),
+        activeImplementations: implManager?.list().map((r) => ({ id: r.id, status: r.status, prompt: r.prompt })) ?? [],
+      };
+      let lane: 'chat' | 'inspect' | 'implement' = 'chat';
+      let routedBy = activeModels?.fast_decision ?? 'fast_decision';
+      try {
+        const decision = await activeGateway({
+          role: 'fast_decision',
+          options: workspaceRoutes,
+          instructions:
+            'Classify this user workspace message into chat, inspect, or implement. Choose inspect only for Vision/Architecture/Glossary/Repository inspection, #N report redirects, Status, or questions about existing reports. Choose implement for code writing, editing, fixing, refactoring, or running tests/checks. Otherwise choose chat.',
+          state: summaryState,
+        });
+        if (decision.choice === 'inspect' || decision.choice === 'implement' || decision.choice === 'chat') {
+          lane = decision.choice;
+          routedBy = decision.model;
+        }
+      } catch {
+        try {
+          const fallback = await activeGateway({
+            role: 'orchestrator',
+            options: workspaceRoutes,
+            instructions:
+              'Classify this user workspace message into chat, inspect, or implement. Choose inspect only for Vision/Architecture/Glossary/Repository inspection, #N report redirects, Status, or questions about existing reports. Choose implement for code writing, editing, fixing, refactoring, or running tests/checks. Otherwise choose chat.',
+            state: summaryState,
+          });
+          if (fallback.choice === 'inspect' || fallback.choice === 'implement' || fallback.choice === 'chat') {
+            lane = fallback.choice;
+            routedBy = fallback.model;
+          }
+        } catch {
+          if (/\b(inspect|vision|architecture|glossary|repository|status)\b|#\d+/i.test(text)) lane = 'inspect';
+          else if (/\b(implement|code|edit|fix|refactor|create|write|build|helper|function|test)\b/i.test(text))
+            lane = 'implement';
+          else lane = 'chat';
+        }
+      }
+
+      if (lane === 'inspect') {
+        port.write({ kind: 'chat', key: keyId, text });
+        wake();
+        return;
+      }
+
+      const seq = extraChat.length + 1;
+      extraChat.push({
+        id: ++onlineMessageId,
+        from: 'user',
+        text,
+        seq,
+        reports: [],
+        order: ++onlineOrder,
+      });
+
+      if (lane === 'implement' && implManager) {
+        const run = implManager.start(text);
+        extraChat.push({
+          id: ++onlineMessageId,
+          from: 'loom',
+          text: `Started sandbox Implementation #${run.id} (routed by ${routedBy}). Planning with ${run.planModel}, then implementing with ${run.actionModel}. Track live progress and diffs in the Attention Deck.`,
+          seq,
+          reports: [],
+          role: 'fast_decision',
+          model: routedBy,
+          order: ++onlineOrder,
+        });
+        return;
+      }
+
+      const recentHistory: TranscriptMessage[] = extraChat
+        .slice(-8)
+        .map((m) => ({ role: m.from === 'user' ? 'user' : 'assistant', content: m.text }));
+      try {
+        const reply = await activeGateway({
+          role: 'interaction',
+          instructions: [
+            'You are Weave Interaction, the concise, friendly conversational front-end for the Weave multi-model workspace.',
+            'Explain clearly and briefly (2-4 sentences). Never invent completed actions or file edits.',
+            `Active models: Chat=${activeModels?.interaction}, Fast Decision=${activeModels?.fast_decision}, Orchestrator=${activeModels?.orchestrator}, Implementation=${activeModels?.action}.`,
+            'Workspace layout: Left pane is Conversation; right pane is the Attention Deck showing revisioned Document Inspection cards (Vision, Architecture, Glossary, Repository) and sandboxed Implementation cards (diffs, checks, cancel).',
+            `Current inspection cards: ${current.cards.length}. Current implementation cards: ${implManager?.list().length ?? 0}.`,
+          ].join(' '),
+          state: summaryState,
+          messages: recentHistory,
+        });
+        extraChat.push({
+          id: ++onlineMessageId,
+          from: 'loom',
+          text: reply.answer?.trim() || 'Ready when you are.',
+          seq,
+          reports: [],
+          role: 'interaction',
+          model: reply.model,
+          order: ++onlineOrder,
+        });
+      } catch (error) {
+        extraChat.push({
+          id: ++onlineMessageId,
+          from: 'loom',
+          text: `Chat model (${activeModels?.interaction ?? 'interaction'}) unavailable: ${error instanceof Error ? error.message : String(error)}`,
+          seq,
+          reports: [],
+          role: 'interaction',
+          model: activeModels?.interaction ?? 'interaction',
+          order: ++onlineOrder,
+        });
+      }
+    } finally {
+      onlinePending = Math.max(0, onlinePending - 1);
+    }
+  }
+
   const server = createServer(async (req, res) => {
     const host = '127.0.0.1:' + req.socket.localPort;
     const send = (code: number, data: unknown) => {
@@ -99,7 +343,7 @@ export function serve(path: string, key?: string, maxCalls = key ? liveCallLimit
               : {}),
           });
         }
-        if (req.url === '/state') return send(200, { ...port.read(), failed, live: !!key });
+        if (req.url === '/state') return send(200, buildStatePayload());
       }
       if (req.url !== '/outbox' || req.method !== 'POST') return send(404, {});
       if (failed) return send(503, {});
@@ -111,7 +355,34 @@ export function serve(path: string, key?: string, maxCalls = key ? liveCallLimit
         if (size > 16384) return send(413, {});
         chunks.push(chunk);
       }
-      const receipt = port.write(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      const command = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+      if (implManager && command && typeof command === 'object') {
+        if (command.kind === 'cancel_impl' && typeof command.id === 'number') {
+          const accepted = implManager.cancel(command.id);
+          return send(accepted ? 202 : 409, { accepted, reason: accepted ? undefined : 'Not cancellable' });
+        }
+        if (command.kind === 'dismiss_impl' && typeof command.id === 'number') {
+          const accepted = implManager.dismiss(command.id);
+          return send(accepted ? 202 : 409, { accepted, reason: accepted ? undefined : 'Not found' });
+        }
+      }
+      if (
+        online &&
+        command &&
+        typeof command === 'object' &&
+        command.kind === 'chat' &&
+        typeof command.key === 'string' &&
+        typeof command.text === 'string'
+      ) {
+        const trimmed = command.text.trim();
+        if (!command.key.trim() || !trimmed || trimmed.length > 4000) return send(400, {});
+        if (handledKeys.has(command.key)) return send(202, { accepted: true, duplicate: true });
+        handledKeys.add(command.key);
+        send(202, { accepted: true });
+        void routeOnlineChat(command.key, trimmed);
+        return;
+      }
+      const receipt = port.write(command as Parameters<typeof port.write>[0]);
       send(receipt.accepted ? 202 : 409, receipt);
       wake();
     } catch (error) {
@@ -124,22 +395,42 @@ export function serve(path: string, key?: string, maxCalls = key ? liveCallLimit
       send(500, {});
     }
   });
-  server.on('close', () => loom.close());
+  server.on('close', () => {
+    implManager?.close();
+    loom.close();
+  });
   server.on('listening', wake);
   return server;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const live = process.argv.includes('--live');
-  const key = live ? process.env['SUBQ_API_KEY'] : undefined;
-  if (live && !key) throw new Error('Set SUBQ_API_KEY to enable live requests');
+  const subqKey = live ? process.env['SUBQ_API_KEY'] : undefined;
+  const metaKey = live ? process.env['META_API_KEY'] : undefined;
+  const cfModel = process.env['WEAVE_CF_MODEL'] || DEFAULT_CF_CHAT_MODEL;
+  const actionModel = process.env['WEAVE_ACTION_MODEL'] || DEFAULT_META_ACTION_MODEL;
+  if (live && !subqKey) throw new Error('Set SUBQ_API_KEY to enable live requests');
   mkdirSync('.local', { recursive: true, mode: 0o700 });
+  const maxCalls = live
+    ? process.env['WEAVE_MAX_CALLS'] !== undefined
+      ? liveCallLimit(process.env['WEAVE_MAX_CALLS'])
+      : 128
+    : undefined;
+  const onlineConfig: OnlineWorkspaceConfig | undefined =
+    live && subqKey && metaKey ? { subqApiKey: subqKey, metaApiKey: metaKey, cfModel, actionModel } : undefined;
   const server = serve(
-    live ? '.local/subq.sqlite' : '.local/inspection.sqlite',
-    key,
-    live ? liveCallLimit(process.env['WEAVE_MAX_CALLS']) : undefined,
+    live ? '.local/live.sqlite' : '.local/inspection.sqlite',
+    onlineConfig ? undefined : subqKey,
+    maxCalls,
+    onlineConfig,
   );
-  server.listen(5187, '127.0.0.1', () =>
-    console.log('Weave · ' + (live ? 'SubQ' : 'offline') + ' · http://127.0.0.1:5187'),
-  );
+  server.listen(5187, '127.0.0.1', () => {
+    if (onlineConfig) {
+      console.log(
+        `Weave · online (chat=${cfModel} via cf, fast=subq-snap-1.3, orch=subq-savant-1.4, action=${actionModel}) · http://127.0.0.1:5187`,
+      );
+    } else {
+      console.log('Weave · ' + (live ? 'SubQ' : 'offline') + ' · http://127.0.0.1:5187');
+    }
+  });
 }
