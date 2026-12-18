@@ -11,7 +11,7 @@
     "check": "node --test scripts/verify-cached.test.mjs && node checks/import-direction.mjs && node checks/gauge-attribution-contract.mjs && node checks/no-ambient-clock.mjs && node checks/no-ambient-entropy.mjs && node checks/no-ambient-env.mjs && node checks/no-swallowed-failures.mjs && node checks/no-code-comments.mjs && node checks/root-docs-only.mjs",
     "typecheck:examples": "tsc -p tsconfig.examples.json",
     "test:checks": "node --test \"checks/test/*.test.mjs\"",
-    "test:examples": "npm run build && node --experimental-strip-types --test examples/chatgpt-local.test.ts examples/cli-generations.test.ts examples/workspace.test.ts examples/eval/eval.test.ts examples/eval/code-mode-eval.test.ts",
+    "test:examples": "npm run build && node --experimental-strip-types --test examples/chatgpt-local.test.ts examples/cli-generations.test.ts examples/workspace.test.ts examples/eval/eval.test.ts examples/eval/code-mode-eval.test.ts examples/eval/harbor.test.ts examples/eval/tau2.test.ts",
     "verify": "npm run fmt:check && npm run check && npm run test:checks && npm test && npm run typecheck:examples && npm run test:examples",
     "example:chatgpt-signin": "npm run build && node --experimental-strip-types examples/chatgpt-signin.ts",
     "example:chatgpt-probe": "npm run build && node --experimental-strip-types examples/chatgpt-probe.ts",

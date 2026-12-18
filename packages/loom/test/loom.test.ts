@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { createGrantAuthority, type Grant, type InvocationHandle } from '@weave/agentsop';
-import type { Decision, Gateway } from '@weave/gateway';
+import { chatCompletions, type Decision, type Gateway, type PrefixContext } from '@weave/gateway';
 import { Loom, nextMove, objectiveStatus, type Ports, type WeftRecordShape } from '../src/index.js';
 
 type InvocationResult = Awaited<InvocationHandle['result']>;
@@ -469,7 +472,14 @@ test('read authority cannot substitute a write effect and grant faults stay bran
 });
 
 test('prefix-first project key order and fastContextBytes compaction prioritize active reports while orchestrator sees all', async (t) => {
-  const seen: { role: string; serialized: string; total: number; omitted?: number | undefined; ids: number[] }[] = [];
+  const seen: {
+    role: string;
+    serialized: string;
+    total: number;
+    omitted?: number | undefined;
+    ids: number[];
+    prefix?: PrefixContext | undefined;
+  }[] = [];
   const loom = runtime({
     fastContextBytes: 520,
     gateway: async (q) => {
@@ -481,6 +491,7 @@ test('prefix-first project key order and fastContextBytes compaction prioritize 
         total: state.total,
         omitted: state.omitted,
         ids: state.objectives.map((o) => o.id),
+        prefix: q.prefix,
       });
       return auto(q);
     },
@@ -502,7 +513,7 @@ test('prefix-first project key order and fastContextBytes compaction prioritize 
 
   const fastCall = seen.find((s) => s.role === 'fast_decision' && s.total === 5)!;
   const orchCall = seen.find((s) => s.role === 'orchestrator' && s.total === 5)!;
-  assert.ok(fastCall.serialized.startsWith('{"total":'));
+  assert.ok(fastCall.serialized.startsWith('{"objectives":'));
   assert.ok(fastCall.serialized.includes('"text":"Which has the most lines?"}'));
   assert.ok((fastCall.omitted ?? 0) > 0);
   assert.equal(fastCall.ids.length + fastCall.omitted!, 5);
@@ -514,6 +525,8 @@ test('prefix-first project key order and fastContextBytes compaction prioritize 
   assert.ok(fastCall.ids.includes(5));
   assert.equal(orchCall.ids.length, 5);
   assert.equal(orchCall.omitted, undefined);
+  assert.equal(fastCall.prefix?.blocks.length, 1);
+  assert.ok((orchCall.prefix?.blocks.length ?? 0) > 1);
 });
 
 test('low-confidence fast_decision marks result unaccepted and escalates attempt 2 to orchestrator', async (t) => {
@@ -647,4 +660,437 @@ test('elapsedNow measures decision elapsed_ms and Weft latency_ms while keeping 
   const attempt = records.find((r) => r.kind === 'inference.attempt');
   assert.ok(attempt);
   assert.equal(attempt.fields.latency_ms, 47);
+});
+
+test('checkpoint and append-only delta projection preserves byte-identical wire prefixes across roles, turns, compaction, and replay', async (t) => {
+  const wire: { role: string; system: string; user: string; blocksPrefix: string }[] = [];
+  const gateway = chatCompletions({
+    url: 'http://127.0.0.1:8080/v1/chat/completions',
+    key: '',
+    model: 'local-shared',
+    cachePrompt: true,
+    post: async (_url, init) => {
+      const body = JSON.parse(String(init.body)) as {
+        messages: { role: string; content: string }[];
+        response_format: { json_schema: { name: string } };
+      };
+      const user = body.messages[1]!.content;
+      const lastNewline = user.lastIndexOf('\n');
+      const directive = JSON.parse(user.slice(lastNewline + 1)) as {
+        role: string;
+        request: { text: string };
+      };
+      wire.push({
+        role: directive.role,
+        system: body.messages[0]!.content,
+        user,
+        blocksPrefix: user.slice(0, lastNewline + 1),
+      });
+      if (body.response_format.json_schema.name === 'answer') {
+        return Response.json({
+          choices: [{ finish_reason: 'stop', message: { content: '{"answer":"Grounded comparison."}' } }],
+          usage: { prompt_tokens: 50, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 45 } },
+        });
+      }
+      const text = directive.request.text;
+      const choice = /most|fewest|which/i.test(text) ? 'read_inference' : text.includes('#') ? 'redirect' : 'inspect';
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ choice }) } }],
+        usage: { prompt_tokens: 40, completion_tokens: 3, prompt_tokens_details: { cached_tokens: 35 } },
+      });
+    },
+    deadline: () => new AbortController().signal,
+  });
+
+  const loom = runtime({ gateway });
+  t.after(() => loom.close());
+
+  loom.submit({ kind: 'chat', key: '1', text: 'Inspect Vision' });
+  await loom.run();
+  loom.submit({ kind: 'chat', key: '2', text: 'Inspect Architecture' });
+  await loom.run();
+  loom.submit({ kind: 'chat', key: '3', text: 'Which has the most lines?' });
+  await loom.run();
+  loom.submit({ kind: 'chat', key: '4', text: 'Use Glossary for #1 instead' });
+  await loom.run();
+  loom.submit({ kind: 'chat', key: '5', text: 'Which has the fewest lines?' });
+  await loom.run();
+
+  assert.equal(wire.length, 7);
+  for (const call of wire) assert.equal(call.system, wire[0]!.system);
+
+  const routeQ1 = wire[2]!;
+  const orchQ1 = wire[3]!;
+  assert.equal(routeQ1.role, 'fast_decision');
+  assert.equal(orchQ1.role, 'orchestrator');
+  assert.equal(routeQ1.blocksPrefix, orchQ1.blocksPrefix);
+
+  const redirectRoute = wire[4]!;
+  assert.equal(redirectRoute.blocksPrefix, orchQ1.blocksPrefix);
+
+  const routeQ2 = wire[5]!;
+  const orchQ2 = wire[6]!;
+  assert.ok(routeQ2.blocksPrefix.startsWith(orchQ1.blocksPrefix));
+  assert.ok(routeQ2.blocksPrefix.length > orchQ1.blocksPrefix.length);
+  assert.equal(routeQ2.blocksPrefix, orchQ2.blocksPrefix);
+
+  const queuedLeakCheck = runtime({
+    gateway: async (q) => {
+      const blocks = q.prefix!.blocks.map(
+        (b) => JSON.parse(b) as { kind: string; objective?: Record<string, unknown> },
+      );
+      for (const b of blocks) {
+        if (b.kind === 'objective_delta' && b.objective?.status === 'queued') {
+          assert.equal('lines' in b.objective, false);
+          assert.equal('digest' in b.objective, false);
+        }
+      }
+      return auto(q);
+    },
+  });
+  t.after(() => queuedLeakCheck.close());
+  queuedLeakCheck.submit({ kind: 'chat', key: 'a', text: 'Inspect Vision' });
+  await queuedLeakCheck.run(false);
+  queuedLeakCheck.submit({ kind: 'chat', key: 'b', text: 'Inspect Architecture' });
+  await queuedLeakCheck.run();
+
+  assert.throws(() => runtime({ prefixCompaction: { maxDeltas: 0 } }), /prefixCompaction\.maxDeltas/);
+
+  const dir = mkdtempSync(join(tmpdir(), 'loom-prefix-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'state.sqlite');
+  let tick = 0;
+  const beforeReplay: string[][] = [];
+  const afterReplay: string[][] = [];
+  const makeDiskLoom = (capture: string[][]) =>
+    new Loom(dbPath, {
+      authority: createGrantAuthority(),
+      reads: { Vision: 'src:v', Architecture: 'src:a', Glossary: 'src:g' },
+      prefixCompaction: { maxDeltas: 2 },
+      gateway: async (q) => {
+        capture.push([...q.prefix!.blocks]);
+        return auto(q);
+      },
+      now: () => ++tick,
+      deadline: () => new AbortController().signal,
+      host: {
+        invoke(_grant, _op, inputs) {
+          const source = (inputs as { source: string }).source;
+          return makeHandle('a', Promise.resolve(ok(source, 10)));
+        },
+      },
+    });
+
+  const first = makeDiskLoom(beforeReplay);
+  first.submit({ kind: 'chat', key: '1', text: 'Inspect Vision' });
+  await first.run();
+  first.submit({ kind: 'chat', key: '2', text: 'Inspect Architecture' });
+  await first.run();
+  first.submit({ kind: 'chat', key: '3', text: 'Inspect Glossary' });
+  await first.run();
+  first.submit({ kind: 'chat', key: '4', text: 'Which has the most lines?' });
+  await first.run();
+  first.close();
+
+  const lastCheckpoint = JSON.parse(beforeReplay.at(-1)![0]!) as {
+    kind: string;
+    version: number;
+    objectives: unknown[];
+  };
+  assert.equal(lastCheckpoint.kind, 'workspace_checkpoint');
+  assert.ok(lastCheckpoint.version > 0);
+  assert.ok(beforeReplay.at(-1)!.length <= 3);
+
+  const reopened = makeDiskLoom(afterReplay);
+  t.after(() => reopened.close());
+  reopened.submit({ kind: 'chat', key: '5', text: 'Which has the fewest lines?' });
+  await reopened.run();
+  assert.deepEqual(afterReplay[0], beforeReplay.at(-1));
+  assert.deepEqual(afterReplay[1], beforeReplay.at(-1));
+});
+
+test('lazy delta sync omits intermediate reading/queued deltas and collapses multi-step bursts', async (t) => {
+  const manifestBodies: Record<string, string> = {
+    'src:f': '{"name":"@weave/agentfabric","dependencies":{"@weave/agentsop":"*"}}',
+    'src:w': '{"name":"@weave/weft"}',
+    'src:u': '{"name":"@weave/gauge","dependencies":{"@weave/weft":"*"}}',
+  };
+  const captured: string[][] = [];
+  const loom = runtime({
+    manifestText: (ref) => manifestBodies[ref],
+    gateway: async (q) => {
+      captured.push([...q.prefix!.blocks]);
+      return auto(q);
+    },
+    host: {
+      invoke(_grant, _op, inputs) {
+        const source = (inputs as { source: string }).source;
+        const body = manifestBodies[source];
+        if (body !== undefined) {
+          const digest = createHash('sha256').update(body).digest('hex').slice(0, 16);
+          return makeHandle(
+            source,
+            Promise.resolve({ outcome: 'succeeded', output: { source, line_count: body.split('\n').length, digest } }),
+          );
+        }
+        return makeHandle(source, Promise.resolve(ok(source, 10)));
+      },
+    },
+  });
+  t.after(() => loom.close());
+
+  loom.submit({ kind: 'chat', key: '1', text: 'Inspect Vision, Architecture, and Repository' });
+  await loom.run();
+  loom.submit({ kind: 'chat', key: '2', text: 'Which has the most lines?' });
+  await loom.run();
+
+  const firstQueryBlocks = captured[1]!;
+  assert.deepEqual(captured[2], firstQueryBlocks);
+  const firstDeltas = firstQueryBlocks
+    .slice(1)
+    .map((b) => JSON.parse(b) as { kind: string; objective: { id: number; status: string } });
+  assert.equal(firstDeltas.length, 3);
+  assert.deepEqual(
+    firstDeltas.map((d) => [d.objective.id, d.objective.status]),
+    [
+      [1, 'ready'],
+      [2, 'ready'],
+      [3, 'ready'],
+    ],
+  );
+  for (const call of captured) {
+    for (const block of call.slice(1)) {
+      const parsed = JSON.parse(block) as { objective?: { status: string } };
+      assert.notEqual(parsed.objective?.status, 'reading');
+      assert.notEqual(parsed.objective?.status, 'queued');
+    }
+  }
+
+  const o1Before = loom.snapshot().objectives[0]!;
+  assert.equal(
+    loom.submit({ kind: 'refresh', key: 'r1', id: o1Before.id, rev: o1Before.rev, watermark: o1Before.watermark })
+      .accepted,
+    true,
+  );
+  await loom.run();
+  const o1Mid = loom.snapshot().objectives[0]!;
+  const o2Before = loom.snapshot().objectives[1]!;
+  assert.equal(
+    loom.submit({
+      kind: 'redirect',
+      key: 'rd1',
+      source: 'Glossary',
+      id: o1Mid.id,
+      rev: o1Mid.rev,
+      watermark: o1Mid.watermark,
+    }).accepted,
+    true,
+  );
+  assert.equal(
+    loom.submit({
+      kind: 'redirect',
+      key: 'rd2',
+      source: 'Vision',
+      id: o2Before.id,
+      rev: o2Before.rev,
+      watermark: o2Before.watermark,
+    }).accepted,
+    true,
+  );
+  await loom.run();
+
+  const countBeforeBurstQuery = captured.length;
+  loom.submit({ kind: 'chat', key: '3', text: 'Which has the fewest lines?' });
+  await loom.run();
+
+  const afterBurstBlocks = captured[countBeforeBurstQuery]!;
+  assert.deepEqual(captured[countBeforeBurstQuery + 1], afterBurstBlocks);
+  const netNewDeltas = afterBurstBlocks
+    .slice(firstQueryBlocks.length)
+    .map((b) => JSON.parse(b) as { kind: string; objective: { id: number; source: string; status: string } });
+  assert.equal(netNewDeltas.length, 2);
+  assert.deepEqual(
+    netNewDeltas.map((d) => [d.objective.id, d.objective.source, d.objective.status]),
+    [
+      [1, 'Glossary', 'ready'],
+      [2, 'Vision', 'ready'],
+    ],
+  );
+  for (const block of afterBurstBlocks.slice(1)) {
+    const parsed = JSON.parse(block) as { objective: { status: string } };
+    assert.equal(parsed.objective.status, 'ready');
+  }
+});
+
+test('immutable-first checkpoint compaction maximizes byte-level LCP across compactions and SQLite replay', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-immutable-lcp-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'state.sqlite');
+  const manifestBodies: Record<string, string> = {
+    'src:f': '{"name":"@weave/agentfabric","dependencies":{"@weave/agentsop":"*"}}',
+    'src:w': '{"name":"@weave/weft"}',
+    'src:u': '{"name":"@weave/gauge","dependencies":{"@weave/weft":"*"}}',
+  };
+  let tick = 0;
+  const beforeReplay: string[][] = [];
+  const afterReplay: string[][] = [];
+  const makeDiskLoom = (capture: string[][]) =>
+    new Loom(dbPath, {
+      authority: createGrantAuthority(),
+      reads: {
+        Vision: 'src:v',
+        Architecture: 'src:a',
+        Glossary: 'src:g',
+        Fabric: 'src:f',
+        Weft: 'src:w',
+        Gauge: 'src:u',
+      },
+      manifestText: (ref) => manifestBodies[ref],
+      prefixCompaction: { maxDeltas: 2, maxBytes: 250 },
+      gateway: async (q) => {
+        capture.push([...q.prefix!.blocks]);
+        return auto(q);
+      },
+      now: () => ++tick,
+      deadline: () => new AbortController().signal,
+      host: {
+        invoke(_grant, _op, inputs) {
+          const source = (inputs as { source: string }).source;
+          const body = manifestBodies[source];
+          if (body !== undefined) {
+            const digest = createHash('sha256').update(body).digest('hex').slice(0, 16);
+            return makeHandle(
+              source,
+              Promise.resolve({
+                outcome: 'succeeded',
+                output: { source, line_count: body.split('\n').length, digest },
+              }),
+            );
+          }
+          return makeHandle(source, Promise.resolve(ok(source, 10)));
+        },
+      },
+    });
+
+  const lcpBytes = (a: string, b: string) => {
+    const bufA = Buffer.from(a);
+    const bufB = Buffer.from(b);
+    const limit = Math.min(bufA.length, bufB.length);
+    let i = 0;
+    while (i < limit && bufA[i] === bufB[i]) i++;
+    return i;
+  };
+
+  const first = makeDiskLoom(beforeReplay);
+  first.submit({ kind: 'chat', key: 'init-1', text: 'Inspect Vision' });
+  await first.run();
+  for (let batch = 0; batch < 5; batch++) {
+    first.submit({
+      kind: 'chat',
+      key: 'batch-' + batch,
+      text: 'Inspect Vision, Architecture, Glossary, and Repository',
+    });
+    await first.run();
+  }
+  for (let i = 1; i <= 20; i++) {
+    const o = first.snapshot().objectives[i]!;
+    assert.equal(
+      first.submit({ kind: 'save', key: 'save-' + o.id, id: o.id, rev: o.rev, watermark: o.watermark }).accepted,
+      true,
+    );
+  }
+
+  first.submit({ kind: 'chat', key: 'q-1', text: 'Which has the most lines?' });
+  await first.run();
+  const cp1Index = beforeReplay.length - 1;
+  const cp1 = beforeReplay[cp1Index]![0]!;
+  const cp1Parsed = JSON.parse(cp1) as { kind: string; objectives: { id: number; status: string }[]; version: number };
+  assert.equal(cp1Parsed.kind, 'workspace_checkpoint');
+  assert.equal(cp1Parsed.objectives.length, 21);
+  assert.equal(cp1Parsed.objectives.at(-1)!.id, 1);
+  assert.equal(cp1Parsed.objectives.at(-1)!.status, 'ready');
+  assert.ok(cp1.indexOf('"objectives"') < cp1.indexOf('"version"'));
+
+  const o1 = first.snapshot().objectives[0]!;
+  assert.equal(
+    first.submit({
+      kind: 'redirect',
+      key: 'redir-1',
+      source: 'Glossary',
+      id: o1.id,
+      rev: o1.rev,
+      watermark: o1.watermark,
+    }).accepted,
+    true,
+  );
+  await first.run();
+  first.submit({ kind: 'chat', key: 'add-22', text: 'Inspect Architecture' });
+  await first.run();
+  const o22 = first.snapshot().objectives[21]!;
+  assert.equal(
+    first.submit({ kind: 'save', key: 'save-22', id: o22.id, rev: o22.rev, watermark: o22.watermark }).accepted,
+    true,
+  );
+  first.submit({ kind: 'chat', key: 'q-2', text: 'Which has the fewest lines?' });
+  await first.run();
+  const cp2Index = beforeReplay.length - 2;
+  const cp2 = beforeReplay[cp2Index]![0]!;
+  assert.equal(beforeReplay[cp2Index + 1]![0], cp2);
+  assert.notEqual(cp2, cp1);
+  for (let i = cp1Index + 1; i < cp2Index; i++) assert.equal(beforeReplay[i]![0], cp1);
+  const cp2Parsed = JSON.parse(cp2) as { kind: string; objectives: { id: number; status: string }[]; version: number };
+  assert.equal(cp2Parsed.objectives.length, 22);
+  assert.equal(cp2Parsed.objectives[20]!.id, 22);
+  assert.equal(cp2Parsed.objectives[20]!.status, 'saved');
+  assert.equal(cp2Parsed.objectives[21]!.id, 1);
+  assert.equal(cp2Parsed.objectives[21]!.status, 'ready');
+  assert.ok(cp2.indexOf('"objectives"') < cp2.indexOf('"version"'));
+  const lcp12 = lcpBytes(cp1, cp2);
+  assert.ok(lcp12 / Buffer.byteLength(cp1) > 0.95);
+
+  const o1Saved = first.snapshot().objectives[0]!;
+  assert.equal(
+    first.submit({
+      kind: 'save',
+      key: 'save-1',
+      id: o1Saved.id,
+      rev: o1Saved.rev,
+      watermark: o1Saved.watermark,
+    }).accepted,
+    true,
+  );
+  first.submit({ kind: 'chat', key: 'q-3', text: 'Which has the most lines?' });
+  await first.run();
+  first.submit({ kind: 'chat', key: 'add-23', text: 'Inspect Vision' });
+  await first.run();
+  first.submit({ kind: 'chat', key: 'q-4', text: 'Which has the fewest lines?' });
+  await first.run();
+  const cp3Index = beforeReplay.length - 2;
+  const cp3 = beforeReplay[cp3Index]![0]!;
+  assert.equal(beforeReplay[cp3Index + 1]![0], cp3);
+  assert.notEqual(cp3, cp2);
+  for (let i = cp2Index + 2; i < cp3Index; i++) assert.equal(beforeReplay[i]![0], cp2);
+  const cp3Parsed = JSON.parse(cp3) as { kind: string; objectives: { id: number; status: string }[]; version: number };
+  assert.equal(cp3Parsed.objectives.length, 23);
+  assert.deepEqual(
+    cp3Parsed.objectives.slice(0, 20).map((o) => o.id),
+    Array.from({ length: 20 }, (_, i) => i + 2),
+  );
+  assert.equal(cp3Parsed.objectives[20]!.id, 22);
+  assert.equal(cp3Parsed.objectives[21]!.id, 1);
+  assert.equal(cp3Parsed.objectives[21]!.status, 'saved');
+  assert.equal(cp3Parsed.objectives[22]!.id, 23);
+  assert.ok(cp3.indexOf('"objectives"') < cp3.indexOf('"version"'));
+  const lcp23 = lcpBytes(cp2, cp3);
+  assert.ok(lcp23 > cp2.indexOf(',{"id":1,'));
+  assert.ok(lcp23 / Buffer.byteLength(cp2) > 0.95);
+
+  first.close();
+
+  const reopened = makeDiskLoom(afterReplay);
+  t.after(() => reopened.close());
+  reopened.submit({ kind: 'chat', key: 'q-5', text: 'Which has the most lines?' });
+  await reopened.run();
+  assert.deepEqual(afterReplay[0], beforeReplay.at(-1));
+  assert.deepEqual(afterReplay[1], beforeReplay.at(-1));
 });

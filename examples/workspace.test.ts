@@ -238,19 +238,33 @@ test('deferral never grants authority and card redirect/undo preserves Packet pr
 });
 
 test('a large workspace projects all reports to Snap and Savant without context window caps', async (t) => {
-  const sent: { role: string; ids: number[]; total: number }[] = [];
+  const sent: { role: string; ids: number[]; total: number; system?: string }[] = [];
+  const reconstructObjectives = (content: string) => {
+    const lines = content.split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+    const byId = new Map<number, { id: number }>();
+    for (const entry of lines) {
+      if (entry.kind === 'workspace_checkpoint') {
+        byId.clear();
+        for (const o of entry.objectives as { id: number }[]) byId.set(o.id, o);
+      } else if (entry.kind === 'objective_delta') {
+        const o = entry.objective as { id: number };
+        byId.set(o.id, o);
+      }
+    }
+    return [...byId.values()].sort((a, b) => a.id - b.id);
+  };
   const gateway = subq(
     'offline-test',
     async (url, init) => {
       const body = JSON.parse(String(init.body));
       const fast = url.endsWith('/systemone');
-      const state = fast ? body.state : JSON.parse(body.messages[1].content);
-      sent.push({
-        role: fast ? 'fast_decision' : 'orchestrator',
-        ids: state.objectives.map((o: { id: number }) => o.id),
-        total: state.total,
-      });
       if (fast) {
+        const state = body.state;
+        sent.push({
+          role: 'fast_decision',
+          ids: state.objectives.map((o: { id: number }) => o.id),
+          total: state.total,
+        });
         const choice = state.text.includes('instead')
           ? 'redirect'
           : state.text.includes('most')
@@ -261,6 +275,13 @@ test('a large workspace projects all reports to Snap and Savant without context 
           usage: { input_tokens: 3, output_tokens: 0 },
         });
       }
+      const objectives = reconstructObjectives(body.messages[1].content);
+      sent.push({
+        role: 'orchestrator',
+        ids: objectives.map((o) => o.id),
+        total: objectives.length,
+        system: body.messages[0].content,
+      });
       return Response.json({
         choices: [
           {

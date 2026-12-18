@@ -26,11 +26,18 @@ export type TranscriptMessage =
       readonly content: string;
     };
 
+export interface PrefixContext {
+  readonly system: string;
+  readonly blocks: readonly string[];
+  readonly request?: unknown;
+}
+
 export interface Question {
   role: Role;
   instructions: string;
   options?: Record<string, string>;
   state: unknown;
+  prefix?: PrefixContext;
   tools?: readonly ToolSpec[];
   messages?: readonly TranscriptMessage[];
 }
@@ -68,6 +75,8 @@ export interface ChatCompletionsConfig {
   headers?: Readonly<Record<string, string>>;
   reasoningEffort?: 'low' | 'medium' | 'high' | 'max';
   allowJsonObjectFallback?: boolean;
+  cachePrompt?: boolean;
+  promptCacheKey?: string;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   maxRateLimitRetries?: number;
   maxResponseBytes?: number;
@@ -161,15 +170,32 @@ function wireTranscriptMessages(
   instructions: string,
   messages: readonly TranscriptMessage[] | undefined,
   state: unknown,
+  prefix?: PrefixContext,
 ) {
-  const out: Record<string, unknown>[] = [{ role: 'system', content: instructions }];
+  const systemContent = prefix ? prefix.system : instructions;
+  const out: Record<string, unknown>[] = [{ role: 'system', content: systemContent }];
+  const prefixText = prefix ? prefix.blocks.filter((block) => block.length > 0).join('\n') : '';
   if (!messages || messages.length === 0) {
-    out.push({ role: 'user', content: JSON.stringify(state) ?? 'null' });
+    const tail = prefix
+      ? JSON.stringify({
+          instructions,
+          request: prefix.request !== undefined ? prefix.request : state,
+        })
+      : (JSON.stringify(state) ?? 'null');
+    out.push({ role: 'user', content: prefixText ? prefixText + '\n' + tail : tail });
     return out;
   }
+  let appliedPrefix = false;
   for (const msg of messages) {
     if (msg.role === 'user') {
-      out.push({ role: 'user', content: msg.content });
+      if (prefix && !appliedPrefix) {
+        appliedPrefix = true;
+        const directive = JSON.stringify({ instructions });
+        const content = [prefixText, directive, msg.content].filter((part) => part.length > 0).join('\n');
+        out.push({ role: 'user', content });
+      } else {
+        out.push({ role: 'user', content: msg.content });
+      }
     } else if (msg.role === 'assistant') {
       out.push({
         role: 'assistant',
@@ -256,7 +282,23 @@ function parseToolChatCompletion(result: Record<string, unknown>, model: string,
   };
 }
 
-function chatMessages(instructions: string, options: Record<string, string> | undefined, state: unknown) {
+export function buildChatMessages(question: Question) {
+  const { role, instructions, options, state, prefix } = question;
+  if (prefix) {
+    const directive = JSON.stringify({
+      role,
+      instructions,
+      ...(options
+        ? { options, format: 'Return JSON with one choice key.' }
+        : { format: 'Return JSON with one answer key.' }),
+      request: prefix.request !== undefined ? prefix.request : state,
+    });
+    const parts = [...prefix.blocks.filter((block) => block.length > 0), directive];
+    return [
+      { role: 'system', content: prefix.system },
+      { role: 'user', content: parts.join('\n') },
+    ];
+  }
   return [
     {
       role: 'system',
@@ -396,7 +438,7 @@ export function subq(
         : {
             model,
             reasoning_effort: 'low',
-            messages: chatMessages(instructions, options, state),
+            messages: buildChatMessages(question),
             response_format: chatResponseFormat(options, false),
           },
     );
@@ -446,24 +488,31 @@ export function chatCompletions(config: ChatCompletionsConfig): Gateway {
   if (!config.url.trim()) throw new Error('Missing ChatCompletions URL');
   const maxResponseBytes = resolveMaxResponseBytes(config.maxResponseBytes);
   return async (question, signal) => {
-    const { role, instructions, options, state, tools, messages } = question;
+    const { role, instructions, options, state, prefix, tools, messages } = question;
     const model = typeof config.model === 'string' ? config.model : config.model[role];
     if (!model || !model.trim()) throw new Error('Role disabled');
     const useNativeTools = Array.isArray(tools) && tools.length > 0 && !options;
+    const promptCacheKey = config.promptCacheKey?.trim();
+    const cacheHints = {
+      ...(config.cachePrompt === true ? { cache_prompt: true } : {}),
+      ...(promptCacheKey ? { prompt_cache_key: promptCacheKey } : {}),
+    };
     const buildBody = (jsonObjectFallback: boolean) =>
       JSON.stringify(
         useNativeTools
           ? {
               model,
               ...(config.reasoningEffort ? { reasoning_effort: config.reasoningEffort } : {}),
-              messages: wireTranscriptMessages(instructions, messages, state),
+              ...cacheHints,
+              messages: wireTranscriptMessages(instructions, messages, state, prefix),
               tools: wireTools(tools),
               tool_choice: 'auto',
             }
           : {
               model,
               ...(config.reasoningEffort ? { reasoning_effort: config.reasoningEffort } : {}),
-              messages: chatMessages(instructions, options, state),
+              ...cacheHints,
+              messages: buildChatMessages(question),
               response_format: chatResponseFormat(options, jsonObjectFallback),
             },
       );

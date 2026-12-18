@@ -3,7 +3,7 @@ import type { CallTelemetry, ContentClass } from './schema.ts';
 
 export const META_CHAT_COMPLETIONS_URL = 'https://api.meta.ai/v1/chat/completions';
 export const DEFAULT_META_FAST_MODEL = 'muse-ember-1.1';
-export const DEFAULT_META_ORCHESTRATOR_MODEL = 'muse-spark-1.3-contributor';
+export const DEFAULT_META_ORCHESTRATOR_MODEL = 'muse-ember-1.1';
 export const DEFAULT_META_ACTION_MODEL = 'muse-ember-1.1';
 export const SUBQ_FAST_MODEL = 'subq-snap-1.3';
 export const SUBQ_ORCHESTRATOR_MODEL = 'subq-savant-1.4';
@@ -59,12 +59,26 @@ function defaultUnrefTimeout(ms: number): AbortSignal {
   return controller.signal;
 }
 
-function serializeQuestionPayload(question: Question): string {
-  const parts = [JSON.stringify(question.state) ?? 'null'];
-  if (question.messages && question.messages.length > 0) {
-    parts.push(JSON.stringify(question.messages));
+export function serializeQuestionPayload(question: Question): string {
+  if (question.prefix) {
+    const parts: string[] = [question.prefix.system];
+    for (const block of question.prefix.blocks) {
+      if (block.length > 0) {
+        parts.push(block);
+      }
+    }
+    parts.push(
+      JSON.stringify(question.prefix.request !== undefined ? question.prefix.request : question.state) ?? 'null',
+    );
+    if (question.messages && question.messages.length > 0) {
+      parts.push(JSON.stringify(question.messages));
+    }
+    return parts.join('\n');
   }
-  return parts.join('\n');
+  return [
+    JSON.stringify(question.state) ?? 'null',
+    ...(question.messages && question.messages.length > 0 ? [JSON.stringify(question.messages)] : []),
+  ].join('\n');
 }
 
 function defaultDeadline(question: Question): AbortSignal {
@@ -122,7 +136,7 @@ export function createSubqMetaGateway(options: SubqMetaGatewayOptions): Instrume
     throw new Error('Meta contributor models require content_class public or non_sensitive');
   }
   const models: Record<Role, string> = {
-    interaction: SUBQ_FAST_MODEL,
+    interaction: actionModel,
     fast_decision: SUBQ_FAST_MODEL,
     orchestrator: SUBQ_ORCHESTRATOR_MODEL,
     action: actionModel,
@@ -147,7 +161,7 @@ export function createSubqMetaGateway(options: SubqMetaGatewayOptions): Instrume
     key: metaApiKey,
     model: actionModel,
     reasoningEffort: options.actionReasoningEffort ?? 'low',
-    ...(sessionId ? { headers: { 'x-session-id': sessionId } } : {}),
+    ...(sessionId ? { promptCacheKey: sessionId, headers: { 'x-session-id': sessionId } } : {}),
     ...(options.maxResponseBytes !== undefined ? { maxResponseBytes: options.maxResponseBytes } : {}),
     post,
     deadline,
@@ -156,6 +170,7 @@ export function createSubqMetaGateway(options: SubqMetaGatewayOptions): Instrume
     allowJsonObjectFallback: true,
   });
   const routed = routeRoles({
+    interaction: metaActionGateway,
     fast_decision: subqGateway,
     orchestrator: subqGateway,
     action: metaActionGateway,
@@ -166,7 +181,13 @@ export function createSubqMetaGateway(options: SubqMetaGatewayOptions): Instrume
   const gateway: Gateway = async (question, signal) => {
     const serialized = serializeQuestionPayload(question);
     const disclosedBytes = Buffer.byteLength(serialized);
-    assertNoLeakedSecrets(question.instructions + '\n' + serialized, blocked);
+    assertNoLeakedSecrets(
+      question.instructions +
+        '\n' +
+        serialized +
+        (question.prefix ? '\n' + (JSON.stringify(question.state) ?? 'null') : ''),
+      blocked,
+    );
     const start = now();
     const callIndex = nextCallIndex++;
     try {
@@ -245,6 +266,7 @@ export function createMetaGateway(options: MetaGatewayOptions): InstrumentedGate
     key: apiKey,
     model: fastModel,
     reasoningEffort: options.fastReasoningEffort ?? 'low',
+    ...(sessionId ? { promptCacheKey: sessionId } : {}),
     ...sessionHeaders,
     ...maxBytesOption,
     post,
@@ -258,6 +280,7 @@ export function createMetaGateway(options: MetaGatewayOptions): InstrumentedGate
     key: apiKey,
     model: orchestratorModel,
     reasoningEffort: options.orchestratorReasoningEffort ?? 'low',
+    ...(sessionId ? { promptCacheKey: sessionId } : {}),
     ...sessionHeaders,
     ...maxBytesOption,
     post,
@@ -278,7 +301,13 @@ export function createMetaGateway(options: MetaGatewayOptions): InstrumentedGate
   const gateway: Gateway = async (question, signal) => {
     const serialized = serializeQuestionPayload(question);
     const disclosedBytes = Buffer.byteLength(serialized);
-    assertNoLeakedSecrets(question.instructions + '\n' + serialized, blocked);
+    assertNoLeakedSecrets(
+      question.instructions +
+        '\n' +
+        serialized +
+        (question.prefix ? '\n' + (JSON.stringify(question.state) ?? 'null') : ''),
+      blocked,
+    );
     const start = now();
     const callIndex = nextCallIndex++;
     try {

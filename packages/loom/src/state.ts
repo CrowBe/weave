@@ -411,6 +411,62 @@ function summarizeChanges(previous: DeliveredReport, current: DeliveredReport) {
   return { since: previous.seq, details };
 }
 
+export interface PrefixCompactionConfig {
+  maxDeltas?: number;
+  maxBytes?: number;
+}
+
+export interface CanonicalObjective {
+  id: number;
+  rev: number;
+  watermark: number;
+  source: Source;
+  status: ObjectiveStatus;
+  lines?: number;
+  digest?: string;
+  changes?: { since: number; details: string[] };
+  branches?: {
+    source: ReadSource;
+    status: Branch['status'];
+    lines?: number;
+    digest?: string;
+    dependencies?: ReturnType<typeof dependencies>;
+  }[];
+}
+
+export function canonicalObjective(o: Objective): CanonicalObjective {
+  const status = objectiveStatus(o);
+  const disclosed = status !== 'queued' && status !== 'cancelled';
+  return {
+    ...scope(o),
+    source: o.source,
+    status,
+    ...(disclosed && o.evidence ? { lines: o.evidence.lines, digest: o.evidence.digest } : {}),
+    ...(disclosed && o.changes ? { changes: o.changes } : {}),
+    ...(disclosed && o.source === 'Repository'
+      ? {
+          branches: o.branches.map((b) => ({
+            source: b.source,
+            status: b.status,
+            ...(b.evidence
+              ? { lines: b.evidence.lines, digest: b.evidence.digest, dependencies: b.evidence.dependencies }
+              : {}),
+          })),
+        }
+      : {}),
+  };
+}
+
+const DEFAULT_PREFIX_MAX_DELTAS = 24;
+const DEFAULT_PREFIX_MAX_BYTES = 16_384;
+const IMMUTABLE_STATUSES: ReadonlySet<ObjectiveStatus> = new Set(['saved', 'cancelled', 'archived']);
+
+function resolvePrefixThreshold(value: number | undefined, fallback: number, name: string): number {
+  if (value === undefined) return fallback;
+  if (!Number.isSafeInteger(value) || value < 1) throw new Error('Invalid ' + name);
+  return value;
+}
+
 export class State {
   version = 0;
   attention: { mode: Mode; rev: number } = { mode: 'normal', rev: 1 };
@@ -433,6 +489,111 @@ export class State {
   classifiedThrough = 0;
   firstUnboundOutbox = 0;
   firstQueuedMessage = 0;
+  prefixCheckpointVersion = 0;
+  prefixCheckpoint = JSON.stringify({ kind: 'workspace_checkpoint', objectives: [], version: 0 });
+  readonly prefixDeltas: string[] = [];
+  prefixDeltaBytes = 0;
+  private readonly prefixLastById = new Map<number, string>();
+  private readonly prefixImmutableIds: number[] = [];
+  private readonly prefixImmutableSet = new Set<number>();
+  private readonly prefixMaxDeltas: number;
+  private readonly prefixMaxBytes: number;
+
+  constructor(prefixCompaction?: PrefixCompactionConfig) {
+    this.prefixMaxDeltas = resolvePrefixThreshold(
+      prefixCompaction?.maxDeltas,
+      DEFAULT_PREFIX_MAX_DELTAS,
+      'prefixCompaction.maxDeltas',
+    );
+    this.prefixMaxBytes = resolvePrefixThreshold(
+      prefixCompaction?.maxBytes,
+      DEFAULT_PREFIX_MAX_BYTES,
+      'prefixCompaction.maxBytes',
+    );
+  }
+
+  prefixBlocks(): readonly string[] {
+    return this.planPrefixUpdate(this.version).blocks;
+  }
+
+  private planPrefixUpdate(syncVersion: number) {
+    const pending: { id: number; serialized: string; delta: string }[] = [];
+    let addedBytes = 0;
+    for (const o of this.objectives) {
+      const projected = canonicalObjective(o);
+      const serialized = JSON.stringify(projected);
+      if (this.prefixLastById.get(o.id) !== serialized) {
+        const delta = JSON.stringify({ kind: 'objective_delta', version: syncVersion, objective: projected });
+        pending.push({ id: o.id, serialized, delta });
+        addedBytes += Buffer.byteLength(delta);
+      }
+    }
+    if (pending.length === 0) {
+      return { kind: 'noop' as const, blocks: [this.prefixCheckpoint, ...this.prefixDeltas] as readonly string[] };
+    }
+    if (
+      this.prefixDeltas.length + pending.length > this.prefixMaxDeltas ||
+      this.prefixDeltaBytes + addedBytes > this.prefixMaxBytes
+    ) {
+      const nextImmutableIds = [...this.prefixImmutableIds];
+      const nextImmutableSet = new Set(this.prefixImmutableSet);
+      for (const o of this.objectives) {
+        if (IMMUTABLE_STATUSES.has(objectiveStatus(o)) && !nextImmutableSet.has(o.id)) {
+          nextImmutableIds.push(o.id);
+          nextImmutableSet.add(o.id);
+        }
+      }
+      const ordered: CanonicalObjective[] = [];
+      const nextLastById = new Map<number, string>();
+      const appendOrdered = (o: Objective) => {
+        const projected = canonicalObjective(o);
+        nextLastById.set(o.id, JSON.stringify(projected));
+        ordered.push(projected);
+      };
+      for (const id of nextImmutableIds) appendOrdered(this.objectives[id - 1]!);
+      for (const o of this.objectives) {
+        if (!nextImmutableSet.has(o.id)) appendOrdered(o);
+      }
+      const checkpoint = JSON.stringify({ kind: 'workspace_checkpoint', objectives: ordered, version: syncVersion });
+      return {
+        kind: 'compact' as const,
+        blocks: [checkpoint] as readonly string[],
+        checkpoint,
+        syncVersion,
+        nextImmutableIds,
+        nextLastById,
+      };
+    }
+    return {
+      kind: 'append' as const,
+      blocks: [this.prefixCheckpoint, ...this.prefixDeltas, ...pending.map((p) => p.delta)] as readonly string[],
+      pending,
+      addedBytes,
+    };
+  }
+
+  private syncPrefix(syncVersion: number) {
+    const plan = this.planPrefixUpdate(syncVersion);
+    if (plan.kind === 'noop') return;
+    if (plan.kind === 'compact') {
+      this.prefixCheckpointVersion = plan.syncVersion;
+      this.prefixCheckpoint = plan.checkpoint;
+      this.prefixDeltas.length = 0;
+      this.prefixDeltaBytes = 0;
+      this.prefixImmutableIds.length = 0;
+      this.prefixImmutableIds.push(...plan.nextImmutableIds);
+      this.prefixImmutableSet.clear();
+      for (const id of plan.nextImmutableIds) this.prefixImmutableSet.add(id);
+      this.prefixLastById.clear();
+      for (const [id, serialized] of plan.nextLastById) this.prefixLastById.set(id, serialized);
+      return;
+    }
+    for (const item of plan.pending) {
+      this.prefixLastById.set(item.id, item.serialized);
+      this.prefixDeltas.push(item.delta);
+    }
+    this.prefixDeltaBytes += plan.addedBytes;
+  }
 
   current(s: Scope) {
     const o = this.objectives[s.id - 1];
@@ -777,6 +938,7 @@ export class State {
             }),
           });
         }
+        this.syncPrefix(this.version - 1);
         break;
       }
       case 'decided': {

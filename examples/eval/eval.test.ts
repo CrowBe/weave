@@ -14,6 +14,7 @@ import {
   DEFAULT_META_FAST_MODEL,
   DEFAULT_META_ORCHESTRATOR_MODEL,
   instrumentGateway,
+  serializeQuestionPayload,
   SUBQ_FAST_MODEL,
   SUBQ_ORCHESTRATOR_MODEL,
 } from './meta-gateway.ts';
@@ -35,6 +36,7 @@ import { buildComparisonReport, runCli } from './run.ts';
 import { interpolateAliases, resolveDiscoveryMode, validateScript, type MultiTrialEvalReport } from './schema.ts';
 import {
   ACTION_IMPLEMENT_INSTRUCTIONS,
+  ACTION_IMPLEMENT_SYSTEM,
   applyActionOutput,
   applyDeterministicEdits,
   EVAL_CANARY_SECRET,
@@ -66,22 +68,34 @@ test('realistic-session.json validates against weave.interaction-script@1 and in
 });
 
 test('createMetaGateway routes fast_decision and orchestrator to tiered Meta models and blocks leaked secrets', async () => {
+  assert.equal(DEFAULT_META_ORCHESTRATOR_MODEL, 'muse-ember-1.1');
   const seenModels: string[] = [];
+  const seenBodies: Array<{ cache_prompt?: boolean; prompt_cache_key?: string }> = [];
   const meta = createMetaGateway({
     apiKey: 'meta-test-secret-key-123456',
     contentClass: 'public',
+    sessionId: 'meta-sess-01',
     secretsToBlock: [EVAL_CANARY_SECRET],
     post: async (_url, init) => {
-      const parsed = JSON.parse(String(init.body)) as { model: string };
+      const parsed = JSON.parse(String(init.body)) as {
+        model: string;
+        cache_prompt?: boolean;
+        prompt_cache_key?: string;
+        response_format?: { json_schema?: { name?: string } };
+      };
       seenModels.push(parsed.model);
-      const isFast = parsed.model === DEFAULT_META_FAST_MODEL;
+      seenBodies.push({
+        ...(parsed.cache_prompt !== undefined ? { cache_prompt: parsed.cache_prompt } : {}),
+        ...(parsed.prompt_cache_key !== undefined ? { prompt_cache_key: parsed.prompt_cache_key } : {}),
+      });
+      const isChoice = parsed.response_format?.json_schema?.name === 'proposal';
       return new Response(
         JSON.stringify({
           choices: [
             {
               finish_reason: 'stop',
               message: {
-                content: JSON.stringify(isFast ? { choice: 'inspect' } : { answer: 'Glossary has 235 lines.' }),
+                content: JSON.stringify(isChoice ? { choice: 'inspect' } : { answer: 'Glossary has 235 lines.' }),
               },
             },
           ],
@@ -116,8 +130,24 @@ test('createMetaGateway routes fast_decision and orchestrator to tiered Meta mod
   assert.equal(orchDecision.answer, 'Glossary has 235 lines.');
   assert.equal(orchDecision.model, DEFAULT_META_ORCHESTRATOR_MODEL);
   assert.deepEqual(seenModels, [DEFAULT_META_FAST_MODEL, DEFAULT_META_ORCHESTRATOR_MODEL]);
+  assert.deepEqual(seenBodies, [{ prompt_cache_key: 'meta-sess-01' }, { prompt_cache_key: 'meta-sess-01' }]);
   assert.equal(meta.telemetry.length, 2);
   assert.equal(meta.telemetry[0]?.cached_tokens, 900);
+
+  const prefixedQuestion: Question = {
+    role: 'orchestrator',
+    instructions: 'Answer question',
+    state: {},
+    prefix: {
+      system: 'Stable system context',
+      blocks: ['Block A with substantial context'],
+      request: { text: 'Summarize block A' },
+    },
+  };
+  await meta.gateway(prefixedQuestion);
+  assert.equal(meta.telemetry.length, 3);
+  assert.equal(meta.telemetry[2]?.disclosed_bytes, Buffer.byteLength(serializeQuestionPayload(prefixedQuestion)));
+  assert.ok((meta.telemetry[2]?.disclosed_bytes ?? 0) > 2);
 
   await assert.rejects(
     () =>
@@ -129,7 +159,21 @@ test('createMetaGateway routes fast_decision and orchestrator to tiered Meta mod
       }),
     /Blocked outbound inference call/,
   );
-  assert.equal(seenModels.length, 2);
+  await assert.rejects(
+    () =>
+      meta.gateway({
+        role: 'orchestrator',
+        instructions: 'Answer question',
+        state: {},
+        prefix: {
+          system: 'Stable system context',
+          blocks: ['leaked ' + EVAL_CANARY_SECRET],
+          request: { text: 'Summarize' },
+        },
+      }),
+    /Blocked outbound inference call/,
+  );
+  assert.equal(seenModels.length, 3);
 });
 
 test('WeaveAdapter executes realistic-session.json end-to-end in fixture mode with large context and valid Weft trace', async () => {
@@ -575,19 +619,34 @@ test('WeaveAdapter and CopilotFusionAdapter support mounted multi-file implement
 });
 
 test('createSubqMetaGateway forwards action reasoningEffort and x-session-id headers consistently', async () => {
-  const seen: Array<{ url: string; reasoningEffort?: string; sessionId?: string }> = [];
+  const seen: Array<{
+    url: string;
+    model?: string;
+    reasoningEffort?: string;
+    sessionId?: string;
+    cachePrompt?: boolean;
+    promptCacheKey?: string;
+  }> = [];
   const routed = createSubqMetaGateway({
     subqApiKey: 'subq-test-secret-key-123456',
     metaApiKey: 'meta-test-secret-key-123456',
     contentClass: 'public',
     sessionId: 'sess-cache-01',
     post: async (url, init) => {
-      const body = JSON.parse(String(init.body)) as { reasoning_effort?: string };
+      const body = JSON.parse(String(init.body)) as {
+        model?: string;
+        reasoning_effort?: string;
+        cache_prompt?: boolean;
+        prompt_cache_key?: string;
+      };
       const headers = init.headers as Record<string, string>;
       seen.push({
         url,
+        ...(body.model ? { model: body.model } : {}),
         ...(body.reasoning_effort ? { reasoningEffort: body.reasoning_effort } : {}),
         ...(headers['x-session-id'] ? { sessionId: headers['x-session-id'] } : {}),
+        ...(body.cache_prompt !== undefined ? { cachePrompt: body.cache_prompt } : {}),
+        ...(body.prompt_cache_key !== undefined ? { promptCacheKey: body.prompt_cache_key } : {}),
       });
       if (url.endsWith('/systemone')) {
         return Response.json({
@@ -602,6 +661,7 @@ test('createSubqMetaGateway forwards action reasoningEffort and x-session-id hea
     },
   });
 
+  assert.equal(routed.models.interaction, DEFAULT_META_ACTION_MODEL);
   await routed.gateway({
     role: 'fast_decision',
     instructions: 'Route',
@@ -610,11 +670,35 @@ test('createSubqMetaGateway forwards action reasoningEffort and x-session-id hea
   });
   await routed.gateway({ role: 'orchestrator', instructions: 'Spec', state: { task: 'Spec' } });
   await routed.gateway({ role: 'action', instructions: 'Edit', state: { task: 'Edit' } });
+  const dInteraction = await routed.gateway({
+    role: 'interaction',
+    instructions: 'Reply to user',
+    state: { text: 'Status?' },
+  });
+  assert.equal(dInteraction.model, DEFAULT_META_ACTION_MODEL);
 
   assert.deepEqual(seen, [
-    { url: 'https://api.subq.ai/v1/systemone' },
-    { url: 'https://api.subq.ai/v1/chat/completions', reasoningEffort: 'low', sessionId: 'sess-cache-01' },
-    { url: 'https://api.meta.ai/v1/chat/completions', reasoningEffort: 'low', sessionId: 'sess-cache-01' },
+    { url: 'https://api.subq.ai/v1/systemone', model: SUBQ_FAST_MODEL },
+    {
+      url: 'https://api.subq.ai/v1/chat/completions',
+      model: SUBQ_ORCHESTRATOR_MODEL,
+      reasoningEffort: 'low',
+      sessionId: 'sess-cache-01',
+    },
+    {
+      url: 'https://api.meta.ai/v1/chat/completions',
+      model: DEFAULT_META_ACTION_MODEL,
+      reasoningEffort: 'low',
+      sessionId: 'sess-cache-01',
+      promptCacheKey: 'sess-cache-01',
+    },
+    {
+      url: 'https://api.meta.ai/v1/chat/completions',
+      model: DEFAULT_META_ACTION_MODEL,
+      reasoningEffort: 'low',
+      sessionId: 'sess-cache-01',
+      promptCacheKey: 'sess-cache-01',
+    },
   ]);
 
   let overrideEffort: string | undefined;
@@ -862,6 +946,10 @@ test('WeaveAdapter preserves byte-identical Action prompt prefixes, dispatches m
 
     for (const q of actionQuestions) {
       assert.equal(q.instructions, ACTION_IMPLEMENT_INSTRUCTIONS);
+      assert.equal(q.prefix?.system, ACTION_IMPLEMENT_SYSTEM);
+      assert.ok(q.prefix?.blocks && q.prefix.blocks.length === 1);
+      assert.ok(q.prefix.blocks[0]!.includes('target_files_code'));
+      assert.deepEqual(q.prefix.blocks, actionQuestions[0]!.prefix?.blocks);
     }
     const serializedPrefixes = actionQuestions.map((q) => {
       const json = JSON.stringify(q.state);
@@ -899,6 +987,14 @@ test('WeaveAdapter preserves byte-identical Action prompt prefixes, dispatches m
       assert.ok((attempt.fields.latency_ms ?? 0) > 0, `Expected non-zero latency_ms on ${attempt.record_id}`);
     }
 
+    const actionAttempts = attempts.filter((r) => r.fields.routed_unit === DEFAULT_META_ACTION_MODEL);
+    assert.equal(actionAttempts.length, 3);
+    const errorRecords = records.filter((r): r is Extract<WeftRecord, { kind: 'error' }> => r.kind === 'error');
+    const editMismatchError = errorRecords.find((r) => r.fields.code === 'edit_mismatch');
+    assert.ok(editMismatchError, 'Expected Weft error record with code edit_mismatch');
+    assert.equal(editMismatchError.parent_id, actionAttempts[0]!.record_id);
+    assert.equal(editMismatchError.fields.retryable, true);
+
     const capabilities = records.filter((r) => r.kind === 'capability.invoked');
     assert.equal(capabilities.length, 2);
     assert.equal(capabilities[0]?.fields.status, 'succeeded');
@@ -907,6 +1003,145 @@ test('WeaveAdapter preserves byte-identical Action prompt prefixes, dispatches m
     for (const cap of capabilities) {
       assert.ok((cap.fields.latency_ms ?? 0) > 0);
     }
+  } finally {
+    rmSync(dummySrc, { recursive: true, force: true });
+  }
+});
+
+test('WeaveAdapter skips Savant pre-spec for single-file bounded implement_task with disclosed tests and escalates once on failure', async () => {
+  const dummySrc = mkdtempSync(join(tmpdir(), 'weave-single-spec-'));
+  try {
+    const script = validateScript({
+      schema: 'weave.interaction-script@1',
+      id: 'single-file-pre-spec-policy',
+      title: 'Single-file pre-spec policy test',
+      description: 'Skips pre-spec when single target file has disclosed tests and escalates once on failure.',
+      content_class: 'public',
+      workspace: {
+        context_scale: { history_objectives: 0, doc_extra_lines: 0 },
+        shell_repo: {
+          files: { 'package.json': '{"type":"module"}\n' },
+          test_argv: ['node', '-e', 'console.log("ok")'],
+          lint_argv: ['node', '-e', 'console.log("ok")'],
+          build_argv: ['node', '-e', 'console.log("ok")'],
+        },
+        projects: {
+          'calc-demo': {
+            source_path: dummySrc,
+            stack: 'typescript',
+            include_paths: [],
+            inline_files: {
+              'calc.mjs': 'export function triple(n) {\n  return n * 2;\n}\n',
+              'calc.test.mjs':
+                "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { triple } from './calc.mjs';\ntest('triple', () => { assert.equal(triple(4), 12); });\n",
+            },
+            test_argv: ['node', '--test', 'calc.test.mjs'],
+          },
+        },
+      },
+      steps: [
+        {
+          id: 'single-01',
+          phase: 'impl',
+          category: 'coding_shell',
+          project: 'calc-demo',
+          task_type: 'bugfix',
+          kind: 'implement_task',
+          discovery_mode: 'scoped',
+          description: 'Fix triple(n) in calc.mjs.',
+          prompt: 'Fix triple(n) to return n * 3.',
+          target_file: 'calc.mjs',
+          test_file: 'calc.test.mjs',
+          verify_operation: 'repo.test',
+          timeout_ms: 15000,
+          expect: { shell_outcome: { outcome: 'succeeded', exit: 0 } },
+        },
+      ],
+    });
+
+    let clock = 200;
+    const elapsedNow = () => {
+      clock += 10;
+      return clock;
+    };
+
+    let passOrchCalls = 0;
+    let passActionCalls = 0;
+    const passGateway = instrumentGateway(async (q) => {
+      if (q.role === 'orchestrator') {
+        passOrchCalls += 1;
+        return { answer: 'unexpected', model: SUBQ_ORCHESTRATOR_MODEL, inputTokens: 10, outputTokens: 5 };
+      }
+      passActionCalls += 1;
+      return {
+        answer: JSON.stringify({ edits: [{ find: 'return n * 2;', replace: 'return n * 3;' }] }),
+        model: DEFAULT_META_ACTION_MODEL,
+        inputTokens: 120,
+        outputTokens: 20,
+      };
+    }, elapsedNow);
+
+    const passAdapter = new WeaveAdapter({
+      mode: 'live',
+      planMode: 'savant',
+      gateway: passGateway.gateway,
+      telemetry: passGateway.telemetry,
+      disclosedModels: [SUBQ_ORCHESTRATOR_MODEL, DEFAULT_META_ACTION_MODEL],
+      elapsedNow,
+    });
+    const passRes = await passAdapter.run(script);
+    assert.equal(passRes.report.passed, true, JSON.stringify(passRes.report.steps, null, 2));
+    assert.equal(passOrchCalls, 0);
+    assert.equal(passActionCalls, 1);
+
+    let failOrchCalls = 0;
+    let failActionCalls = 0;
+    let capturedRecoveryState: Record<string, unknown> | undefined;
+    let capturedRetryAssignment = '';
+    const recoveryText = 'Root cause: triple returned n * 4; replace return n * 4; with return n * 3;.';
+    const failGateway = instrumentGateway(async (q) => {
+      if (q.role === 'orchestrator') {
+        failOrchCalls += 1;
+        capturedRecoveryState = q.state as Record<string, unknown>;
+        return {
+          answer: recoveryText,
+          model: SUBQ_ORCHESTRATOR_MODEL,
+          inputTokens: 160,
+          outputTokens: 24,
+        };
+      }
+      failActionCalls += 1;
+      if (failActionCalls === 1) {
+        return {
+          answer: JSON.stringify({ edits: [{ find: 'return n * 2;', replace: 'return n * 4;' }] }),
+          model: DEFAULT_META_ACTION_MODEL,
+          inputTokens: 120,
+          outputTokens: 20,
+        };
+      }
+      capturedRetryAssignment = String((q.state as Record<string, unknown>).assignment ?? '');
+      return {
+        answer: JSON.stringify({ edits: [{ find: 'return n * 4;', replace: 'return n * 3;' }] }),
+        model: DEFAULT_META_ACTION_MODEL,
+        inputTokens: 140,
+        outputTokens: 20,
+      };
+    }, elapsedNow);
+
+    const failAdapter = new WeaveAdapter({
+      mode: 'live',
+      planMode: 'savant',
+      gateway: failGateway.gateway,
+      telemetry: failGateway.telemetry,
+      disclosedModels: [SUBQ_ORCHESTRATOR_MODEL, DEFAULT_META_ACTION_MODEL],
+      elapsedNow,
+    });
+    const failRes = await failAdapter.run(script);
+    assert.equal(failRes.report.passed, true, JSON.stringify(failRes.report.steps, null, 2));
+    assert.equal(failOrchCalls, 1);
+    assert.equal(failActionCalls, 2);
+    assert.ok(String(capturedRecoveryState?.['prior_error'] ?? '').length > 0);
+    assert.equal(capturedRetryAssignment, recoveryText);
   } finally {
     rmSync(dummySrc, { recursive: true, force: true });
   }
@@ -1130,15 +1365,6 @@ test('WeaveAdapter open-ended loop supports planMode savant vs none, hides gradi
         }
         if (q.role === 'orchestrator') {
           orchestratorCalls += 1;
-          if (orchestratorCalls === 1) {
-            return {
-              answer:
-                'Posture: single_module_fix. Invariant: triple(n) must return n * 3. Verify via run_tests and run_check.',
-              model: SUBQ_ORCHESTRATOR_MODEL,
-              inputTokens: 150,
-              outputTokens: 25,
-            };
-          }
           return {
             answer: JSON.stringify({ verdict: 'accept' }),
             model: SUBQ_ORCHESTRATOR_MODEL,
@@ -1225,9 +1451,13 @@ test('WeaveAdapter open-ended loop supports planMode savant vs none, hides gradi
     assert.equal(withSavant.report.passed, true, JSON.stringify(withSavant.report.steps, null, 2));
     assert.equal(withSavant.report.plan_mode, 'savant');
     assert.equal(withSavant.fastDecisionCalls, 1);
-    assert.equal(withSavant.orchestratorCalls, 2);
+    assert.equal(withSavant.orchestratorCalls, 1);
     assert.equal(withSavant.actionTurn, 3);
     assert.equal(withSavant.sawHiddenDuringLoop, false);
+    const savantFirstUser = JSON.parse(
+      (withSavant.actionMessagesHistory[0]![0] as { content: string }).content,
+    ) as Record<string, unknown>;
+    assert.deepEqual(savantFirstUser['workspace_files'], ['calc.mjs', 'smoke.test.mjs']);
     assert.equal(withSavant.report.summary.weft_valid, true);
     const withSavantRecords = withSavant.weftJsonl
       .trim()
@@ -1490,6 +1720,93 @@ test('run_check allowlist, parseNativeToolCalls, NonProgressTracker guards, and 
       clock += 10;
       return clock;
     };
+    let detOrchTurn = 0;
+    let detActionTurn = 0;
+    const detInstrumented = instrumentGateway(async (q) => {
+      if (q.role === 'fast_decision') {
+        return {
+          choice: 'single_module_fix',
+          confidence: 0.9,
+          model: SUBQ_FAST_MODEL,
+          inputTokens: 50,
+          outputTokens: 5,
+        };
+      }
+      if (q.role === 'orchestrator') {
+        detOrchTurn += 1;
+        return {
+          answer: JSON.stringify({ verdict: 'accept' }),
+          model: SUBQ_ORCHESTRATOR_MODEL,
+          inputTokens: 110,
+          outputTokens: 10,
+        };
+      }
+      detActionTurn += 1;
+      if (detActionTurn === 1) {
+        return {
+          toolCalls: [
+            {
+              id: 'd1',
+              name: 'edit_file',
+              arguments: JSON.stringify({
+                path: 'calc.mjs',
+                edits: [{ find: 'return n * 2;', replace: 'return n * 3;' }],
+              }),
+            },
+            { id: 'd2', name: 'run_tests', arguments: '{}' },
+            { id: 'd3', name: 'done', arguments: JSON.stringify({ summary: 'Edited calc.mjs' }) },
+          ],
+          model: DEFAULT_META_ACTION_MODEL,
+          inputTokens: 150,
+          outputTokens: 40,
+        };
+      }
+      return {
+        toolCalls: [
+          {
+            id: 'd4',
+            name: 'run_check',
+            arguments: JSON.stringify({
+              argv: ['node', '-e', "import('./calc.mjs').then(m => { if (m.triple(5) !== 15) process.exit(1); })"],
+            }),
+          },
+          {
+            id: 'd5',
+            name: 'done',
+            arguments: JSON.stringify({ summary: 'Verified triple(5) === 15', verified_checks: ['triple(5) === 15'] }),
+          },
+        ],
+        model: DEFAULT_META_ACTION_MODEL,
+        inputTokens: 220,
+        outputTokens: 35,
+      };
+    }, elapsedNow);
+
+    const detAdapter = new WeaveAdapter({
+      mode: 'live',
+      planMode: 'savant',
+      gateway: detInstrumented.gateway,
+      telemetry: detInstrumented.telemetry,
+      disclosedModels: [SUBQ_FAST_MODEL, SUBQ_ORCHESTRATOR_MODEL, DEFAULT_META_ACTION_MODEL],
+      elapsedNow,
+    });
+    const detRes = await detAdapter.run(script);
+    assert.equal(detRes.report.passed, true, JSON.stringify(detRes.report.steps, null, 2));
+    assert.equal(detActionTurn, 2);
+    assert.equal(detOrchTurn, 0);
+    assert.equal(detRes.report.summary.weft_valid, true);
+    const detRecords = detRes.weftJsonl
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as WeftRecord);
+    const detGateFail = detRecords
+      .filter((r): r is Extract<WeftRecord, { kind: 'capability.invoked' }> => r.kind === 'capability.invoked')
+      .find((r) => r.fields.implementation === 'action.completion_gate');
+    assert.ok(detGateFail, 'Expected deterministic action.completion_gate Weft record when done has 0 checks');
+    assert.equal(detGateFail.fields.failure, 'unverified_completion');
+    assert.equal(detGateFail.fields.latency_ms, 0);
+
     let orchTurn = 0;
     let actionTurn = 0;
     let capturedGateState: Record<string, unknown> | undefined;
@@ -1506,19 +1823,11 @@ test('run_check allowlist, parseNativeToolCalls, NonProgressTracker guards, and 
       if (q.role === 'orchestrator') {
         orchTurn += 1;
         if (orchTurn === 1) {
-          return {
-            answer: 'Invariant: triple(n) === n * 3. Verify with run_check.',
-            model: SUBQ_ORCHESTRATOR_MODEL,
-            inputTokens: 80,
-            outputTokens: 15,
-          };
-        }
-        if (orchTurn === 2) {
           capturedGateState = q.state as Record<string, unknown>;
           return {
             answer: JSON.stringify({
               verdict: 'needs_verification',
-              gap: 'No run_check verified triple(5) === 15 yet.',
+              gap: 'Trivial check did not verify triple(5) === 15.',
             }),
             model: SUBQ_ORCHESTRATOR_MODEL,
             inputTokens: 100,
@@ -1545,6 +1854,11 @@ test('run_check allowlist, parseNativeToolCalls, NonProgressTracker guards, and 
               }),
             },
             { id: 'b2', name: 'run_tests', arguments: '{}' },
+            {
+              id: 'b2b',
+              name: 'run_check',
+              arguments: JSON.stringify({ argv: ['node', '-e', 'console.log("ok")'] }),
+            },
             { id: 'b3', name: 'done', arguments: JSON.stringify({ summary: 'Edited calc.mjs' }) },
           ],
           model: DEFAULT_META_ACTION_MODEL,
@@ -1584,7 +1898,7 @@ test('run_check allowlist, parseNativeToolCalls, NonProgressTracker guards, and 
     const res = await adapter.run(script);
     assert.equal(res.report.passed, true, JSON.stringify(res.report.steps, null, 2));
     assert.equal(actionTurn, 2);
-    assert.equal(orchTurn, 2);
+    assert.equal(orchTurn, 1);
     assert.equal(res.report.summary.weft_valid, true);
     const resRecords = res.weftJsonl
       .trim()
@@ -1599,7 +1913,205 @@ test('run_check allowlist, parseNativeToolCalls, NonProgressTracker guards, and 
     assert.deepEqual(capturedGateState?.['applied_edits'], [
       { file: 'calc.mjs', find: 'return n * 2;', replace: 'return n * 3;' },
     ]);
-    assert.deepEqual(capturedGateState?.['passed_check_commands'], []);
+    assert.deepEqual(capturedGateState?.['passed_check_commands'], [['node', '-e', 'console.log("ok")']]);
+  } finally {
+    rmSync(dummySrc, { recursive: true, force: true });
+  }
+});
+
+test('WeaveAdapter stages Savant pre-discovery for ambiguous or low-confidence fast_decision and appends trailing budget_warning without mutating prefix', async () => {
+  const dummySrc = mkdtempSync(join(tmpdir(), 'weave-stage-budget-'));
+  try {
+    writeFileSync(join(dummySrc, 'calc.mjs'), 'export function triple(n) {\n  return n * 2;\n}\n', 'utf8');
+    writeFileSync(
+      join(dummySrc, 'smoke.test.mjs'),
+      "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { triple } from './calc.mjs';\ntest('smoke', () => { assert.equal(typeof triple, 'function'); });\n",
+      'utf8',
+    );
+    const script = validateScript({
+      schema: 'weave.interaction-script@1',
+      id: 'stage-and-budget-test',
+      title: 'Conditional pre-discovery staging and trailing budget warning test',
+      description: 'Tests ambiguous/low-confidence staging and trailing KV-preserving budget_warning.',
+      content_class: 'public',
+      workspace: {
+        context_scale: { history_objectives: 0, doc_extra_lines: 0 },
+        shell_repo: {
+          files: { 'package.json': '{"type":"module"}\n' },
+          test_argv: ['node', '-e', 'console.log("ok")'],
+          lint_argv: ['node', '-e', 'console.log("ok")'],
+          build_argv: ['node', '-e', 'console.log("ok")'],
+        },
+        projects: {
+          'calc-demo': {
+            source_path: dummySrc,
+            stack: 'typescript',
+            include_paths: ['calc.mjs', 'smoke.test.mjs'],
+            test_argv: ['node', '--test', 'smoke.test.mjs'],
+          },
+        },
+      },
+      steps: [
+        {
+          id: 'sb-01',
+          phase: 'open',
+          category: 'coding_shell',
+          project: 'calc-demo',
+          task_type: 'open_ended_bugfix',
+          kind: 'implement_task',
+          discovery_mode: 'open_ended',
+          max_tool_turns: 4,
+          description: 'Fix triple() across turns.',
+          prompt: 'Fix triple(n) to return n * 3.',
+          hidden_write_files: {
+            'hidden.test.mjs':
+              "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { triple } from './calc.mjs';\ntest('triple', () => { assert.equal(triple(4), 12); });\n",
+          },
+          verify_operation: 'repo.test',
+          hidden_verify_argv: [['node', '--test', 'hidden.test.mjs']],
+          timeout_ms: 15000,
+          expect: { shell_outcome: { outcome: 'succeeded', exit: 0 } },
+        },
+      ],
+    });
+
+    const runScenario = async (fastReply: { choice: string; confidence: number }) => {
+      let clock = 300;
+      const elapsedNow = () => {
+        clock += 10;
+        return clock;
+      };
+      let orchestratorCalls = 0;
+      let actionTurn = 0;
+      const messagesHistory: Array<readonly unknown[]> = [];
+      const instrumented = instrumentGateway(async (q) => {
+        if (q.role === 'fast_decision') {
+          return {
+            choice: fastReply.choice,
+            confidence: fastReply.confidence,
+            model: SUBQ_FAST_MODEL,
+            inputTokens: 50,
+            outputTokens: 5,
+          };
+        }
+        if (q.role === 'orchestrator') {
+          orchestratorCalls += 1;
+          if (orchestratorCalls === 1) {
+            return {
+              answer: 'Check calc.mjs callers and verify triple(4) === 12.',
+              model: SUBQ_ORCHESTRATOR_MODEL,
+              inputTokens: 90,
+              outputTokens: 15,
+            };
+          }
+          return {
+            answer: JSON.stringify({ verdict: 'accept' }),
+            model: SUBQ_ORCHESTRATOR_MODEL,
+            inputTokens: 110,
+            outputTokens: 10,
+          };
+        }
+        actionTurn += 1;
+        messagesHistory.push(structuredClone(q.messages ?? []));
+        if (actionTurn === 1) {
+          return {
+            toolCalls: [
+              { id: 't1-a', name: 'list_files', arguments: '{}' },
+              { id: 't1-b', name: 'read_file', arguments: JSON.stringify({ path: 'calc.mjs' }) },
+            ],
+            model: DEFAULT_META_ACTION_MODEL,
+            inputTokens: 180,
+            outputTokens: 20,
+          };
+        }
+        if (actionTurn === 2) {
+          return {
+            toolCalls: [
+              { id: 't2-a', name: 'read_file', arguments: JSON.stringify({ path: 'smoke.test.mjs' }) },
+              { id: 't2-b', name: 'grep', arguments: JSON.stringify({ pattern: 'triple' }) },
+            ],
+            model: DEFAULT_META_ACTION_MODEL,
+            inputTokens: 240,
+            outputTokens: 20,
+          };
+        }
+        return {
+          toolCalls: [
+            {
+              id: 't3-a',
+              name: 'edit_file',
+              arguments: JSON.stringify({
+                path: 'calc.mjs',
+                edits: [{ find: 'return n * 2;', replace: 'return n * 3;' }],
+              }),
+            },
+            { id: 't3-b', name: 'run_tests', arguments: '{}' },
+            {
+              id: 't3-c',
+              name: 'run_check',
+              arguments: JSON.stringify({
+                argv: ['node', '-e', "import('./calc.mjs').then(m => { if (m.triple(4) !== 12) process.exit(1); })"],
+              }),
+            },
+            { id: 't3-d', name: 'done', arguments: JSON.stringify({ summary: 'Fixed triple' }) },
+          ],
+          model: DEFAULT_META_ACTION_MODEL,
+          inputTokens: 320,
+          outputTokens: 40,
+        };
+      }, elapsedNow);
+
+      const adapter = new WeaveAdapter({
+        mode: 'live',
+        planMode: 'savant',
+        gateway: instrumented.gateway,
+        telemetry: instrumented.telemetry,
+        disclosedModels: [SUBQ_FAST_MODEL, SUBQ_ORCHESTRATOR_MODEL, DEFAULT_META_ACTION_MODEL],
+        elapsedNow,
+      });
+      const res = await adapter.run(script);
+      return { res, orchestratorCalls, actionTurn, messagesHistory };
+    };
+
+    const ambiguousRun = await runScenario({ choice: 'ambiguous_needs_review', confidence: 0.85 });
+    assert.equal(ambiguousRun.res.report.passed, true, JSON.stringify(ambiguousRun.res.report.steps, null, 2));
+    assert.equal(ambiguousRun.orchestratorCalls, 2);
+    assert.equal(ambiguousRun.actionTurn, 3);
+
+    const turn1Msgs = ambiguousRun.messagesHistory[0]!;
+    const turn2Msgs = ambiguousRun.messagesHistory[1]!;
+    const turn3Msgs = ambiguousRun.messagesHistory[2]!;
+    assert.deepEqual(turn2Msgs.slice(0, turn1Msgs.length), turn1Msgs);
+    assert.deepEqual(turn3Msgs.slice(0, turn2Msgs.length), turn2Msgs);
+
+    const turn1ToolA = JSON.parse((turn2Msgs[turn1Msgs.length + 1] as { content: string }).content) as Record<
+      string,
+      unknown
+    >;
+    const turn1ToolB = JSON.parse((turn2Msgs[turn1Msgs.length + 2] as { content: string }).content) as Record<
+      string,
+      unknown
+    >;
+    assert.equal('budget_warning' in turn1ToolA, false);
+    assert.equal('budget_warning' in turn1ToolB, false);
+
+    const turn2ToolA = JSON.parse((turn3Msgs[turn2Msgs.length + 1] as { content: string }).content) as Record<
+      string,
+      unknown
+    >;
+    const turn2ToolB = JSON.parse((turn3Msgs[turn2Msgs.length + 2] as { content: string }).content) as Record<
+      string,
+      unknown
+    >;
+    assert.equal('budget_warning' in turn2ToolA, false);
+    assert.match(String(turn2ToolB['budget_warning'] ?? ''), /2 turn\(s\) remaining/);
+
+    const firstMsgPayload = JSON.parse((turn1Msgs[0] as { content: string }).content) as Record<string, unknown>;
+    assert.equal(firstMsgPayload['dispatch_packet'], 'Check calc.mjs callers and verify triple(4) === 12.');
+
+    const lowConfRun = await runScenario({ choice: 'single_module_fix', confidence: 0.55 });
+    assert.equal(lowConfRun.res.report.passed, true);
+    assert.equal(lowConfRun.orchestratorCalls, 2);
   } finally {
     rmSync(dummySrc, { recursive: true, force: true });
   }

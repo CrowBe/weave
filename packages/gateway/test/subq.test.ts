@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { chatCompletions, routeRoles, subq, type Question, type Role } from '../src/index.js';
+import { buildChatMessages, chatCompletions, routeRoles, subq, type Question, type Role } from '../src/index.js';
 
 const question: Question = {
   role: 'fast_decision',
@@ -714,4 +714,118 @@ test('chatCompletions supports native tools, tool_calls, and append-only multi-t
     }),
     { message: 'Invalid ChatCompletions response' },
   );
+});
+
+test('shared prefix preserves byte-identical radix prefixes across roles and append-only turns, and passes cache hints', async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const gateway = chatCompletions({
+    url: 'http://127.0.0.1:8080/v1/chat/completions',
+    key: '',
+    model: 'local-shared',
+    cachePrompt: true,
+    promptCacheKey: '  workspace-42  ',
+    post: async (_url, init) => {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      bodies.push(body);
+      const isChoice =
+        (body.response_format as { json_schema?: { name?: string } } | undefined)?.json_schema?.name === 'proposal';
+      const content = isChoice ? '{"choice":"inspect"}' : '{"answer":"Grounded"}';
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content } }],
+        usage: { prompt_tokens: 40, completion_tokens: 4, prompt_tokens_details: { cached_tokens: 32 } },
+      });
+    },
+    deadline: signal,
+  });
+
+  const sharedSystem = 'Shared invariant system preamble.';
+  const baseBlocks = [
+    '{"kind":"workspace_checkpoint","version":0,"objectives":[]}',
+    '{"kind":"objective_delta","version":2,"objective":{"id":1,"source":"Vision","status":"ready"}}',
+  ];
+
+  const fastQuestion: Question = {
+    role: 'fast_decision',
+    instructions: 'Classify message',
+    options: { inspect: 'Inspect', ask: 'Ask' },
+    state: { text: 'Compare reports' },
+    prefix: { system: sharedSystem, blocks: baseBlocks, request: { text: 'Compare reports' } },
+  };
+  const orchQuestion: Question = {
+    role: 'orchestrator',
+    instructions: 'Answer concisely',
+    state: { text: 'Compare reports' },
+    prefix: { system: sharedSystem, blocks: baseBlocks, request: { text: 'Compare reports', selectedIds: [1] } },
+  };
+  const nextTurnQuestion: Question = {
+    role: 'interaction',
+    instructions: 'Acknowledge receipt',
+    state: { text: 'Inspect Architecture' },
+    prefix: {
+      system: sharedSystem,
+      blocks: [
+        ...baseBlocks,
+        '{"kind":"objective_delta","version":5,"objective":{"id":2,"source":"Architecture","status":"reading"}}',
+      ],
+      request: { text: 'Inspect Architecture' },
+    },
+  };
+
+  assert.equal((await gateway(fastQuestion)).choice, 'inspect');
+  assert.equal((await gateway(orchQuestion)).answer, 'Grounded');
+  assert.equal((await gateway(nextTurnQuestion)).answer, 'Grounded');
+
+  for (const body of bodies) {
+    assert.equal(body.cache_prompt, true);
+    assert.equal(body.prompt_cache_key, 'workspace-42');
+  }
+
+  const msgs0 = bodies[0]!.messages as Array<{ role: string; content: string }>;
+  const msgs1 = bodies[1]!.messages as Array<{ role: string; content: string }>;
+  const msgs2 = bodies[2]!.messages as Array<{ role: string; content: string }>;
+  assert.equal(msgs0[0]!.content, sharedSystem);
+  assert.equal(msgs1[0]!.content, sharedSystem);
+  assert.equal(msgs2[0]!.content, sharedSystem);
+
+  const sharedPrefix = baseBlocks.join('\n') + '\n';
+  assert.ok(msgs0[1]!.content.startsWith(sharedPrefix));
+  assert.ok(msgs1[1]!.content.startsWith(sharedPrefix));
+  assert.ok(msgs2[1]!.content.startsWith(sharedPrefix));
+  assert.equal(msgs0[1]!.content.slice(0, sharedPrefix.length), msgs1[1]!.content.slice(0, sharedPrefix.length));
+  assert.equal(msgs0[1]!.content.slice(0, sharedPrefix.length), msgs2[1]!.content.slice(0, sharedPrefix.length));
+  assert.deepEqual(buildChatMessages(fastQuestion), msgs0);
+
+  const toolBodies: Record<string, unknown>[] = [];
+  const toolGateway = chatCompletions({
+    url: 'http://127.0.0.1:8080/v1/chat/completions',
+    key: '',
+    model: 'local-shared',
+    post: async (_url, init) => {
+      toolBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'Done' } }],
+        usage: { prompt_tokens: 20, completion_tokens: 2 },
+      });
+    },
+    deadline: signal,
+  });
+  await toolGateway({
+    role: 'action',
+    instructions: 'Run action',
+    state: null,
+    prefix: { system: sharedSystem, blocks: baseBlocks },
+    tools: [
+      {
+        name: 'read_file',
+        description: 'Read a file',
+        parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+      },
+    ],
+    messages: [{ role: 'user', content: 'Check index.ts' }],
+  });
+  const toolMsgs = toolBodies[0]!.messages as Array<{ role: string; content: string }>;
+  assert.equal(toolMsgs[0]!.content, sharedSystem);
+  assert.ok(toolMsgs[1]!.content.startsWith(sharedPrefix));
+  assert.equal('cache_prompt' in toolBodies[0]!, false);
+  assert.equal('prompt_cache_key' in toolBodies[0]!, false);
 });

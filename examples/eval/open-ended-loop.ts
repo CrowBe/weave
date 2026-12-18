@@ -220,7 +220,7 @@ export const OPEN_ENDED_TOOL_INSTRUCTIONS = [
   'You are a bounded Action coding agent operating inside an isolated project sandbox.',
   'Use the provided tools directly to discover relevant files, inspect existing callers and tests, apply minimal exact edits, and verify every requirement before calling `done`.',
   'Workflow:',
-  '1. Discover target files and existing callers/tests with `list_files`, `grep`, and `read_file` before editing.',
+  '1. Start from the pre-disclosed `workspace_files` list in the initial message, using `grep` and `read_file` to inspect target files and existing callers/tests before editing (only call `list_files` if you need a narrower subdirectory listing).',
   '2. Make minimal, exact edits with `edit_file` (every `find` string must match the file verbatim and uniquely).',
   '3. Run `run_tests` after editing to ensure existing tests pass.',
   '4. Because existing repository tests may only cover baseline behavior, use `run_check` (e.g., python -c, node -e, tsx -e, or tsc --noEmit) to explicitly verify every newly requested behavior, boundary condition, error case, and backwards-compatible caller signature.',

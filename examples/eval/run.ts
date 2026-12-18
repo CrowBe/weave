@@ -5,6 +5,14 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { CopilotFusionAdapter, DEFAULT_COPILOT_FUSION_MODEL } from './copilot-adapter.ts';
 import {
+  assertHostedBenchmarkAllowed,
+  compileHarborToInteractionScript,
+  fetchHuggingFaceHarborSuite,
+  loadLocalHarborSuite,
+  type BenchmarkSplit,
+  type HarborCompileMode,
+} from './harbor.ts';
+import {
   createMetaGateway,
   createSubqMetaGateway,
   DEFAULT_META_ACTION_MODEL,
@@ -238,6 +246,15 @@ export async function runCli(
       'action-model': { type: 'string', default: DEFAULT_META_ACTION_MODEL },
       'copilot-model': { type: 'string', default: DEFAULT_COPILOT_FUSION_MODEL },
       'copilot-timeout-ms': { type: 'string', default: '180000' },
+      'harbor-dir': { type: 'string' },
+      'harbor-hf': { type: 'string' },
+      'harbor-registry': { type: 'string' },
+      'harbor-tasks': { type: 'string' },
+      'harbor-split': { type: 'string', default: 'tune' },
+      'harbor-mode': { type: 'string', default: 'multiplexed' },
+      'harbor-cache': { type: 'string' },
+      'allow-unreviewed-license': { type: 'boolean', default: false },
+      'emit-script': { type: 'string' },
       url: { type: 'string', default: META_CHAT_COMPLETIONS_URL },
       out: { type: 'string' },
       'weft-out': { type: 'string' },
@@ -267,12 +284,66 @@ export async function runCli(
   }
 
   const mode: 'live' | 'fixture' = values.live ? 'live' : 'fixture';
-  const scriptPath = resolve(values.script!);
-  const script = validateScript(JSON.parse(readFileSync(scriptPath, 'utf8')));
+  const harborDir = values['harbor-dir'];
+  const harborHf = values['harbor-hf'];
+  if (harborDir && harborHf) {
+    throw new Error('Pass either --harbor-dir or --harbor-hf, not both');
+  }
+  const harborSplitRaw = values['harbor-split']!;
+  if (harborSplitRaw !== 'tune' && harborSplitRaw !== 'holdout' && harborSplitRaw !== 'all') {
+    throw new Error('--harbor-split must be one of: tune, holdout, all');
+  }
+  const harborSplit: BenchmarkSplit | 'all' = harborSplitRaw;
+  const harborModeRaw = values['harbor-mode']!;
+  if (harborModeRaw !== 'standalone' && harborModeRaw !== 'multiplexed') {
+    throw new Error('--harbor-mode must be one of: standalone, multiplexed');
+  }
+  const harborMode: HarborCompileMode = harborModeRaw;
+  const harborTasks = parsePositiveInt(values['harbor-tasks'], '--harbor-tasks');
   const historyOverride = parsePositiveInt(values.history, '--history');
   const fastContextKb = parsePositiveInt(values['fast-context-kb'], '--fast-context-kb');
   const maxCalls = parsePositiveInt(values['max-calls'], '--max-calls');
   const copilotTimeoutMs = parsePositiveInt(values['copilot-timeout-ms'], '--copilot-timeout-ms') ?? 180_000;
+
+  let script;
+  if (harborDir || harborHf) {
+    const suite = harborDir
+      ? loadLocalHarborSuite(harborDir, {
+          ...(values['harbor-registry'] ? { registryFile: values['harbor-registry'] } : {}),
+          ...(harborTasks === undefined ? {} : { limit: harborTasks }),
+          split: harborSplit,
+        })
+      : await fetchHuggingFaceHarborSuite(harborHf!, {
+          ...(values['harbor-cache'] ? { cacheRoot: values['harbor-cache'] } : {}),
+          ...(values['harbor-registry'] ? { registryFile: values['harbor-registry'] } : {}),
+          limit: harborTasks ?? 3,
+          split: harborSplit,
+          ...(process.env['HF_TOKEN'] ? { hfToken: process.env['HF_TOKEN'] } : {}),
+        });
+    assertHostedBenchmarkAllowed(suite.provenance, {
+      mode,
+      ...(mode === 'live'
+        ? {
+            destination: weaveProvider === 'subq-meta' ? `subq+meta (${values.url!})` : values.url!,
+          }
+        : {}),
+      allowUnreviewedLicense: values['allow-unreviewed-license'],
+    });
+    const compiled = compileHarborToInteractionScript(suite, {
+      mode: harborMode,
+      split: 'all',
+      ...(harborTasks === undefined ? {} : { maxTasks: harborTasks }),
+    });
+    script = compiled.script;
+    if (values['emit-script']) {
+      const emitPath = resolve(values['emit-script']);
+      mkdirSync(dirname(emitPath), { recursive: true });
+      writeFileSync(emitPath, JSON.stringify(script, null, 2) + '\n', 'utf8');
+    }
+  } else {
+    const scriptPath = resolve(values.script!);
+    script = validateScript(JSON.parse(readFileSync(scriptPath, 'utf8')));
+  }
 
   const buildWeaveAdapter = (): WeaveAdapter => {
     if (mode === 'live') {
