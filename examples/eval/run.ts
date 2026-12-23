@@ -15,10 +15,14 @@ import {
 import {
   createMetaGateway,
   createSubqMetaGateway,
+  createSubqSavantGateway,
+  createSubqSavantMetaGateway,
   DEFAULT_META_ACTION_MODEL,
   DEFAULT_META_FAST_MODEL,
   DEFAULT_META_ORCHESTRATOR_MODEL,
   META_CHAT_COMPLETIONS_URL,
+  SUBQ_CHAT_COMPLETIONS_URL,
+  SUBQ_ORCHESTRATOR_MODEL,
 } from './meta-gateway.ts';
 import { aggregateMultiTrialReports } from './open-ended-loop.ts';
 import {
@@ -231,8 +235,9 @@ export async function runCli(
       live: { type: 'boolean', default: false },
       fixture: { type: 'boolean', default: false },
       harness: { type: 'string', default: 'weave' },
-      'weave-provider': { type: 'string', default: 'subq-meta' },
+      'weave-provider': { type: 'string', default: 'subq-savant-meta' },
       'plan-mode': { type: 'string', default: 'savant' },
+      'unified-routing': { type: 'boolean' },
       runs: { type: 'string', default: '1' },
       script: {
         type: 'string',
@@ -243,6 +248,7 @@ export async function runCli(
       'max-calls': { type: 'string', default: '120' },
       'fast-model': { type: 'string', default: DEFAULT_META_FAST_MODEL },
       'orchestrator-model': { type: 'string', default: DEFAULT_META_ORCHESTRATOR_MODEL },
+      'savant-model': { type: 'string', default: SUBQ_ORCHESTRATOR_MODEL },
       'action-model': { type: 'string', default: DEFAULT_META_ACTION_MODEL },
       'copilot-model': { type: 'string', default: DEFAULT_COPILOT_FUSION_MODEL },
       'copilot-timeout-ms': { type: 'string', default: '180000' },
@@ -270,9 +276,15 @@ export async function runCli(
     throw new Error('--harness must be one of: weave, copilot, compare');
   }
   const weaveProvider = values['weave-provider']!;
-  if (weaveProvider !== 'subq-meta' && weaveProvider !== 'meta') {
-    throw new Error('--weave-provider must be one of: subq-meta, meta');
+  if (
+    weaveProvider !== 'subq-meta' &&
+    weaveProvider !== 'subq-savant' &&
+    weaveProvider !== 'subq-savant-meta' &&
+    weaveProvider !== 'meta'
+  ) {
+    throw new Error('--weave-provider must be one of: subq-meta, subq-savant, subq-savant-meta, meta');
   }
+  const unifiedRouting = values['unified-routing'] ?? weaveProvider === 'subq-savant-meta';
   const planModeRaw = values['plan-mode']!;
   if (planModeRaw !== 'savant' && planModeRaw !== 'none') {
     throw new Error('--plan-mode must be one of: savant, none');
@@ -324,7 +336,12 @@ export async function runCli(
       mode,
       ...(mode === 'live'
         ? {
-            destination: weaveProvider === 'subq-meta' ? `subq+meta (${values.url!})` : values.url!,
+            destination:
+              weaveProvider === 'subq-meta' || weaveProvider === 'subq-savant-meta'
+                ? `subq+meta (${values.url!})`
+                : weaveProvider === 'subq-savant'
+                  ? `subq-savant (${SUBQ_CHAT_COMPLETIONS_URL})`
+                  : values.url!,
           }
         : {}),
       allowUnreviewedLicense: values['allow-unreviewed-license'],
@@ -347,9 +364,61 @@ export async function runCli(
 
   const buildWeaveAdapter = (): WeaveAdapter => {
     if (mode === 'live') {
+      if (weaveProvider === 'subq-savant') {
+        const subqApiKey = process.env['SUBQ_API_KEY'];
+        if (!subqApiKey || !subqApiKey.trim()) {
+          throw new Error('Set SUBQ_API_KEY in .env.local or the environment to run --weave-provider subq-savant');
+        }
+        const savant = createSubqSavantGateway({
+          subqApiKey,
+          model: values['savant-model']!,
+          sessionId: 'weave-eval-' + randomUUID().slice(0, 8),
+          secretsToBlock: [EVAL_CANARY_SECRET],
+        });
+        return new WeaveAdapter({
+          mode: 'live',
+          planMode,
+          ...(unifiedRouting ? { unifiedRouting: true } : {}),
+          harnessLabel: `${savant.models.orchestrator} (direct${unifiedRouting ? ', unified' : ''})`,
+          gateway: savant.gateway,
+          telemetry: savant.telemetry,
+          disclosedModels: ['fixture', savant.models.orchestrator],
+          ...(maxCalls === undefined || maxCalls === 0 ? {} : { maxCalls }),
+          ...(historyOverride === undefined ? {} : { historyOverride }),
+          ...(fastContextKb === undefined ? {} : { fastContextBytesOverride: fastContextKb * 1024 }),
+        });
+      }
       const metaApiKey = process.env['META_API_KEY'];
       if (!metaApiKey || !metaApiKey.trim()) {
         throw new Error('Set META_API_KEY in .env.local or the environment to run Weave with --live');
+      }
+      if (weaveProvider === 'subq-savant-meta') {
+        const subqApiKey = process.env['SUBQ_API_KEY'];
+        if (!subqApiKey || !subqApiKey.trim()) {
+          throw new Error('Set SUBQ_API_KEY in .env.local or the environment to run --weave-provider subq-savant-meta');
+        }
+        const routed = createSubqSavantMetaGateway({
+          subqApiKey,
+          metaApiKey,
+          contentClass: script.content_class,
+          savantModel: values['savant-model']!,
+          actionModel: values['action-model']!,
+          metaUrl: values.url!,
+          sessionId: 'weave-eval-' + randomUUID().slice(0, 8),
+          secretsToBlock: [EVAL_CANARY_SECRET],
+        });
+        return new WeaveAdapter({
+          mode: 'live',
+          planMode,
+          ...(unifiedRouting ? { unifiedRouting: true } : {}),
+          harnessLabel: `${routed.models.orchestrator} + ${routed.models.action}${unifiedRouting ? ' (unified)' : ''}`,
+          gateway: routed.gateway,
+          telemetry: routed.telemetry,
+          disclosedModels: ['fixture', routed.models.orchestrator, routed.models.action],
+          ...(maxCalls === undefined || maxCalls === 0 ? {} : { maxCalls }),
+          ...(historyOverride === undefined ? {} : { historyOverride }),
+          ...(fastContextKb === undefined ? {} : { fastContextBytesOverride: fastContextKb * 1024 }),
+        });
       }
       if (weaveProvider === 'subq-meta') {
         const subqApiKey = process.env['SUBQ_API_KEY'];

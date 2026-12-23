@@ -1094,3 +1094,77 @@ test('immutable-first checkpoint compaction maximizes byte-level LCP across comp
   assert.deepEqual(afterReplay[0], beforeReplay.at(-1));
   assert.deepEqual(afterReplay[1], beforeReplay.at(-1));
 });
+
+test('unifiedRouting answers read_inference in one orchestrator call and falls back when state changes mid-flight', async (t) => {
+  const seen: Array<{ role: string; hasOptions: boolean; includeAnswer: boolean }> = [];
+  const loom = runtime({
+    unifiedRouting: true,
+    gateway: async (q) => {
+      seen.push({ role: q.role, hasOptions: !!q.options, includeAnswer: q.includeAnswer === true });
+      const text = (q.state as { text: string }).text;
+      if (q.options && /most lines/i.test(text)) {
+        return {
+          choice: 'read_inference',
+          answer: 'Single-call grounded answer: Vision has 10 lines.',
+          model: 'test',
+          inputTokens: 10,
+          outputTokens: 5,
+        };
+      }
+      if (q.options) return decision('inspect');
+      return answer('Fallback second-call answer.');
+    },
+  });
+  t.after(() => loom.close());
+
+  loom.submit({ kind: 'chat', key: '1', text: 'Inspect Vision' });
+  await loom.run();
+  seen.length = 0;
+
+  loom.submit({ kind: 'chat', key: '2', text: 'Which report has the most lines?' });
+  await loom.run();
+  assert.deepEqual(seen, [{ role: 'orchestrator', hasOptions: true, includeAnswer: true }]);
+  assert.equal(loom.snapshot().messages.at(-1)!.text, 'Single-call grounded answer: Vision has 10 lines.');
+
+  const holdRedirect = defer<Decision>();
+  let raceCalls = 0;
+  const racing = runtime({
+    unifiedRouting: true,
+    gateway: async (q) => {
+      raceCalls++;
+      const text = (q.state as { text: string }).text;
+      if (q.options && /Inspect Vision/i.test(text)) return decision('inspect');
+      if (q.options && /Glossary/i.test(text)) return holdRedirect.promise;
+      if (q.options && /most lines/i.test(text)) {
+        return {
+          choice: 'read_inference',
+          answer: 'Stale Vision answer.',
+          model: 'test',
+          inputTokens: 10,
+          outputTokens: 5,
+        };
+      }
+      return answer('Fresh post-redirect answer.');
+    },
+  });
+  t.after(() => racing.close());
+
+  racing.submit({ kind: 'chat', key: 'r1', text: 'Inspect Vision' });
+  await racing.run();
+  racing.submit({ kind: 'chat', key: 'r2', text: 'Use Glossary for #1 instead.' });
+  racing.submit({ kind: 'chat', key: 'r3', text: 'Which report has the most lines?' });
+  const running = racing.run();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  holdRedirect.resolve(decision('redirect'));
+  await running;
+  assert.equal(raceCalls, 4);
+  assert.equal(racing.snapshot().objectives[0]!.source, 'Glossary');
+  assert.equal(
+    racing.snapshot().messages.some((m) => m.text === 'Fresh post-redirect answer.'),
+    true,
+  );
+  assert.equal(
+    racing.snapshot().messages.some((m) => m.text === 'Stale Vision answer.'),
+    false,
+  );
+});

@@ -11,6 +11,7 @@ import {
 import {
   DEFAULT_META_ACTION_MODEL,
   META_CHAT_COMPLETIONS_URL,
+  SUBQ_CHAT_COMPLETIONS_URL,
   SUBQ_FAST_MODEL,
   SUBQ_ORCHESTRATOR_MODEL,
 } from './eval/meta-gateway.ts';
@@ -157,8 +158,10 @@ export function cloudflareCfGateway(options: CloudflareCfGatewayOptions = {}): G
 export interface OnlineWorkspaceGatewayOptions {
   readonly subqApiKey: string;
   readonly metaApiKey: string;
+  readonly savantModel?: string;
   readonly cfModel?: string;
   readonly cfBin?: string;
+  readonly useSnapFastDecision?: boolean;
   readonly actionModel?: string;
   readonly sessionId?: string;
   readonly post?: (url: string, init: RequestInit) => Promise<Response>;
@@ -179,23 +182,40 @@ export function createOnlineWorkspaceGateway(options: OnlineWorkspaceGatewayOpti
   if (!subqApiKey) throw new Error('Missing SUBQ_API_KEY');
   if (!metaApiKey) throw new Error('Missing META_API_KEY');
 
-  const cfModel = (options.cfModel ?? DEFAULT_CF_CHAT_MODEL).trim();
+  const savantModel = (options.savantModel ?? SUBQ_ORCHESTRATOR_MODEL).trim();
+  if (!savantModel) throw new Error('Missing SubQ Savant model');
+  const cfModel = options.cfModel?.trim();
   const actionModel = (options.actionModel ?? DEFAULT_META_ACTION_MODEL).trim();
   const post = options.post ?? fetch;
   const sleep = options.sleep ?? defaultSleep;
   const deadline =
     options.deadline ?? ((q: Question) => adaptiveDeadline(Buffer.byteLength(JSON.stringify(q.state ?? null))));
+  const sessionId = options.sessionId?.trim();
 
-  const subqGateway = subq(subqApiKey, post, deadline, {
-    ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+  const savantGateway = chatCompletions({
+    url: SUBQ_CHAT_COMPLETIONS_URL,
+    key: subqApiKey,
+    model: savantModel,
+    reasoningEffort: 'low',
+    ...(sessionId ? { headers: { 'x-session-id': sessionId } } : {}),
+    post,
+    deadline,
     sleep,
   });
-  const cfGateway = cloudflareCfGateway({
-    model: cfModel,
-    ...(options.cfBin ? { cfBin: options.cfBin } : {}),
-    ...(options.exec ? { exec: options.exec } : {}),
-    deadline,
-  });
+  const snapGateway = options.useSnapFastDecision
+    ? subq(subqApiKey, post, deadline, {
+        ...(sessionId ? { sessionId } : {}),
+        sleep,
+      })
+    : undefined;
+  const cfGateway = cfModel
+    ? cloudflareCfGateway({
+        model: cfModel,
+        ...(options.cfBin ? { cfBin: options.cfBin } : {}),
+        ...(options.exec ? { exec: options.exec } : {}),
+        deadline,
+      })
+    : undefined;
   const metaActionGateway = chatCompletions({
     url: META_CHAT_COMPLETIONS_URL,
     key: metaApiKey,
@@ -208,22 +228,30 @@ export function createOnlineWorkspaceGateway(options: OnlineWorkspaceGatewayOpti
   });
 
   const routes: Partial<Record<Role, Gateway>> = {
-    interaction: cfGateway,
-    fast_decision: subqGateway,
-    orchestrator: subqGateway,
+    interaction: cfGateway ?? savantGateway,
+    fast_decision: snapGateway ?? savantGateway,
+    orchestrator: savantGateway,
     action: metaActionGateway,
   };
 
   const models: OnlineModelMap = {
-    interaction: cfModel,
-    fast_decision: SUBQ_FAST_MODEL,
-    orchestrator: SUBQ_ORCHESTRATOR_MODEL,
+    interaction: cfModel ?? savantModel,
+    fast_decision: options.useSnapFastDecision ? SUBQ_FAST_MODEL : savantModel,
+    orchestrator: savantModel,
     action: actionModel,
   };
 
   return {
     gateway: routeRoles(routes),
     models,
-    disclosedModels: ['fixture', SUBQ_FAST_MODEL, SUBQ_ORCHESTRATOR_MODEL, cfModel, actionModel],
+    disclosedModels: [
+      ...new Set([
+        'fixture',
+        savantModel,
+        actionModel,
+        ...(options.useSnapFastDecision ? [SUBQ_FAST_MODEL] : []),
+        ...(cfModel ? [cfModel] : []),
+      ]),
+    ],
   };
 }

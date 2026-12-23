@@ -829,3 +829,48 @@ test('shared prefix preserves byte-identical radix prefixes across roles and app
   assert.equal('cache_prompt' in toolBodies[0]!, false);
   assert.equal('prompt_cache_key' in toolBodies[0]!, false);
 });
+
+test('chatCompletions supports includeAnswer structured choice+answer proposals and rejects malformed fields', async () => {
+  const bodies: Record<string, unknown>[] = [];
+  let step = 0;
+  const gateway = chatCompletions({
+    url: 'https://api.subq.ai/v1/chat/completions',
+    key: 'k',
+    model: 'subq-savant-1.5',
+    post: async (_url, init) => {
+      step++;
+      bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      const payload =
+        step === 1
+          ? { choice: 'read_inference', answer: 'Vision has 90 lines.' }
+          : step === 2
+            ? { choice: 'inspect', answer: '   ' }
+            : { choice: 'inspect', answer: 'ok', extra: 1 };
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(payload) } }],
+        usage: { prompt_tokens: 30, completion_tokens: 8 },
+      });
+    },
+    deadline: signal,
+  });
+
+  const q: Question = {
+    role: 'orchestrator',
+    instructions: 'Classify and answer if read_inference',
+    options: { inspect: 'Inspect', read_inference: 'Answer' },
+    includeAnswer: true,
+    state: { text: 'How many lines in Vision?' },
+  };
+  const first = await gateway(q);
+  assert.equal(first.choice, 'read_inference');
+  assert.equal(first.answer, 'Vision has 90 lines.');
+  const rf = bodies[0]!.response_format as { json_schema: { name: string; schema: { required: string[] } } };
+  assert.equal(rf.json_schema.name, 'proposal_with_answer');
+  assert.deepEqual(rf.json_schema.schema.required, ['choice', 'answer']);
+
+  const second = await gateway(q);
+  assert.equal(second.choice, 'inspect');
+  assert.equal('answer' in second, false);
+
+  await assert.rejects(gateway(q), { message: 'Invalid ChatCompletions response' });
+});

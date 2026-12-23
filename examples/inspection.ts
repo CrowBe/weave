@@ -139,6 +139,7 @@ export function workspace(
     weft,
     fastContextBytes,
     minFastConfidence,
+    unifiedRouting,
   }: {
     traceId?: string;
     root?: string;
@@ -146,6 +147,7 @@ export function workspace(
     weft?: WeftPort;
     fastContextBytes?: number;
     minFastConfidence?: number;
+    unifiedRouting?: boolean;
   } = {},
 ) {
   const authority = createGrantAuthority();
@@ -179,7 +181,8 @@ export function workspace(
     ...(weft ? { weft } : {}),
     ...(fastContextBytes === undefined ? {} : { fastContextBytes }),
     ...(minFastConfidence === undefined ? {} : { minFastConfidence }),
-    disclosedModels: ['fixture', 'subq-snap-1.3', 'subq-savant-1.4'],
+    ...(unifiedRouting ? { unifiedRouting: true } : {}),
+    disclosedModels: ['fixture', 'subq-snap-1.3', 'subq-savant-1.5'],
     reads,
     ...(path === ':memory:' ? {} : { archive: localArchive(host, path + '.reports') }),
     manifestText: (ref) => manifestBodies.get(ref),

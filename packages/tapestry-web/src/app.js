@@ -17,10 +17,16 @@ export function start(newKey, schedule) {
     return button;
   }
   function paint(view) {
+    const unifiedModels =
+      view.models &&
+      view.models.interaction === view.models.orchestrator &&
+      view.models.fast_decision === view.models.orchestrator;
     $('#mode').textContent = view.failed
       ? 'Processing stopped · restart to recover'
       : view.models
-        ? '● Online · 4 roles live'
+        ? unifiedModels
+          ? '● Online · 2-tier unified'
+          : '● Online · 4 roles live'
         : view.live
           ? '● SubQ · live'
           : '● Offline · local fixtures';
@@ -32,12 +38,17 @@ export function start(newKey, schedule) {
     if (modelBar) {
       if (view.models) {
         modelBar.hidden = false;
-        const roles = [
-          ['Chat (CF via cf)', view.models.interaction],
-          ['Fast Decision (SubQ)', view.models.fast_decision],
-          ['Orchestrator (SubQ)', view.models.orchestrator],
-          ['Implementation (Meta)', view.models.action],
-        ];
+        const roles = unifiedModels
+          ? [
+              ['Control Plane (SubQ Unified)', view.models.orchestrator],
+              ['Action (Meta)', view.models.action],
+            ]
+          : [
+              ['Chat', view.models.interaction],
+              ['Fast Decision', view.models.fast_decision],
+              ['Orchestrator', view.models.orchestrator],
+              ['Action', view.models.action],
+            ];
         modelBar.replaceChildren(
           ...roles.map(([label, model]) => {
             const chip = element('span', '');

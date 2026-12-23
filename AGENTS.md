@@ -9,7 +9,7 @@
 
 ## Core architectural rules
 
-- **Single-writer control plane:** All durable state mutations go through Loom's deterministic Runtime Committer with explicit expected watermarks and scoped control/branch revisions. Never introduce dual writers between Interaction, Fast Decisioning, Orchestration, or Tapestry.
+- **Single-writer control plane:** All durable state mutations go through Loom's deterministic Runtime Committer with explicit expected watermarks and scoped control/branch revisions. Never introduce dual writers between the unified Control Plane (Orchestrator), optional thin specialist accelerators (decision, extraction, embedding, UCE, tabular models), Action threads, or Tapestry.
 - **No model owns the loop:** Keep Weave independent of any model, provider, or tool protocol. Treat model outputs as typed observations or proposals, never as implicit authority.
 - **Deterministic policy bounds judgment:** Grants, spending limits, permissions, destructive-effect gates, baseline attention rules, and revision checks stay in deterministic runtime code. Dismissing or deferring a card never grants authority.
 - **Close races structurally:** Enforce ordered unclassified-input fences (`classified_through_seq`) with bounded failure degradation, watermark-gated publication, pre-effect revalidation for every consequential effect, explicit `uncertain_effect` settlement reconciliation, withdrawal of queued stale output, and explicit correction of already-delivered stale claims.

@@ -66,19 +66,23 @@ An immutable, inspectable record of an interpreted dispatch or decision: source 
 
 ### Interaction
 
-The low-latency conversational role that acknowledges Outbox receipt accurately, renders supplied Inbox items and questions, and handles simple social turns or direct read-only answers already present in the disclosed workspace projection—keeping heavy reasoning, retrieval, and execution off the conversational path.
+The conversational presentation role that acknowledges Outbox receipt accurately, renders supplied Inbox items and questions, and delivers direct replies. In Loom's default 2-tier unified control plane, Interaction shares the Central Orchestrator's prefix-cached model stream; a separate lightweight Interaction model remains optional behind the gateway.
 
 ### Tight read-inference loop
 
-The lightweight read-only path used when a user asks a question that requires deeper cross-objective or artifact-aware reasoning beyond Interaction's disclosed projection. Routes directly into the Central High-Context Orchestrator to produce a grounded answer without full planning or Action execution overhead, while honoring active fences and revisions.
+The lightweight read-only path used when a user asks a cross-objective or artifact-aware question. Under unified routing, the Central Orchestrator classifies and answers in one prefix-cached call (verified against `asked`-time objective revisions and watermarks at bind time); if state mutates mid-flight or split routing is configured, Loom dispatches a dedicated read-only Orchestrator call without full planning or Action overhead, honoring active fences and revisions.
 
 ### Fast High-Context Decision Layer
 
-The parallel, low-latency, structured inference role operating over a compact, bounded, cache-friendly active-workspace projection (active objective summaries, open cards/questions, recent turns). Handles message routing/binding (`0/1/N` objectives, `social_noop`, `new_objective`, `read_inference`), immediate watermark advancement proposals, wake/escalation triage, contradiction detection, topic-focus signals, and narrow disambiguation proposals. Proposes typed transitions; never owns plans or final publications.
+An optional, parallel, low-latency structured inference accelerator (e.g., a dedicated decision model) operating over a compact, bounded active-workspace projection for sub-second mid-flight interrupt/contradiction guards, wake triage, or opt-in two-hop message routing. Proposes typed transitions or signals; never owns plans, state mutations, or final publications.
+
+### Thin specialist accelerator
+
+A non-integral, individually toggleable foundation or statistical model attached at a narrow Gateway, Context, or guard port—such as a decision model, extraction model, embedding model, Universal Concept Encoder (UCE), or tabular model—introduced only when Gauge evaluation demonstrates measurable gains over the unified 2-tier baseline.
 
 ### Orchestrator
 
-The central, high-context deep-reasoning supervisor. Reads globally across active objectives, evidence, and artifacts to answer tight read-inference queries, plan, steer, redirect, correct misbound messages, synthesize partial results, escalate models, manage Inbox meaning, and judge objective satisfaction vs. assignment completion. Submits objective- and branch-scoped optimistic commits to the Runtime Committer so deep reasoning on one objective never blocks unrelated work.
+The central, high-context control-plane supervisor (unified with conversation and single-call routing by default). Reads globally across active objectives, evidence, and artifacts over a shared radix-tree prefix cache to converse, route, answer read-inference queries, plan, steer, redirect, correct misbound messages, synthesize partial results, manage Inbox meaning, and judge objective satisfaction vs. assignment completion. Submits objective- and branch-scoped optimistic commits to the Runtime Committer so deep reasoning on one objective never blocks unrelated work, while delegating bounded execution to dedicated Action threads.
 
 ### Context system
 

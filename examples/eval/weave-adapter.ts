@@ -92,6 +92,7 @@ export interface WeaveAdapterOptions {
   readonly maxCalls?: number;
   readonly historyOverride?: number;
   readonly fastContextBytesOverride?: number;
+  readonly unifiedRouting?: boolean;
   readonly repoRoot?: string;
   readonly elapsedNow?: () => number;
 }
@@ -544,6 +545,7 @@ export class WeaveAdapter implements HarnessAdapter {
       'muse-spark-1.2-contributor',
       'subq-snap-1.3',
       'subq-savant-1.4',
+      'subq-savant-1.5',
     ];
 
     const pushWeftRecord = (record: WeftRecordShape): void => {
@@ -862,6 +864,7 @@ export class WeaveAdapter implements HarnessAdapter {
       traceId,
       ...(effectiveMaxCalls === undefined ? {} : { maxCalls: effectiveMaxCalls }),
       fastContextBytes,
+      ...(this.options.unifiedRouting ? { unifiedRouting: true } : {}),
       weft: weftPort,
       disclosedModels,
       reads,

@@ -2,11 +2,27 @@ import { chatCompletions, routeRoles, subq, type Gateway, type Question, type Ro
 import type { CallTelemetry, ContentClass } from './schema.ts';
 
 export const META_CHAT_COMPLETIONS_URL = 'https://api.meta.ai/v1/chat/completions';
+export const SUBQ_CHAT_COMPLETIONS_URL = 'https://api.subq.ai/v1/chat/completions';
 export const DEFAULT_META_FAST_MODEL = 'muse-ember-1.1';
 export const DEFAULT_META_ORCHESTRATOR_MODEL = 'muse-ember-1.1';
 export const DEFAULT_META_ACTION_MODEL = 'muse-ember-1.1';
 export const SUBQ_FAST_MODEL = 'subq-snap-1.3';
-export const SUBQ_ORCHESTRATOR_MODEL = 'subq-savant-1.4';
+export const SUBQ_ORCHESTRATOR_MODEL = 'subq-savant-1.5';
+
+export interface SubqSavantGatewayOptions {
+  readonly subqApiKey: string;
+  readonly model?: string;
+  readonly reasoningEffort?: 'low' | 'medium' | 'high' | 'max';
+  readonly url?: string;
+  readonly sessionId?: string;
+  readonly secretsToBlock?: readonly string[];
+  readonly maxRateLimitRetries?: number;
+  readonly maxResponseBytes?: number;
+  readonly post?: (url: string, init: RequestInit) => Promise<Response>;
+  readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  readonly deadline?: (question: Question) => AbortSignal;
+  readonly now?: () => number;
+}
 
 export interface SubqMetaGatewayOptions {
   readonly subqApiKey: string;
@@ -14,6 +30,26 @@ export interface SubqMetaGatewayOptions {
   readonly contentClass: ContentClass;
   readonly actionModel?: string;
   readonly actionReasoningEffort?: 'low' | 'medium' | 'high' | 'max';
+  readonly metaUrl?: string;
+  readonly sessionId?: string;
+  readonly secretsToBlock?: readonly string[];
+  readonly maxRateLimitRetries?: number;
+  readonly maxResponseBytes?: number;
+  readonly post?: (url: string, init: RequestInit) => Promise<Response>;
+  readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  readonly deadline?: (question: Question) => AbortSignal;
+  readonly now?: () => number;
+}
+
+export interface SubqSavantMetaGatewayOptions {
+  readonly subqApiKey: string;
+  readonly metaApiKey: string;
+  readonly contentClass: ContentClass;
+  readonly savantModel?: string;
+  readonly savantReasoningEffort?: 'low' | 'medium' | 'high' | 'max';
+  readonly actionModel?: string;
+  readonly actionReasoningEffort?: 'low' | 'medium' | 'high' | 'max';
+  readonly subqUrl?: string;
   readonly metaUrl?: string;
   readonly sessionId?: string;
   readonly secretsToBlock?: readonly string[];
@@ -173,6 +209,212 @@ export function createSubqMetaGateway(options: SubqMetaGatewayOptions): Instrume
     interaction: metaActionGateway,
     fast_decision: subqGateway,
     orchestrator: subqGateway,
+    action: metaActionGateway,
+  });
+
+  const telemetry: CallTelemetry[] = [];
+  let nextCallIndex = 0;
+  const gateway: Gateway = async (question, signal) => {
+    const serialized = serializeQuestionPayload(question);
+    const disclosedBytes = Buffer.byteLength(serialized);
+    assertNoLeakedSecrets(
+      question.instructions +
+        '\n' +
+        serialized +
+        (question.prefix ? '\n' + (JSON.stringify(question.state) ?? 'null') : ''),
+      blocked,
+    );
+    const start = now();
+    const callIndex = nextCallIndex++;
+    try {
+      const decision = await routed(question, signal);
+      telemetry.push({
+        call_index: callIndex,
+        role: question.role,
+        model: decision.model,
+        latency_ms: Math.max(0, Math.round(now() - start)),
+        disclosed_bytes: disclosedBytes,
+        input_tokens: decision.inputTokens,
+        output_tokens: decision.outputTokens,
+        cached_tokens: decision.cachedTokens ?? 0,
+        reasoning_tokens: decision.reasoningTokens ?? 0,
+        ok: true,
+      });
+      return decision;
+    } catch (error) {
+      telemetry.push({
+        call_index: callIndex,
+        role: question.role,
+        model: models[question.role],
+        latency_ms: Math.max(0, Math.round(now() - start)),
+        disclosed_bytes: disclosedBytes,
+        input_tokens: 0,
+        output_tokens: 0,
+        cached_tokens: 0,
+        reasoning_tokens: 0,
+        ok: false,
+        error: error instanceof Error ? error.message : 'Inference call failed',
+      });
+      throw error;
+    }
+  };
+
+  return { gateway, telemetry, models };
+}
+
+export function createSubqSavantGateway(options: SubqSavantGatewayOptions): InstrumentedGateway {
+  const subqApiKey = options.subqApiKey.trim();
+  if (!subqApiKey || /[\r\n]/.test(subqApiKey)) {
+    throw new Error('SUBQ_API_KEY must be a non-empty single-line token');
+  }
+  const model = (options.model ?? SUBQ_ORCHESTRATOR_MODEL).trim();
+  if (!model) {
+    throw new Error('SubQ Savant model must be non-empty');
+  }
+  const models: Record<Role, string> = {
+    interaction: model,
+    fast_decision: model,
+    orchestrator: model,
+    action: model,
+  };
+  const blocked = [subqApiKey, ...(options.secretsToBlock ?? [])].filter((s) => s.length >= 8);
+  const url = options.url ?? SUBQ_CHAT_COMPLETIONS_URL;
+  const post = options.post ?? fetch;
+  const sleep = options.sleep ?? defaultSleep;
+  const deadline = options.deadline ?? defaultDeadline;
+  const maxRateLimitRetries = options.maxRateLimitRetries ?? 3;
+  const now = options.now ?? (() => performance.now());
+  const sessionId = options.sessionId?.trim();
+
+  const savantGateway = chatCompletions({
+    url,
+    key: subqApiKey,
+    model,
+    reasoningEffort: options.reasoningEffort ?? 'low',
+    ...(sessionId ? { headers: { 'x-session-id': sessionId } } : {}),
+    ...(options.maxResponseBytes !== undefined ? { maxResponseBytes: options.maxResponseBytes } : {}),
+    post,
+    deadline,
+    sleep,
+    maxRateLimitRetries,
+  });
+
+  const telemetry: CallTelemetry[] = [];
+  let nextCallIndex = 0;
+  const gateway: Gateway = async (question, signal) => {
+    const serialized = serializeQuestionPayload(question);
+    const disclosedBytes = Buffer.byteLength(serialized);
+    assertNoLeakedSecrets(
+      question.instructions +
+        '\n' +
+        serialized +
+        (question.prefix ? '\n' + (JSON.stringify(question.state) ?? 'null') : ''),
+      blocked,
+    );
+    const start = now();
+    const callIndex = nextCallIndex++;
+    try {
+      const decision = await savantGateway(question, signal);
+      telemetry.push({
+        call_index: callIndex,
+        role: question.role,
+        model: decision.model,
+        latency_ms: Math.max(0, Math.round(now() - start)),
+        disclosed_bytes: disclosedBytes,
+        input_tokens: decision.inputTokens,
+        output_tokens: decision.outputTokens,
+        cached_tokens: decision.cachedTokens ?? 0,
+        reasoning_tokens: decision.reasoningTokens ?? 0,
+        ok: true,
+      });
+      return decision;
+    } catch (error) {
+      telemetry.push({
+        call_index: callIndex,
+        role: question.role,
+        model,
+        latency_ms: Math.max(0, Math.round(now() - start)),
+        disclosed_bytes: disclosedBytes,
+        input_tokens: 0,
+        output_tokens: 0,
+        cached_tokens: 0,
+        reasoning_tokens: 0,
+        ok: false,
+        error: error instanceof Error ? error.message : 'Inference call failed',
+      });
+      throw error;
+    }
+  };
+
+  return { gateway, telemetry, models };
+}
+
+export function createSubqSavantMetaGateway(options: SubqSavantMetaGatewayOptions): InstrumentedGateway {
+  const subqApiKey = options.subqApiKey.trim();
+  const metaApiKey = options.metaApiKey.trim();
+  if (!subqApiKey || /[\r\n]/.test(subqApiKey)) {
+    throw new Error('SUBQ_API_KEY must be a non-empty single-line token');
+  }
+  if (!metaApiKey || /[\r\n]/.test(metaApiKey)) {
+    throw new Error('META_API_KEY must be a non-empty single-line token');
+  }
+  const savantModel = (options.savantModel ?? SUBQ_ORCHESTRATOR_MODEL).trim();
+  const actionModel = (options.actionModel ?? DEFAULT_META_ACTION_MODEL).trim();
+  if (!savantModel || !actionModel) {
+    throw new Error('SubQ Savant and Meta action models must be non-empty');
+  }
+  if (
+    isContributorModel(actionModel) &&
+    options.contentClass !== 'public' &&
+    options.contentClass !== 'non_sensitive'
+  ) {
+    throw new Error('Meta contributor models require content_class public or non_sensitive');
+  }
+  const models: Record<Role, string> = {
+    interaction: savantModel,
+    fast_decision: savantModel,
+    orchestrator: savantModel,
+    action: actionModel,
+  };
+  const blocked = [subqApiKey, metaApiKey, ...(options.secretsToBlock ?? [])].filter((s) => s.length >= 8);
+  const subqUrl = options.subqUrl ?? SUBQ_CHAT_COMPLETIONS_URL;
+  const metaUrl = options.metaUrl ?? META_CHAT_COMPLETIONS_URL;
+  const post = options.post ?? fetch;
+  const sleep = options.sleep ?? defaultSleep;
+  const deadline = options.deadline ?? defaultDeadline;
+  const maxRateLimitRetries = options.maxRateLimitRetries ?? 3;
+  const now = options.now ?? (() => performance.now());
+  const sessionId = options.sessionId?.trim();
+
+  const savantGateway = chatCompletions({
+    url: subqUrl,
+    key: subqApiKey,
+    model: savantModel,
+    reasoningEffort: options.savantReasoningEffort ?? 'low',
+    ...(sessionId ? { headers: { 'x-session-id': sessionId } } : {}),
+    ...(options.maxResponseBytes !== undefined ? { maxResponseBytes: options.maxResponseBytes } : {}),
+    post,
+    deadline,
+    sleep,
+    maxRateLimitRetries,
+  });
+  const metaActionGateway = chatCompletions({
+    url: metaUrl,
+    key: metaApiKey,
+    model: actionModel,
+    reasoningEffort: options.actionReasoningEffort ?? 'low',
+    ...(sessionId ? { promptCacheKey: sessionId, headers: { 'x-session-id': sessionId } } : {}),
+    ...(options.maxResponseBytes !== undefined ? { maxResponseBytes: options.maxResponseBytes } : {}),
+    post,
+    deadline,
+    sleep,
+    maxRateLimitRetries,
+    allowJsonObjectFallback: true,
+  });
+  const routed = routeRoles({
+    interaction: savantGateway,
+    fast_decision: savantGateway,
+    orchestrator: savantGateway,
     action: metaActionGateway,
   });
 

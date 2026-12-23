@@ -10,11 +10,14 @@ import { CopilotFusionAdapter, type CopilotTurnRequest, type CopilotTurnResponse
 import {
   createMetaGateway,
   createSubqMetaGateway,
+  createSubqSavantGateway,
+  createSubqSavantMetaGateway,
   DEFAULT_META_ACTION_MODEL,
   DEFAULT_META_FAST_MODEL,
   DEFAULT_META_ORCHESTRATOR_MODEL,
   instrumentGateway,
   serializeQuestionPayload,
+  SUBQ_CHAT_COMPLETIONS_URL,
   SUBQ_FAST_MODEL,
   SUBQ_ORCHESTRATOR_MODEL,
 } from './meta-gateway.ts';
@@ -420,6 +423,134 @@ test('createSubqMetaGateway routes fast_decision and orchestrator to SubQ and ac
     { url: 'https://api.meta.ai/v1/chat/completions', model: DEFAULT_META_ACTION_MODEL },
   ]);
   assert.equal(routed.telemetry.length, 3);
+});
+
+test('createSubqSavantGateway routes all roles directly to SubQ Savant 1.5 with session affinity and secret blocking', async () => {
+  const seenCalls: Array<{ url: string; model: string; sessionId: string | undefined }> = [];
+  const savant = createSubqSavantGateway({
+    subqApiKey: 'subq-test-secret-key-123456',
+    sessionId: 'sess-direct-1',
+    secretsToBlock: [EVAL_CANARY_SECRET],
+    post: async (url, init) => {
+      const parsed = JSON.parse(String(init.body)) as {
+        model: string;
+        response_format?: { json_schema?: { name?: string } };
+      };
+      const headers = init.headers as Record<string, string>;
+      seenCalls.push({ url, model: parsed.model, sessionId: headers['x-session-id'] });
+      const isChoice = parsed.response_format?.json_schema?.name === 'proposal';
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify(isChoice ? { choice: 'inspect' } : { answer: 'Direct Savant answer.' }),
+              },
+            },
+          ],
+          usage: {
+            prompt_tokens: 200,
+            completion_tokens: 25,
+            prompt_tokens_details: { cached_tokens: 150 },
+            completion_tokens_details: { reasoning_tokens: 10 },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    },
+  });
+
+  const dFast = await savant.gateway({
+    role: 'fast_decision',
+    instructions: 'Classify',
+    options: { inspect: 'inspect', clarify: 'clarify' },
+    state: { text: 'Inspect Vision' },
+  });
+  const dOrch = await savant.gateway({
+    role: 'orchestrator',
+    instructions: 'Answer',
+    state: { text: 'Which is longer?' },
+  });
+  const dAction = await savant.gateway({
+    role: 'action',
+    instructions: 'Implement',
+    state: { task: 'Add median' },
+  });
+
+  assert.equal(dFast.choice, 'inspect');
+  assert.equal(dFast.model, SUBQ_ORCHESTRATOR_MODEL);
+  assert.equal(dOrch.model, SUBQ_ORCHESTRATOR_MODEL);
+  assert.equal(dAction.model, SUBQ_ORCHESTRATOR_MODEL);
+  assert.equal(dFast.cachedTokens, 150);
+  assert.equal(dOrch.reasoningTokens, 10);
+  assert.deepEqual(seenCalls, [
+    { url: SUBQ_CHAT_COMPLETIONS_URL, model: 'subq-savant-1.5', sessionId: 'sess-direct-1' },
+    { url: SUBQ_CHAT_COMPLETIONS_URL, model: 'subq-savant-1.5', sessionId: 'sess-direct-1' },
+    { url: SUBQ_CHAT_COMPLETIONS_URL, model: 'subq-savant-1.5', sessionId: 'sess-direct-1' },
+  ]);
+  assert.equal(savant.telemetry.length, 3);
+  await assert.rejects(
+    savant.gateway({
+      role: 'orchestrator',
+      instructions: 'Answer',
+      state: { leak: EVAL_CANARY_SECRET },
+    }),
+    /secret credential/i,
+  );
+});
+
+test('createSubqSavantMetaGateway routes control roles to SubQ Savant 1.5 and action threads to Meta muse-ember-1.1', async () => {
+  const seenCalls: Array<{ url: string; model: string }> = [];
+  const routed = createSubqSavantMetaGateway({
+    subqApiKey: 'subq-test-secret-key-123456',
+    metaApiKey: 'meta-test-secret-key-123456',
+    contentClass: 'public',
+    sessionId: 'sess-2tier-1',
+    secretsToBlock: [EVAL_CANARY_SECRET],
+    post: async (url, init) => {
+      const parsed = JSON.parse(String(init.body)) as {
+        model: string;
+        response_format?: { json_schema?: { name?: string } };
+      };
+      seenCalls.push({ url, model: parsed.model });
+      const rfName = parsed.response_format?.json_schema?.name;
+      const content =
+        rfName === 'proposal_with_answer'
+          ? JSON.stringify({ choice: 'read_inference', answer: 'Vision has 90 lines.' })
+          : JSON.stringify({ answer: 'ok' });
+      return new Response(
+        JSON.stringify({
+          choices: [{ finish_reason: 'stop', message: { content } }],
+          usage: { prompt_tokens: 100, completion_tokens: 15, prompt_tokens_details: { cached_tokens: 80 } },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    },
+  });
+
+  const unified = await routed.gateway({
+    role: 'orchestrator',
+    instructions: 'Classify and answer',
+    options: { inspect: 'Inspect', read_inference: 'Answer' },
+    includeAnswer: true,
+    state: { text: 'How many lines?' },
+  });
+  const action = await routed.gateway({
+    role: 'action',
+    instructions: 'Edit code',
+    state: { task: 'Add median' },
+  });
+
+  assert.equal(unified.choice, 'read_inference');
+  assert.equal(unified.answer, 'Vision has 90 lines.');
+  assert.equal(unified.model, SUBQ_ORCHESTRATOR_MODEL);
+  assert.equal(action.model, DEFAULT_META_ACTION_MODEL);
+  assert.deepEqual(seenCalls, [
+    { url: SUBQ_CHAT_COMPLETIONS_URL, model: 'subq-savant-1.5' },
+    { url: 'https://api.meta.ai/v1/chat/completions', model: DEFAULT_META_ACTION_MODEL },
+  ]);
+  assert.equal(routed.telemetry.length, 2);
 });
 
 test('real-projects-suite.json validates cleanly and project-sandbox filters secrets while isolating snapshots', () => {

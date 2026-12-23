@@ -71,6 +71,7 @@ export interface Ports {
   fastContextBytes?: number;
   prefixCompaction?: PrefixCompactionConfig;
   minFastConfidence?: number;
+  unifiedRouting?: boolean;
   weft?: WeftPort;
   disclosedModels?: readonly string[];
   archive?: ArchivePort;
@@ -425,17 +426,35 @@ class RuntimeCommitter {
       const chat = route && input.command.kind === 'chat' ? { text: input.command.text, role: route.role } : undefined;
       const cancel = input.interaction?.kind === 'cancel' ? s.objectives[input.interaction.id - 1] : undefined;
       let queryScope: { ids: number[]; targeted: boolean } | undefined;
+      let directAnswer: { answer: string; answerScope: Scope[] } | undefined;
       if (input.route === 'read_inference' && input.command.kind === 'chat') {
         const mentioned = [...new Set(reportNumbers(input.command.text))].filter((id) => !!s.objectives[id - 1]);
         queryScope = mentioned.length
           ? { ids: mentioned, targeted: true }
           : { ids: s.objectives.map((o) => o.id), targeted: false };
+        if (input.routeAnswer && input.routeAnswerScope) {
+          const reports = queryScope.ids.map((id) => s.objectives[id - 1]).filter((o): o is Objective => !!o);
+          const settled = reports.every((o) => !['reading', 'queued'].includes(objectiveStatus(o)));
+          const askedById = new Map(input.routeAnswerScope.map((item) => [item.id, item]));
+          const countMatches = queryScope.targeted || input.routeAnswerScope.length === s.objectives.length;
+          const fresh =
+            settled &&
+            countMatches &&
+            reports.every((o) => {
+              const prev = askedById.get(o.id);
+              return prev !== undefined && prev.rev === o.rev && prev.watermark === o.watermark;
+            });
+          if (fresh) {
+            directAnswer = { answer: input.routeAnswer, answerScope: reports.map(scope) };
+          }
+        }
       }
       this.commit({
         kind: 'bound',
         seq: input.seq,
         route: input.route,
         ...(queryScope ? { queryScope } : {}),
+        ...(directAnswer ? directAnswer : {}),
         packets: chat ? packets.map((p) => recordBasis(p, chat)) : packets,
         ...(cancel ? { expected: scope(cancel) } : {}),
       });
@@ -677,7 +696,8 @@ export class Loom {
     if (command.kind !== 'chat') throw new Error('Expected chat');
     const fastContextBytes = this.ports.fastContextBytes ?? 786_432;
     if (task.kind === 'route') {
-      const fast = s.attempts(task) < 2 && !s.escalatedRoutes.has(task.seq);
+      const unified = this.ports.unifiedRouting === true;
+      const fast = !unified && s.attempts(task) < 2 && !s.escalatedRoutes.has(task.seq);
       const role: Question['role'] = fast ? 'fast_decision' : 'orchestrator';
       const { state, prefix, disclosedBytes, omitted, includedIds } = project(
         s,
@@ -690,8 +710,10 @@ export class Loom {
         question: {
           role,
           options: routing,
-          instructions:
-            'Classify this chat message. A redirect names one or more existing reports. Never authorize an effect.',
+          ...(unified ? { includeAnswer: true } : {}),
+          instructions: unified
+            ? 'Classify this chat message. A redirect names one or more existing reports. If choice is read_inference, also answer the user question concisely in answer using only the disclosed objective state, evidence, branch dependencies, and recorded changes; otherwise set answer to an empty string. Do not invent facts or authorize an effect.'
+            : 'Classify this chat message. A redirect names one or more existing reports. Never authorize an effect.',
           state,
           prefix,
         },
@@ -740,6 +762,9 @@ export class Loom {
           if (typeof result.choice === 'string' && Object.hasOwn(question.options, result.choice))
             decision = {
               choice: result.choice,
+              ...(question.includeAnswer && typeof result.answer === 'string' && result.answer.trim()
+                ? { answer: result.answer.trim() }
+                : {}),
               model: result.model,
               inputTokens: result.inputTokens,
               outputTokens: result.outputTokens,

@@ -123,6 +123,8 @@ export type Input = Receipt & {
     | { kind: 'stop'; approvals: Scope[] }
     | { kind: 'waiting'; seq: number; stalled: boolean };
   route?: Route;
+  routeAnswer?: string;
+  routeAnswerScope?: Scope[];
   stalled?: boolean;
   bound?: boolean;
 };
@@ -199,6 +201,8 @@ export type Event =
       route: Route;
       packets: Packet[];
       queryScope?: { ids: number[]; targeted: boolean };
+      answer?: string;
+      answerScope?: Scope[];
       expected?: Scope;
     }
   | { kind: 'inspected'; scope: Scope | ReadScope; evidence: Evidence | null; problem?: ReadProblem }
@@ -717,12 +721,22 @@ export class State {
     return (!task.targeted && task.scope.length !== this.objectives.length) || task.scope.some((s) => !this.current(s));
   }
 
-  private settle(task: Task, decision: Decision | null, lowConfidence = false) {
+  private settle(
+    task: Task,
+    decision: Decision | null,
+    lowConfidence = false,
+    askedObjectives?: readonly RequestObjectiveSummary[],
+  ) {
     if (task.kind === 'route') {
       const input = this.outbox[task.seq - 1]!;
       if (lowConfidence) this.escalatedRoutes.add(task.seq);
-      else if (decision?.choice) input.route = decision.choice as Route;
-      else if (this.attempts(task) >= 3) this.stall(task.seq);
+      else if (decision?.choice) {
+        input.route = decision.choice as Route;
+        if (decision.choice === 'read_inference' && decision.answer && askedObjectives) {
+          input.routeAnswer = decision.answer;
+          input.routeAnswerScope = askedObjectives.map(({ id, rev, watermark }) => ({ id, rev, watermark }));
+        }
+      } else if (this.attempts(task) >= 3) this.stall(task.seq);
       return;
     }
     if (this.staleQuery(task)) {
@@ -943,10 +957,11 @@ export class State {
       }
       case 'decided': {
         this.unsettled.delete(event.request);
-        const { task } = this.requests[event.request]!;
+        const req = this.requests[event.request]!;
+        const { task } = req;
         const obsolete = (task.kind === 'read_inference' && this.staleQuery(task)) || !!event.lowConfidence;
         this.results.push({ ...event, obsolete });
-        this.settle(task, event.decision, !!event.lowConfidence);
+        this.settle(task, event.decision, !!event.lowConfidence, req.objectives);
         break;
       }
       case 'bound': {
@@ -956,8 +971,12 @@ export class State {
         if (route === 'cancel' && direct?.kind === 'cancel')
           this.interact(seq, { ...direct, ...(event.expected ? { expected: event.expected } : {}) });
         else if (route === 'read_inference') {
-          const queryScope = event.queryScope ?? { ids: this.objectives.map((o) => o.id), targeted: false };
-          this.pendingQueries.set(seq, { ...queryScope, wait: [] });
+          if (event.answer && event.answerScope) {
+            this.say(seq, event.answer, event.answerScope);
+          } else {
+            const queryScope = event.queryScope ?? { ids: this.objectives.map((o) => o.id), targeted: false };
+            this.pendingQueries.set(seq, { ...queryScope, wait: [] });
+          }
         } else if (route === 'status') {
           const status = this.objectives
             .map((o) => '#' + o.id + ' ' + o.source + ' · ' + nextMove(o).reason)

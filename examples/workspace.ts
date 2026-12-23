@@ -6,8 +6,8 @@ import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { Gateway, TranscriptMessage } from '@weave/gateway';
 import { liveGateway, workspace, fixture } from './inspection.ts';
-import { DEFAULT_CF_CHAT_MODEL, createOnlineWorkspaceGateway, type OnlineModelMap } from './live-workspace-gateway.ts';
-import { DEFAULT_META_ACTION_MODEL } from './eval/meta-gateway.ts';
+import { createOnlineWorkspaceGateway, type OnlineModelMap } from './live-workspace-gateway.ts';
+import { DEFAULT_META_ACTION_MODEL, SUBQ_ORCHESTRATOR_MODEL } from './eval/meta-gateway.ts';
 import { ImplementationManager, type ImplementationRunView } from './workspace-implement.ts';
 
 const assets = new Map([
@@ -19,7 +19,9 @@ const assets = new Map([
 export interface OnlineWorkspaceConfig {
   readonly subqApiKey: string;
   readonly metaApiKey: string;
+  readonly savantModel?: string;
   readonly cfModel?: string;
+  readonly useSnapFastDecision?: boolean;
   readonly actionModel?: string;
   readonly gateway?: Gateway;
   readonly models?: OnlineModelMap;
@@ -64,6 +66,7 @@ export function serve(
   const { loom, port } = workspace(path, (question, signal) => activeGateway(question, signal), undefined, {
     traceId,
     ...(maxCalls === undefined ? {} : { maxCalls }),
+    ...(online ? { unifiedRouting: true } : {}),
   });
   const sessionId = port.decisions().trace_id ?? traceId;
   if (online) {
@@ -74,7 +77,9 @@ export function serve(
       const wired = createOnlineWorkspaceGateway({
         subqApiKey: online.subqApiKey,
         metaApiKey: online.metaApiKey,
+        ...(online.savantModel ? { savantModel: online.savantModel } : {}),
         ...(online.cfModel ? { cfModel: online.cfModel } : {}),
+        ...(online.useSnapFastDecision ? { useSnapFastDecision: true } : {}),
         ...(online.actionModel ? { actionModel: online.actionModel } : {}),
         sessionId,
       });
@@ -167,37 +172,63 @@ export function serve(
     onlinePending++;
     try {
       const current = port.read();
+      const recentChat = extraChat.slice(-6).map((m) => ({ from: m.from, text: m.text }));
       const summaryState = {
         text,
         existingReports: current.cards.map((c) => ({ id: c.id, source: c.source, status: c.status })),
         activeImplementations: implManager?.list().map((r) => ({ id: r.id, status: r.status, prompt: r.prompt })) ?? [],
+        recentChat,
       };
       let lane: 'chat' | 'inspect' | 'implement' = 'chat';
-      let routedBy = activeModels?.fast_decision ?? 'fast_decision';
+      let routedBy = activeModels?.orchestrator ?? 'orchestrator';
+      let directReply: string | undefined;
+      let directRole: 'orchestrator' | 'interaction' = 'orchestrator';
+      const unifiedControlPlane =
+        activeModels !== undefined &&
+        activeModels.interaction === activeModels.orchestrator &&
+        activeModels.fast_decision === activeModels.orchestrator;
+      const routeInstructions = unifiedControlPlane
+        ? [
+            'Classify this user workspace message into chat, inspect, or implement.',
+            'Choose inspect only for Vision/Architecture/Glossary/Repository inspection, #N report redirects, Status, or questions about existing reports.',
+            'Choose implement for code writing, editing, fixing, refactoring, or running tests/checks.',
+            'Otherwise choose chat and provide a concise, friendly 2-4 sentence reply in answer (never invent completed actions or file edits); for inspect or implement set answer to an empty string.',
+            `Active models: Control Plane=${activeModels?.orchestrator}, Action=${activeModels?.action}.`,
+            'Workspace layout: Left pane is Conversation; right pane is the Attention Deck showing revisioned Document Inspection cards and sandboxed Implementation cards.',
+          ].join(' ')
+        : 'Classify this user workspace message into chat, inspect, or implement. Choose inspect only for Vision/Architecture/Glossary/Repository inspection, #N report redirects, Status, or questions about existing reports. Choose implement for code writing, editing, fixing, refactoring, or running tests/checks. Otherwise choose chat.';
       try {
         const decision = await activeGateway({
-          role: 'fast_decision',
+          role: unifiedControlPlane ? 'orchestrator' : 'fast_decision',
           options: workspaceRoutes,
-          instructions:
-            'Classify this user workspace message into chat, inspect, or implement. Choose inspect only for Vision/Architecture/Glossary/Repository inspection, #N report redirects, Status, or questions about existing reports. Choose implement for code writing, editing, fixing, refactoring, or running tests/checks. Otherwise choose chat.',
+          ...(unifiedControlPlane ? { includeAnswer: true } : {}),
+          instructions: routeInstructions,
           state: summaryState,
         });
         if (decision.choice === 'inspect' || decision.choice === 'implement' || decision.choice === 'chat') {
           lane = decision.choice;
           routedBy = decision.model;
+          if (decision.choice === 'chat' && decision.answer?.trim()) {
+            directReply = decision.answer.trim();
+            directRole = 'orchestrator';
+          }
         }
       } catch {
         try {
           const fallback = await activeGateway({
             role: 'orchestrator',
             options: workspaceRoutes,
-            instructions:
-              'Classify this user workspace message into chat, inspect, or implement. Choose inspect only for Vision/Architecture/Glossary/Repository inspection, #N report redirects, Status, or questions about existing reports. Choose implement for code writing, editing, fixing, refactoring, or running tests/checks. Otherwise choose chat.',
+            ...(unifiedControlPlane ? { includeAnswer: true } : {}),
+            instructions: routeInstructions,
             state: summaryState,
           });
           if (fallback.choice === 'inspect' || fallback.choice === 'implement' || fallback.choice === 'chat') {
             lane = fallback.choice;
             routedBy = fallback.model;
+            if (fallback.choice === 'chat' && fallback.answer?.trim()) {
+              directReply = fallback.answer.trim();
+              directRole = 'orchestrator';
+            }
           }
         } catch {
           if (/\b(inspect|vision|architecture|glossary|repository|status)\b|#\d+/i.test(text)) lane = 'inspect';
@@ -231,7 +262,21 @@ export function serve(
           text: `Started sandbox Implementation #${run.id} (routed by ${routedBy}). Planning with ${run.planModel}, then implementing with ${run.actionModel}. Track live progress and diffs in the Attention Deck.`,
           seq,
           reports: [],
-          role: 'fast_decision',
+          role: unifiedControlPlane ? 'orchestrator' : 'fast_decision',
+          model: routedBy,
+          order: ++onlineOrder,
+        });
+        return;
+      }
+
+      if (directReply) {
+        extraChat.push({
+          id: ++onlineMessageId,
+          from: 'loom',
+          text: directReply,
+          seq,
+          reports: [],
+          role: directRole,
           model: routedBy,
           order: ++onlineOrder,
         });
@@ -245,9 +290,9 @@ export function serve(
         const reply = await activeGateway({
           role: 'interaction',
           instructions: [
-            'You are Weave Interaction, the concise, friendly conversational front-end for the Weave multi-model workspace.',
+            'You are Weave Interaction, the concise, friendly conversational front-end for the Weave workspace.',
             'Explain clearly and briefly (2-4 sentences). Never invent completed actions or file edits.',
-            `Active models: Chat=${activeModels?.interaction}, Fast Decision=${activeModels?.fast_decision}, Orchestrator=${activeModels?.orchestrator}, Implementation=${activeModels?.action}.`,
+            `Active models: Control Plane=${activeModels?.orchestrator}, Action=${activeModels?.action}.`,
             'Workspace layout: Left pane is Conversation; right pane is the Attention Deck showing revisioned Document Inspection cards (Vision, Architecture, Glossary, Repository) and sandboxed Implementation cards (diffs, checks, cancel).',
             `Current inspection cards: ${current.cards.length}. Current implementation cards: ${implManager?.list().length ?? 0}.`,
           ].join(' '),
@@ -407,7 +452,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const live = process.argv.includes('--live');
   const subqKey = live ? process.env['SUBQ_API_KEY'] : undefined;
   const metaKey = live ? process.env['META_API_KEY'] : undefined;
-  const cfModel = process.env['WEAVE_CF_MODEL'] || DEFAULT_CF_CHAT_MODEL;
+  const savantModel = process.env['WEAVE_SAVANT_MODEL'] || SUBQ_ORCHESTRATOR_MODEL;
+  const cfModel = process.env['WEAVE_CF_MODEL']?.trim() || undefined;
+  const useSnapFastDecision = process.env['WEAVE_USE_SNAP'] === '1';
   const actionModel = process.env['WEAVE_ACTION_MODEL'] || DEFAULT_META_ACTION_MODEL;
   if (live && !subqKey) throw new Error('Set SUBQ_API_KEY to enable live requests');
   mkdirSync('.local', { recursive: true, mode: 0o700 });
@@ -417,7 +464,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       : 128
     : undefined;
   const onlineConfig: OnlineWorkspaceConfig | undefined =
-    live && subqKey && metaKey ? { subqApiKey: subqKey, metaApiKey: metaKey, cfModel, actionModel } : undefined;
+    live && subqKey && metaKey
+      ? {
+          subqApiKey: subqKey,
+          metaApiKey: metaKey,
+          savantModel,
+          ...(cfModel ? { cfModel } : {}),
+          ...(useSnapFastDecision ? { useSnapFastDecision: true } : {}),
+          actionModel,
+        }
+      : undefined;
   const server = serve(
     live ? '.local/live.sqlite' : '.local/inspection.sqlite',
     onlineConfig ? undefined : subqKey,
@@ -427,7 +483,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   server.listen(5187, '127.0.0.1', () => {
     if (onlineConfig) {
       console.log(
-        `Weave · online (chat=${cfModel} via cf, fast=subq-snap-1.3, orch=subq-savant-1.4, action=${actionModel}) · http://127.0.0.1:5187`,
+        cfModel || useSnapFastDecision
+          ? `Weave · online (chat=${cfModel ?? savantModel}, fast=${useSnapFastDecision ? 'subq-snap-1.3' : savantModel}, orch=${savantModel}, action=${actionModel}) · http://127.0.0.1:5187`
+          : `Weave · online (unified=${savantModel}, action=${actionModel}) · http://127.0.0.1:5187`,
       );
     } else {
       console.log('Weave · ' + (live ? 'SubQ' : 'offline') + ' · http://127.0.0.1:5187');

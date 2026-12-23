@@ -463,7 +463,7 @@ test('live WeftPort validates emitted records, suppresses SQLite replay, resumes
         };
       }
       if (calls === 2) throw new Error('temporary failure');
-      return { ...(await fixture(q)), model: 'subq-savant-1.4', cachedTokens: 6 };
+      return { ...(await fixture(q)), model: 'subq-savant-1.5', cachedTokens: 6 };
     },
     () => 100,
     { traceId: 'trace-live-1', maxCalls: 8, weft: firstPort },
@@ -517,7 +517,7 @@ test('live WeftPort validates emitted records, suppresses SQLite replay, resumes
   assert.deepEqual(read1, read2);
 });
 
-test('cloudflareCfGateway parses cf ai run output and online 4-role workspace routes chat, inspect, and implement lanes', async (t) => {
+test('cloudflareCfGateway parses cf ai run output and online workspace defaults to 2-tier unified while supporting opt-in 4-role splits', async (t) => {
   const cfCalls: Array<{ file: string; args: readonly string[] }> = [];
   const cfGw = cloudflareCfGateway({
     model: DEFAULT_CF_CHAT_MODEL,
@@ -541,10 +541,93 @@ test('cloudflareCfGateway parses cf ai run output and online 4-role workspace ro
   assert.equal(cfCalls[0]?.args[1], 'ai');
   assert.equal(cfCalls[0]?.args[2], 'run');
 
+  const unifiedSeen: Array<{ url: string; rfName?: string }> = [];
+  const unified = createOnlineWorkspaceGateway({
+    subqApiKey: 'subq-test',
+    metaApiKey: 'meta-test',
+    post: async (url, init) => {
+      const body = JSON.parse(String(init.body)) as {
+        response_format?: { json_schema?: { name?: string } };
+      };
+      const rfName = body.response_format?.json_schema?.name;
+      unifiedSeen.push({ url, ...(rfName ? { rfName } : {}) });
+      if (url.includes('api.subq.ai')) {
+        const content =
+          rfName === 'proposal_with_answer'
+            ? JSON.stringify({ choice: 'chat', answer: 'Hello from unified Savant.' })
+            : JSON.stringify({ answer: 'Planned by Savant.' });
+        return Response.json({
+          choices: [{ finish_reason: 'stop', message: { content } }],
+          usage: { prompt_tokens: 8, completion_tokens: 4 },
+        });
+      }
+      return Response.json({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: null,
+              tool_calls: [
+                {
+                  id: 'c1',
+                  type: 'function',
+                  function: { name: 'done', arguments: JSON.stringify({ summary: 'Done.' }) },
+                },
+              ],
+            },
+          },
+        ],
+        usage: { prompt_tokens: 9, completion_tokens: 3 },
+      });
+    },
+  });
+  assert.equal(unified.models.interaction, 'subq-savant-1.5');
+  assert.equal(unified.models.fast_decision, 'subq-savant-1.5');
+  assert.equal(unified.models.orchestrator, 'subq-savant-1.5');
+  assert.equal(unified.models.action, 'muse-ember-1.1');
+
+  const dir = tempDir(t);
+  const server = serve(join(dir, 'online.sqlite'), undefined, 16, {
+    subqApiKey: 'subq-test',
+    metaApiKey: 'meta-test',
+    gateway: unified.gateway,
+    models: unified.models,
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const postRes = await fetch(base + '/outbox', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind: 'chat', key: 'online-1', text: 'What can you do?' }),
+  });
+  assert.equal(postRes.status, 202);
+  let state: {
+    live: boolean;
+    models?: Record<string, string>;
+    chat: Array<{ from: string; text: string; role?: string }>;
+  };
+  for (let i = 0; i < 100; i++) {
+    state = (await (await fetch(base + '/state')).json()) as typeof state;
+    if (state.chat.some((m) => m.from === 'loom' && m.text.includes('Hello from unified Savant.'))) break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(state!.live, true);
+  assert.equal(state!.models?.orchestrator, 'subq-savant-1.5');
+  assert.equal(state!.models?.action, 'muse-ember-1.1');
+  assert.ok(state!.chat.some((m) => m.from === 'loom' && m.role === 'orchestrator'));
+  assert.equal(unifiedSeen.length, 1);
+  assert.equal(unifiedSeen[0]!.rfName, 'proposal_with_answer');
+
   const routedRoles: string[] = [];
   const multi = createOnlineWorkspaceGateway({
     subqApiKey: 'subq-test',
     metaApiKey: 'meta-test',
+    cfModel: DEFAULT_CF_CHAT_MODEL,
+    useSnapFastDecision: true,
     exec: async () => {
       routedRoles.push('interaction');
       return {
@@ -594,7 +677,7 @@ test('cloudflareCfGateway parses cf ai run output and online 4-role workspace ro
   });
   assert.equal(multi.models.interaction, DEFAULT_CF_CHAT_MODEL);
   assert.equal(multi.models.fast_decision, 'subq-snap-1.3');
-  assert.equal(multi.models.orchestrator, 'subq-savant-1.4');
+  assert.equal(multi.models.orchestrator, 'subq-savant-1.5');
   assert.equal(multi.models.action, 'muse-ember-1.1');
 
   await multi.gateway({ role: 'interaction', instructions: 'Hi', state: 'hi' });
@@ -608,37 +691,4 @@ test('cloudflareCfGateway parses cf ai run output and online 4-role workspace ro
     messages: [{ role: 'user', content: 'finish' }],
   });
   assert.deepEqual(routedRoles, ['interaction', 'fast_decision', 'orchestrator', 'action']);
-
-  const dir = tempDir(t);
-  const server = serve(join(dir, 'online.sqlite'), undefined, 16, {
-    subqApiKey: 'subq-test',
-    metaApiKey: 'meta-test',
-    gateway: multi.gateway,
-    models: multi.models,
-  });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => {
-    server.closeAllConnections();
-    return new Promise<void>((resolve) => server.close(() => resolve()));
-  });
-  const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
-  const postRes = await fetch(base + '/outbox', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ kind: 'chat', key: 'online-1', text: 'What can you do?' }),
-  });
-  assert.equal(postRes.status, 202);
-  let state: {
-    live: boolean;
-    models?: Record<string, string>;
-    chat: Array<{ from: string; text: string; role?: string }>;
-  };
-  for (let i = 0; i < 100; i++) {
-    state = (await (await fetch(base + '/state')).json()) as typeof state;
-    if (state.chat.some((m) => m.from === 'loom' && m.text.includes('Hello from CF chat.'))) break;
-    await new Promise((r) => setTimeout(r, 15));
-  }
-  assert.equal(state!.live, true);
-  assert.equal(state!.models?.action, 'muse-ember-1.1');
-  assert.ok(state!.chat.some((m) => m.from === 'loom' && m.role === 'interaction'));
 });
