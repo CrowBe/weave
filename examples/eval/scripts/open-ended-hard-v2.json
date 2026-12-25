@@ -1,0 +1,202 @@
+{
+  "schema": "weave.interaction-script@1",
+  "id": "open-ended-hard-v2",
+  "title": "5-Task Hard Multi-File Resilience, Governance & Replay Suite (v2)",
+  "description": "5 genuinely harder multi-file open-ended engineering tasks across all 5 local Python and TypeScript repos: shipper partial-failure resilience & dry-run purity, dual-module governance proposal dedup + circular-safe telemetry, webhook serialization/rotation/outcome hardening, cross-turn tool-call linkage validation, and a new deterministic simulation replay module under strict source restrictions.",
+  "content_class": "non_sensitive",
+  "workspace": {
+    "context_scale": {
+      "history_objectives": 12,
+      "fast_context_bytes": 524288,
+      "doc_extra_lines": 0
+    },
+    "shell_repo": {
+      "files": {
+        "package.json": "{\"name\":\"eval-sandbox\",\"private\":true,\"type\":\"module\"}\n",
+        "math.mjs": "export function add(a, b) { return a + b; }\n",
+        "math.test.mjs": "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { add } from './math.mjs';\ntest('add', () => { assert.equal(add(2, 3), 5); });\n"
+      },
+      "test_argv": ["node", "--test", "math.test.mjs"],
+      "lint_argv": ["node", "--check", "math.mjs"],
+      "build_argv": ["node", "--check", "math.mjs"]
+    },
+    "projects": {
+      "agent-trace-hub": {
+        "source_path": "/home/crowbe/Development/agent-trace-hub",
+        "stack": "python",
+        "include_paths": ["pyproject.toml", "src/agent_trace_hub", "tests"],
+        "test_argv": ["{{source_path}}/.venv/bin/python", "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q"]
+      },
+      "harness-tuning": {
+        "source_path": "/home/crowbe/Development/harness-tuning",
+        "stack": "python",
+        "include_paths": [
+          "pyproject.toml",
+          "harness_tuning",
+          "configs/models/gemma4_26b_a4b.yaml",
+          "configs/base_model.yaml",
+          "configs/harnesses"
+        ],
+        "inline_files": {
+          "tests/test_baseline_smoke.py": "import unittest\nfrom harness_tuning.masking import verify_response_only_masking\nclass TestBaselineSmoke(unittest.TestCase):\n    def test_masking_smoke(self):\n        rep = verify_response_only_masking('<|im_start|>user\\nhi<|im_end|>\\n<|im_start|>assistant\\nok<|im_end|>')\n        self.assertTrue(rep.valid)\nif __name__ == '__main__':\n    unittest.main()\n"
+        },
+        "test_argv": ["{{source_path}}/.venv/bin/python", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
+      },
+      "agentfabric": {
+        "source_path": "/home/crowbe/Development/AgentFabric",
+        "stack": "typescript",
+        "include_paths": [
+          "package.json",
+          "tsconfig.json",
+          "src",
+          "tests/core/plugins.test.ts",
+          "web/src/pluginTemplates.ts"
+        ],
+        "symlink_paths": ["node_modules"],
+        "test_argv": ["./node_modules/.bin/vitest", "run", "tests/core/plugins.test.ts"]
+      },
+      "residual-survivors": {
+        "source_path": "/home/crowbe/residual-survivors",
+        "stack": "typescript",
+        "include_paths": [
+          "package.json",
+          "tsconfig.json",
+          "data",
+          "schemas",
+          "scripts/check-data.ts",
+          "src/data",
+          "src/sim",
+          "tests/unit/sim.test.ts"
+        ],
+        "symlink_paths": ["node_modules"],
+        "test_argv": ["./node_modules/.bin/vitest", "run", "tests/unit/sim.test.ts"],
+        "lint_argv": ["./node_modules/.bin/tsx", "scripts/check-data.ts"]
+      },
+      "schedule-my-agents": {
+        "source_path": "/home/crowbe/Development/schedule-my-agents",
+        "stack": "typescript",
+        "include_paths": ["package.json", "shared", "lib/calendar", "tests/callback-policy.test.ts"],
+        "symlink_paths": ["node_modules"],
+        "test_argv": ["node", "--test", "tests/callback-policy.test.ts"]
+      }
+    }
+  },
+  "steps": [
+    {
+      "id": "h01-ath-shipper-resilience",
+      "phase": "hard-v2-shipper",
+      "category": "coding_shell",
+      "project": "agent-trace-hub",
+      "task_type": "hard_v2_resilience",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 15,
+      "description": "Hard v2: Harden incremental transcript shipper batch validation, dry-run purity, injectable HTTP client, and partial-failure resilience in agent-trace-hub.",
+      "prompt": "Production incidents uncovered four bugs and missing resilience features in agent-trace-hub's incremental transcript shipper:\n1. Passing a non-positive or boolean `batch_size` (e.g. `0`, `-5`, `True`, `False`) is not rejected cleanly; validate that `batch_size` is a positive integer (`>= 1` and not a `bool`) and raise `ValueError` otherwise.\n2. Running with `dry_run=True` currently still mutates the cursor database when an already-seen file has a new mtime/size but identical content hash! Fix `dry_run=True` so it NEVER writes or updates any cursor in `cursor_store`.\n3. Allow an optional `client: httpx.Client | None = None` keyword argument so callers can pass a preconfigured or mock `httpx.Client` (never close a caller-supplied client; create and close a default `httpx.Client(timeout=30.0)` only when `client is None`).\n4. Add an optional `continue_on_error: bool = False` keyword argument. Always include `'failed_batches'` and `'failed_traces'` integer keys in non-dry-run result dicts (0 on full success). When `continue_on_error=True` and a batch POST fails with an `httpx.HTTPError` (including non-2xx `raise_for_status()`), do NOT advance cursors for that failed batch, increment `failed_batches` by 1 and `failed_traces` by the chunk size, and continue shipping subsequent batches so healthy batches still ship and persist their cursors.\nKeep all existing tests passing.",
+      "hidden_write_files": {
+        "_grading/grade_h01.py": "import os\nimport httpx\nimport pytest\nfrom agent_trace_hub import shipper\nfrom agent_trace_hub.schema import Message, NormalizedTrace\nfrom agent_trace_hub.store import TraceStore\n\n\ndef _fake_trace(tid: str, text: str) -> NormalizedTrace:\n    return NormalizedTrace(\n        trace_id=tid,\n        session_id='s-' + tid,\n        source='codex',\n        messages=[Message(role='user', content=text), Message(role='assistant', content='ok')],\n    )\n\n\ndef test_shipper_batch_validation_and_dry_run_purity(tmp_path, monkeypatch):\n    db = tmp_path / 'cursors.db'\n    f1 = tmp_path / 't1.jsonl'\n    f1.write_text('x', encoding='utf-8')\n    tr = _fake_trace('t1', 'hello')\n\n    with pytest.raises(ValueError):\n        shipper.ship_local_transcripts(remote_url='https://example.test', cursor_db_path=db, batch_size=0)\n    with pytest.raises(ValueError):\n        shipper.ship_local_transcripts(remote_url='https://example.test', cursor_db_path=db, batch_size=False)\n    with pytest.raises(ValueError):\n        shipper.ship_local_transcripts(remote_url='https://example.test', cursor_db_path=db, batch_size=True)\n\n    with TraceStore(db) as st:\n        st.set_cursor(str(f1), 1, 1, tr.content_hash())\n\n    monkeypatch.setattr(shipper, 'discover_all_transcripts', lambda sources=None: [('codex', f1)])\n    monkeypatch.setattr(shipper, 'parse_transcript_file', lambda source, path, client_host='': tr)\n\n    res = shipper.ship_local_transcripts(remote_url='https://example.test', cursor_db_path=db, dry_run=True)\n    assert res['dry_run'] is True\n    assert res['skipped_unchanged'] == 1\n    with TraceStore(db) as st:\n        cur = st.get_cursor(str(f1))\n        assert cur['mtime_ns'] == 1 and cur['size_bytes'] == 1, 'dry_run must not mutate cursors'\n\n\ndef test_shipper_injectable_client_and_continue_on_error(tmp_path, monkeypatch):\n    db = tmp_path / 'cursors2.db'\n    files = []\n    traces = {}\n    for i in range(3):\n        p = tmp_path / f'f{i}.jsonl'\n        p.write_text(f'line-{i}', encoding='utf-8')\n        files.append(('codex', p))\n        traces[str(p)] = _fake_trace(f'tid-{i}', f'msg-{i}')\n\n    monkeypatch.setattr(shipper, 'discover_all_transcripts', lambda sources=None: files)\n    monkeypatch.setattr(shipper, 'parse_transcript_file', lambda source, path, client_host='': traces[str(path)])\n\n    calls = {'n': 0}\n    def handler(request: httpx.Request) -> httpx.Response:\n        calls['n'] += 1\n        if calls['n'] == 2:\n            return httpx.Response(503, text='overloaded')\n        return httpx.Response(200, json={'ok': True})\n\n    client = httpx.Client(transport=httpx.MockTransport(handler))\n    try:\n        res = shipper.ship_local_transcripts(\n            remote_url='https://example.test',\n            cursor_db_path=db,\n            batch_size=1,\n            client=client,\n            continue_on_error=True,\n        )\n        assert res['shipped'] == 2\n        assert res['failed_batches'] == 1\n        assert res['failed_traces'] == 1\n        assert not client.is_closed, 'caller-owned client must not be closed'\n\n        with TraceStore(db) as st:\n            assert st.get_cursor(str(files[0][1])) is not None\n            assert st.get_cursor(str(files[1][1])) is None\n            assert st.get_cursor(str(files[2][1])) is not None\n    finally:\n        client.close()\n"
+      },
+      "hidden_verify_argv": [
+        [
+          "{{source_path}}/.venv/bin/python",
+          "-B",
+          "-m",
+          "pytest",
+          "-p",
+          "no:cacheprovider",
+          "-q",
+          "_grading/grade_h01.py"
+        ]
+      ],
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": { "shell_outcome": { "outcome": "succeeded", "exit": 0 } }
+    },
+    {
+      "id": "h02-af-proposals-telemetry-hardening",
+      "phase": "hard-v2-governance",
+      "category": "coding_shell",
+      "project": "agentfabric",
+      "task_type": "hard_v2_multi_file",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 15,
+      "description": "Hard v2: Harden Proposals dedup/validation/listing and circular/BigInt-safe Telemetry recording across two governance modules in AgentFabric.",
+      "prompt": "Fix two coupled governance reliability bugs across agentfabric's proposal workflow and telemetry recorder:\n1. In the capability proposal manager:\n   - Reject blank or whitespace-only proposal `name` values on `create()` and blank/whitespace-only `id` values on `activate()` and `reject()` with `GatewayError('INVALID_INPUT', ...)`.\n   - Prevent duplicate pending proposals for the same profile: if a `pending_review` proposal already exists for the same `profileId` whose trimmed lowercased `name` matches the incoming proposal's trimmed lowercased `name`, throw `GatewayError('CONFLICT', ...)`.\n   - Add `async list(status?: CapabilityProposalRecord['status'])` returning proposals (filtered by `status` when provided) sorted by `createdAt` ascending, tie-broken by `id` ascending.\n2. In the telemetry recorder:\n   - Measuring calls whose `args` or return value contains circular object references or `BigInt` values currently throws inside `JSON.stringify` and silently drops the entire telemetry event! Make byte-size calculation safe against circular references and `BigInt` values without throwing, so `measure()` always records the event with accurate `status` and non-negative integer `inputBytes`/`outputBytes`.\nPreserve all existing interfaces, types, and tests.",
+      "hidden_write_files": {
+        "_grading/grade_h02.test.ts": "import { describe, expect, it } from 'vitest';\nimport { Proposals } from '../src/governance/proposals.js';\nimport { Telemetry } from '../src/governance/telemetry.js';\nimport { MemoryStorageAdapter } from '../src/storage/memory.js';\nimport type { SecretStore } from '../src/types/index.js';\n\nconst secrets: SecretStore = {\n  get: async () => undefined,\n  set: async () => {},\n  delete: async () => {},\n  listNames: async () => [],\n  redact: (s: string) => s,\n  redactValue: <T>(v: T) => v,\n};\n\ndescribe('grade h02 proposals and telemetry', () => {\n  it('validates blank names/ids, blocks duplicate pending proposals per profile, and sorts list()', async () => {\n    const storage = new MemoryStorageAdapter();\n    const proposals = new Proposals(storage, secrets, async () => {});\n    const def = { kind: 'skill' as const, slug: 'demo', title: 'Demo', description: 'd', content: 'body' };\n\n    await expect(proposals.create({ name: '   ', description: 'd', definition: def }, 'p1')).rejects.toThrow();\n    await expect(async () => proposals.reject('   ')).rejects.toThrow();\n    await expect(async () => proposals.activate('   ', async () => { throw new Error('unused'); })).rejects.toThrow();\n\n    const first = await proposals.create({ name: 'My Tool', description: 'd1', definition: def }, 'p1');\n    await expect(proposals.create({ name: '  my tool  ', description: 'd2', definition: def }, 'p1')).rejects.toThrow(/already|duplicate|pending|conflict/i);\n    const otherProfile = await proposals.create({ name: 'My Tool', description: 'd3', definition: def }, 'p2');\n    expect(otherProfile.id).not.toBe(first.id);\n\n    await proposals.reject(first.id, 'no');\n    const recreated = await proposals.create({ name: 'My Tool', description: 'd4', definition: def }, 'p1');\n    expect(recreated.status).toBe('pending_review');\n\n    await storage.upsertProposal({ ...recreated, id: 'z-id', createdAt: '2026-01-01T00:00:00.000Z' });\n    await storage.upsertProposal({ ...recreated, id: 'a-id', createdAt: '2026-01-01T00:00:00.000Z' });\n    const pending = await proposals.list('pending_review');\n    expect(pending[0]!.id).toBe('a-id');\n    expect(pending[1]!.id).toBe('z-id');\n  });\n\n  it('Telemetry.measure safely records events with circular and BigInt args/results', async () => {\n    const storage = new MemoryStorageAdapter();\n    const telemetry = new Telemetry(storage, secrets);\n    const cyclic: Record<string, unknown> = { count: 42n };\n    cyclic['self'] = cyclic;\n    const res = await telemetry.measure(\n      { profileId: 'p1', sessionId: 's1', clientName: 'cli', toolName: 'demo', sourceId: 'src1', capabilityId: 'cap1', exposureTier: 'direct' },\n      cyclic,\n      async () => cyclic,\n    );\n    expect(res).toBe(cyclic);\n    const events = await telemetry.query({ profileId: 'p1' });\n    expect(events.length).toBe(1);\n    expect(events[0]!.status).toBe('ok');\n    expect(Number.isFinite(events[0]!.inputBytes) && events[0]!.inputBytes >= 0).toBe(true);\n    expect(Number.isFinite(events[0]!.outputBytes) && events[0]!.outputBytes >= 0).toBe(true);\n  });\n});\n"
+      },
+      "hidden_verify_argv": [
+        ["./node_modules/.bin/vitest", "run", "_grading/grade_h02.test.ts"],
+        ["./node_modules/.bin/tsc", "-p", "tsconfig.json", "--noEmit"]
+      ],
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": { "shell_outcome": { "outcome": "succeeded", "exit": 0 } }
+    },
+    {
+      "id": "h03-sma-delivery-serialization-headers",
+      "phase": "hard-v2-webhooks",
+      "category": "coding_shell",
+      "project": "schedule-my-agents",
+      "task_type": "hard_v2_resilience",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 14,
+      "description": "Hard v2: Harden webhook occurrence serialization, rotation signature deduplication, and HTTP delivery outcome classification in schedule-my-agents.",
+      "prompt": "Harden webhook delivery helpers in schedule-my-agents across three requirements:\n1. In `serializeOccurrence(eventId, occurrence, details)`: reject blank/whitespace-only `eventId`, reject invalid `occurrence.end` timestamps (throwing `Error('Invalid event identity or occurrence.')` rather than a raw `RangeError`), reject occurrences whose `end` timestamp is strictly before `start`, and reject non-finite `details.timestamp` values with `Error('Invalid event identity or occurrence.')`.\n2. In `deliveryHeaders(secret, previousSecret, rotationUntil, eventId, subscriptionId, body, now)`: when `previousSecret` is identical to `secret`, do NOT append a duplicate second signature to `webhook-signature` even if `rotationUntil > now`.\n3. In `deliveryOutcome(status)`: classify non-retryable client errors `400`, `401`, `403`, `404`, `410`, `413`, `422` and all `3xx` statuses as `'terminal'`; classify `2xx` as `'accepted'`; and classify retryable statuses (`408`, `429`, `5xx`, and `0`) as `'retry'`.\nPreserve all existing behavior and tests.",
+      "hidden_write_files": {
+        "_grading/grade_h03.test.ts": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { deliveryHeaders, deliveryOutcome, serializeOccurrence } from '../lib/calendar/delivery.ts';\nimport type { CalendarEvent } from '../lib/calendar/types.ts';\n\nconst baseEv: CalendarEvent = {\n  id: 'local-1',\n  calendarId: 'primary',\n  providerEventId: 'prov-1',\n  provider: 'google',\n  start: '2026-10-16T10:00:00Z',\n  end: '2026-10-16T11:00:00Z',\n  status: 'confirmed',\n  title: 'Review',\n};\n\ntest('serializeOccurrence rejects blank eventId, invalid or inverted end, and non-finite timestamp', () => {\n  assert.throws(() => serializeOccurrence('   ', baseEv), /Invalid event identity or occurrence/);\n  assert.throws(() => serializeOccurrence('evt-1', { ...baseEv, end: 'not-a-date' }), /Invalid event identity or occurrence/);\n  assert.throws(() => serializeOccurrence('evt-1', { ...baseEv, end: '2026-10-16T09:00:00Z' }), /Invalid event identity or occurrence/);\n  assert.throws(() => serializeOccurrence('evt-1', baseEv, { timestamp: Number.NaN }), /Invalid event identity or occurrence/);\n  const ok = serializeOccurrence('evt-1', baseEv);\n  assert.ok(ok.includes('evt-1'));\n});\n\ntest('deliveryHeaders does not duplicate webhook-signature when previousSecret equals secret', async () => {\n  const now = 1_760_000_000_000;\n  const secA = 'whsec_' + Buffer.alloc(32, 1).toString('base64');\n  const secB = 'whsec_' + Buffer.alloc(32, 2).toString('base64');\n  const same = await deliveryHeaders(secA, secA, now + 60_000, 'evt-1', 'sub-1', '{}', now);\n  assert.equal(same['webhook-signature'].split(' ').length, 1);\n  const rotated = await deliveryHeaders(secB, secA, now + 60_000, 'evt-1', 'sub-1', '{}', now);\n  assert.equal(rotated['webhook-signature'].split(' ').length, 2);\n});\n\ntest('deliveryOutcome classifies terminal client/redirect errors vs retryable statuses', () => {\n  for (const s of [200, 202, 204]) assert.equal(deliveryOutcome(s), 'accepted', `status ${s}`);\n  for (const s of [301, 302, 400, 401, 403, 404, 410, 413, 422]) assert.equal(deliveryOutcome(s), 'terminal', `status ${s}`);\n  for (const s of [0, 408, 429, 500, 502, 503, 504]) assert.equal(deliveryOutcome(s), 'retry', `status ${s}`);\n});\n"
+      },
+      "hidden_verify_argv": [["node", "--test", "_grading/grade_h03.test.ts"]],
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": { "shell_outcome": { "outcome": "succeeded", "exit": 0 } }
+    },
+    {
+      "id": "h04-ht-chat-template-linkage",
+      "phase": "hard-v2-linkage",
+      "category": "coding_shell",
+      "project": "harness-tuning",
+      "task_type": "hard_v2_protocol",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 14,
+      "description": "Hard v2: Implement cross-turn tool-call/tool-response linkage validation and integrate into validate_tool_calls in harness-tuning.",
+      "prompt": "Add strict cross-turn tool-call/tool-response linkage validation to harness-tuning's chat template validator:\n1. Implement and export `validate_tool_linkage(messages: list[dict]) -> list[str]` in `harness_tuning.chat_template` that returns a list of descriptive error strings enforcing:\n   - Any `role == 'tool'` message appearing before any preceding assistant message with `tool_calls` (or after a `user` message with no intervening assistant tool calls) is flagged as an orphan tool message.\n   - Every `role == 'tool'` message with a non-empty string `tool_call_id` must match an outstanding (unanswered) `id` from the preceding assistant message's `tool_calls`; unknown IDs are flagged as orphan responses, and answering the same `tool_call_id` more than once is flagged as a duplicate response.\n   - Every assistant `tool_call` with a non-empty string `id` must be answered by a matching `role == 'tool'` message before the next `user` message or end of the conversation (otherwise flagged as an unanswered tool call).\n2. Add an optional keyword parameter `check_linkage: bool = False` to `validate_tool_calls(messages, tools=None, *, check_linkage=False)` that appends any `validate_tool_linkage(messages)` errors when `check_linkage=True`, while keeping default `check_linkage=False` backwards-compatible.\nKeep all existing tests passing.",
+      "hidden_write_files": {
+        "_grading/grade_h04.py": "import unittest\nfrom harness_tuning.chat_template import validate_tool_calls, validate_tool_linkage\n\n\nclass ToolLinkageTest(unittest.TestCase):\n    def test_valid_linked_trajectory(self):\n        msgs = [\n            {'role': 'user', 'content': 'run checks'},\n            {\n                'role': 'assistant',\n                'content': '',\n                'tool_calls': [\n                    {'id': 'c1', 'function': {'name': 'read', 'arguments': {'path': 'a.py'}}},\n                    {'id': 'c2', 'function': {'name': 'read', 'arguments': {'path': 'b.py'}}},\n                ],\n            },\n            {'role': 'tool', 'tool_call_id': 'c2', 'content': 'B'},\n            {'role': 'tool', 'tool_call_id': 'c1', 'content': 'A'},\n            {'role': 'assistant', 'content': 'Done'},\n        ]\n        self.assertEqual(validate_tool_linkage(msgs), [])\n        errs, count = validate_tool_calls(msgs, check_linkage=True)\n        self.assertEqual(errs, [])\n        self.assertEqual(count, 2)\n\n    def test_flags_orphan_duplicate_and_unanswered_calls(self):\n        orphan_first = [{'role': 'tool', 'tool_call_id': 'x1', 'content': 'bad'}]\n        self.assertTrue(len(validate_tool_linkage(orphan_first)) > 0)\n\n        dup_resp = [\n            {'role': 'user', 'content': 'hi'},\n            {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c1', 'function': {'name': 'f', 'arguments': {}}}]},\n            {'role': 'tool', 'tool_call_id': 'c1', 'content': '1'},\n            {'role': 'tool', 'tool_call_id': 'c1', 'content': '2'},\n        ]\n        self.assertTrue(len(validate_tool_linkage(dup_resp)) > 0)\n\n        unanswered = [\n            {'role': 'user', 'content': 'hi'},\n            {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c1', 'function': {'name': 'f', 'arguments': {}}}]},\n            {'role': 'user', 'content': 'hello?'},\n        ]\n        self.assertTrue(len(validate_tool_linkage(unanswered)) > 0)\n\n        unknown_id = [\n            {'role': 'user', 'content': 'hi'},\n            {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c1', 'function': {'name': 'f', 'arguments': {}}}]},\n            {'role': 'tool', 'tool_call_id': 'wrong', 'content': 'x'},\n        ]\n        errs_default, _ = validate_tool_calls(unknown_id)\n        self.assertEqual(errs_default, [])\n        errs_strict, _ = validate_tool_calls(unknown_id, check_linkage=True)\n        self.assertTrue(len(errs_strict) > 0)\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
+      },
+      "hidden_verify_argv": [
+        ["{{source_path}}/.venv/bin/python", "-B", "-m", "unittest", "-v", "_grading/grade_h04.py"]
+      ],
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": { "shell_outcome": { "outcome": "succeeded", "exit": 0 } }
+    },
+    {
+      "id": "h05-rs-deterministic-replay-runner",
+      "phase": "hard-v2-replay-module",
+      "category": "coding_shell",
+      "project": "residual-survivors",
+      "task_type": "hard_v2_new_module",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 15,
+      "description": "Hard v2: Create a deterministic simulation replay runner module with checkpoint isolation under residual-survivors sim source restrictions.",
+      "prompt": "Add a deterministic replay runner to residual-survivors' simulation layer (`src/sim/replay.ts`, re-exported from `src/sim/index.ts`):\n1. Export `replayRun(data: GameData, seed: number, inputs: readonly InputFrame[], options?: { runSeconds?: number; checkpointInterval?: number }): { finalState: SimState; checkpoints: SimState[] }`.\n2. Fail closed by throwing an `Error` if `seed` is not finite, if `options.runSeconds` is provided and not finite or `<= 0`, or if `options.checkpointInterval` is provided and is not a non-negative integer (`!Number.isInteger(...) || checkpointInterval < 0`).\n3. Start from `createState(data, seed, options?.runSeconds)` and step through `inputs` without mutating the caller's `inputs` array; stop stepping early once `state.tick >= state.runTicks`.\n4. When `checkpointInterval > 0`, capture deeply cloned snapshots in `checkpoints` at tick `0`, at every tick divisible by `checkpointInterval`, and at the final tick (avoiding duplicate capture if the final tick was already divisible by `checkpointInterval`). When `checkpointInterval` is `0` or omitted, return `checkpoints: []`. Every returned checkpoint and `finalState` must be independent clones so mutating one cannot affect another.\n5. Strictly obey residual-survivors' `sim source restrictions` test (no nondeterministic APIs and NO numeric literals outside `0`, `1`, `-1` anywhere in `src/sim/*.ts`).\nKeep all existing unit tests, typecheck, and data checks passing.",
+      "hidden_write_files": {
+        "_grading/grade_h05.test.ts": "import { describe, expect, it } from 'vitest';\nimport { loadGameData } from '../src/data/load';\nimport { neutralInput, replayRun } from '../src/sim/index';\n\ndescribe('grade h05 deterministic replay runner', () => {\n  const data = loadGameData();\n\n  it('validates seed, runSeconds, and checkpointInterval', () => {\n    expect(() => replayRun(data, Number.NaN, [])).toThrow(Error);\n    expect(() => replayRun(data, 1, [], { runSeconds: 0 })).toThrow(Error);\n    expect(() => replayRun(data, 1, [], { runSeconds: -2 })).toThrow(Error);\n    expect(() => replayRun(data, 1, [], { checkpointInterval: -1 })).toThrow(Error);\n    expect(() => replayRun(data, 1, [], { checkpointInterval: 1.5 })).toThrow(Error);\n  });\n\n  it('replays deterministically, captures isolated checkpoints, and stops at runTicks', () => {\n    const inputs = Array.from({ length: 12 }, (_, i) => ({ moveX: i % 2 === 0 ? 1 : 0, moveY: 0, punch: i % 3 === 0 }));\n    const r1 = replayRun(data, 77, inputs, { runSeconds: 1, checkpointInterval: 5 });\n    const r2 = replayRun(data, 77, inputs, { runSeconds: 1, checkpointInterval: 5 });\n    expect(r1.finalState.tick).toBe(12);\n    expect(r1.checkpoints.map((c) => c.tick)).toEqual([0, 5, 10, 12]);\n    expect(r1.finalState).toEqual(r2.finalState);\n    expect(r1.checkpoints).toEqual(r2.checkpoints);\n\n    r1.checkpoints[0]!.player.stability = -999;\n    expect(r1.finalState.player.stability).not.toBe(-999);\n    expect(r1.checkpoints[1]!.player.stability).not.toBe(-999);\n\n    const noCp = replayRun(data, 77, inputs, { runSeconds: 1 });\n    expect(noCp.checkpoints).toEqual([]);\n    expect(noCp.finalState).toEqual(r2.finalState);\n\n    const longInputs = Array.from({ length: data.sim.tickHz + 25 }, () => neutralInput);\n    const capped = replayRun(data, 77, longInputs, { runSeconds: 1, checkpointInterval: data.sim.tickHz });\n    expect(capped.finalState.tick).toBe(data.sim.tickHz);\n    expect(capped.checkpoints.map((c) => c.tick)).toEqual([0, data.sim.tickHz]);\n  });\n});\n"
+      },
+      "hidden_verify_argv": [
+        ["./node_modules/.bin/vitest", "run", "_grading/grade_h05.test.ts"],
+        ["./node_modules/.bin/vitest", "run", "tests/unit/sim.test.ts"],
+        ["./node_modules/.bin/tsc", "--noEmit"],
+        ["./node_modules/.bin/tsx", "scripts/check-data.ts"]
+      ],
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": { "shell_outcome": { "outcome": "succeeded", "exit": 0 } }
+    }
+  ]
+}

@@ -827,9 +827,26 @@ function defaultHarborVerifier(task: HarborTask): {
     };
   }
   if ('grader.py' in task.test_files) {
+    const envJson = JSON.stringify(task.config.verifier_env);
+    const runner = [
+      'import json, os, pathlib, subprocess, sys',
+      `env = {**os.environ, **json.loads(${JSON.stringify(envJson)})}`,
+      'ans = pathlib.Path("answer.txt").read_text(encoding="utf-8")',
+      'p = subprocess.run([sys.executable, "_harbor_tests/grader.py", "--json"], input=ans, text=True, capture_output=True, env=env)',
+      'sys.stdout.write(p.stdout)',
+      'sys.stderr.write(p.stderr)',
+      'if p.returncode != 0:',
+      '    sys.exit(p.returncode)',
+      'data = json.loads(p.stdout.strip() or "{}")',
+      'sys.exit(0 if float(data.get("correctness", 0)) >= 1.0 else 1)',
+    ].join('\n');
     return {
-      verify_argv: ['python3', '-c', 'import pathlib; assert pathlib.Path("answer.txt").exists()'],
-      hidden_verify_argv: [['python3', '_harbor_tests/grader.py']],
+      verify_argv: [
+        'python3',
+        '-c',
+        'import pathlib; assert pathlib.Path("answer.txt").read_text(encoding="utf-8").strip()',
+      ],
+      hidden_verify_argv: [['python3', '-c', runner]],
     };
   }
   if (task.verifier_script) {

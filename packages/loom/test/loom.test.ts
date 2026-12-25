@@ -1168,3 +1168,88 @@ test('unifiedRouting answers read_inference in one orchestrator call and falls b
     false,
   );
 });
+
+test('prefix checkpoint preserves immutable objectives in deterministic order across repeated compactions', async (t) => {
+  const seenCheckpoints: string[] = [];
+  const loom = runtime({
+    unifiedRouting: true,
+    prefixCompaction: { maxDeltas: 2, maxBytes: 1024 },
+    gateway: async (q) => {
+      if (q.prefix?.blocks[0]) seenCheckpoints.push(q.prefix.blocks[0]);
+      const text = (q.state as { text: string }).text;
+      if (q.options && /Inspect/i.test(text)) return decision('inspect');
+      return { choice: 'read_inference', answer: 'Checked.', model: 'test', inputTokens: 10, outputTokens: 2 };
+    },
+  });
+  t.after(() => loom.close());
+
+  for (let i = 0; i < 6; i++) {
+    loom.submit({ kind: 'chat', key: 'ins-' + i, text: 'Inspect Vision and Architecture' });
+    await loom.run();
+    for (const o of loom.snapshot().objectives) {
+      if (o.phase === 'ready') {
+        loom.submit({ kind: 'save', key: 'save-' + o.id, id: o.id, rev: o.rev, watermark: o.watermark });
+      }
+    }
+    await loom.run();
+  }
+  loom.submit({ kind: 'chat', key: 'qa', text: 'How many reports are saved?' });
+  await loom.run();
+
+  const last = JSON.parse(seenCheckpoints.at(-1)!) as {
+    kind: string;
+    objectives: Array<{ id: number; status: string }>;
+  };
+  assert.equal(last.kind, 'workspace_checkpoint');
+  assert.equal(last.objectives.length, 12);
+  assert.deepEqual(
+    last.objectives.map((o) => o.id),
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+  );
+  assert.ok(last.objectives.every((o) => o.status === 'saved'));
+});
+
+test('fast_decision compaction enforces byte cap and prioritizes active objectives over large immutable history', async (t) => {
+  const seenFast: Array<{ total: number; omitted?: number; ids: number[]; bytes: number }> = [];
+  const loom = runtime({
+    unifiedRouting: false,
+    fastContextBytes: 4096,
+    gateway: async (q) => {
+      const state = q.state as { total: number; omitted?: number; objectives: Array<{ id: number }>; text: string };
+      if (q.role === 'fast_decision') {
+        const prefix = q.prefix!;
+        const prefixBytes =
+          Buffer.byteLength(prefix.system) +
+          prefix.blocks.reduce((sum, b) => sum + Buffer.byteLength(b) + 1, 0) +
+          Buffer.byteLength(JSON.stringify(prefix.request ?? null));
+        seenFast.push({
+          total: state.total,
+          ...(state.omitted !== undefined ? { omitted: state.omitted } : {}),
+          ids: state.objectives.map((o) => o.id),
+          bytes: Math.max(Buffer.byteLength(JSON.stringify(q.state)), prefixBytes),
+        });
+      }
+      if (q.options && /Inspect/i.test(state.text)) return decision('inspect');
+      return answer('Checked.');
+    },
+  });
+  t.after(() => loom.close());
+
+  for (let i = 0; i < 40; i++) {
+    loom.submit({ kind: 'chat', key: 'seed-' + i, text: 'Inspect Vision' });
+    await loom.run();
+    const o = loom.snapshot().objectives.at(-1)!;
+    loom.submit({ kind: 'save', key: 'save-' + o.id, id: o.id, rev: o.rev, watermark: o.watermark });
+    await loom.run();
+  }
+  loom.submit({ kind: 'chat', key: 'active-1', text: 'Inspect Architecture' });
+  await loom.run();
+  loom.submit({ kind: 'chat', key: 'qa-compact', text: 'Which report is still active?' });
+  await loom.run();
+
+  const lastFast = seenFast.at(-1)!;
+  assert.equal(lastFast.total, 41);
+  assert.ok((lastFast.omitted ?? 0) > 0);
+  assert.ok(lastFast.ids.includes(41));
+  assert.ok(lastFast.bytes <= 4096);
+});

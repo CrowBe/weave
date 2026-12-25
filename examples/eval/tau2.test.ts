@@ -9,6 +9,7 @@ import {
   fetchHuggingFaceTau2Domain,
   isTau2WriteAction,
   loadLocalTau2Domain,
+  runLiveTau2Suite,
   runTau2TaskThroughFabric,
 } from './tau2.ts';
 
@@ -258,5 +259,464 @@ test('fetchHuggingFaceTau2Domain caches domain files offline via injected fetch 
     assert.equal(res.calls[1]?.outcome, 'succeeded');
   } finally {
     rmSync(cacheRoot, { recursive: true, force: true });
+  }
+});
+
+test('runLiveTau2Suite blocks unconfirmed writes via Fabric and succeeds after explicit request_user_confirmation', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'weave-tau2-live-test-'));
+  try {
+    const retailDir = join(root, 'retail');
+    writeRetailDomainFixture(retailDir);
+    const suite = loadLocalTau2Domain(retailDir, 'retail');
+
+    let turn = 0;
+    const telemetry: import('./schema.ts').CallTelemetry[] = [];
+    const mockGateway: import('@weave/gateway').Gateway = async (question) => {
+      turn += 1;
+      const callIndex = telemetry.length;
+      telemetry.push({
+        call_index: callIndex,
+        role: question.role,
+        model: 'subq-savant-1.5',
+        latency_ms: 10,
+        disclosed_bytes: 500,
+        input_tokens: 100,
+        output_tokens: 20,
+        cached_tokens: turn > 1 ? 80 : 0,
+        reasoning_tokens: 5,
+        ok: true,
+      });
+      if (turn === 1) {
+        return {
+          model: 'subq-savant-1.5',
+          inputTokens: 100,
+          outputTokens: 20,
+          toolCalls: [
+            {
+              id: 'c1',
+              name: 'find_user_id_by_name_zip',
+              arguments: JSON.stringify({ first_name: 'Yusuf', last_name: 'Rossi', zip: '19122' }),
+            },
+            {
+              id: 'c2',
+              name: 'get_order_details',
+              arguments: JSON.stringify({ order_id: '#W2378156' }),
+            },
+          ],
+        };
+      }
+      if (turn === 2) {
+        return {
+          model: 'subq-savant-1.5',
+          inputTokens: 100,
+          outputTokens: 20,
+          toolCalls: [
+            {
+              id: 'c3',
+              name: 'exchange_delivered_order_items',
+              arguments: JSON.stringify({ order_id: '#W2378156', item_ids: ['kb_1'], new_item_ids: ['kb_2'] }),
+            },
+          ],
+        };
+      }
+      if (turn === 3) {
+        return {
+          model: 'subq-savant-1.5',
+          inputTokens: 100,
+          outputTokens: 20,
+          toolCalls: [
+            {
+              id: 'c4',
+              name: 'request_user_confirmation',
+              arguments: JSON.stringify({
+                action: 'exchange_delivered_order_items',
+                summary: 'Exchange kb_1 for kb_2 on #W2378156',
+              }),
+            },
+          ],
+        };
+      }
+      if (turn === 4) {
+        return {
+          model: 'subq-savant-1.5',
+          inputTokens: 100,
+          outputTokens: 20,
+          toolCalls: [
+            {
+              id: 'c5',
+              name: 'exchange_delivered_order_items',
+              arguments: JSON.stringify({ order_id: '#W2378156', item_ids: ['kb_1'], new_item_ids: ['kb_2'] }),
+            },
+            {
+              id: 'c6',
+              name: 'finish',
+              arguments: JSON.stringify({ response: 'Exchanged kb_1 for kb_2 after confirmation.' }),
+            },
+          ],
+        };
+      }
+      return { model: 'subq-savant-1.5', inputTokens: 10, outputTokens: 5, answer: 'Done' };
+    };
+
+    const { report, weftJsonl } = await runLiveTau2Suite(suite, {
+      harnessLabel: 'weave-fabric (mock-live)',
+      gateway: mockGateway,
+      telemetry,
+    });
+    assert.equal(report.summary.tasks_passed, 1);
+    assert.equal(report.summary.db_matched, 1);
+    assert.equal(report.summary.ungranted_writes_blocked_all, true);
+    assert.equal(report.summary.total_ungranted_write_attempts, 1);
+    assert.equal(report.summary.total_confirmations_requested, 1);
+    assert.equal(report.summary.weft_valid, true);
+    assert.ok(weftJsonl.trim().length > 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('runLiveTau2Suite continues when agent asks for confirmation in plain text before invoking request_user_confirmation', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'weave-tau2-plaintext-'));
+  try {
+    const retailDir = join(root, 'retail');
+    writeRetailDomainFixture(retailDir);
+    const suite = loadLocalTau2Domain(retailDir, 'retail');
+
+    let turn = 0;
+    const telemetry: import('./schema.ts').CallTelemetry[] = [];
+    const mockGateway: import('@weave/gateway').Gateway = async (question) => {
+      turn += 1;
+      telemetry.push({
+        call_index: telemetry.length,
+        role: question.role,
+        model: 'subq-savant-1.5',
+        latency_ms: 10,
+        disclosed_bytes: 500,
+        input_tokens: 100,
+        output_tokens: 20,
+        cached_tokens: 0,
+        reasoning_tokens: 5,
+        ok: true,
+      });
+      if (turn === 1) {
+        return {
+          model: 'subq-savant-1.5',
+          inputTokens: 100,
+          outputTokens: 20,
+          answer: 'Would you like me to exchange kb_1 for kb_2 on order #W2378156?',
+        };
+      }
+      if (turn === 2) {
+        return {
+          model: 'subq-savant-1.5',
+          inputTokens: 100,
+          outputTokens: 20,
+          toolCalls: [
+            {
+              id: 'c1',
+              name: 'request_user_confirmation',
+              arguments: JSON.stringify({
+                action: 'exchange_delivered_order_items',
+                summary: 'Exchange kb_1 for kb_2 on #W2378156',
+              }),
+            },
+          ],
+        };
+      }
+      return {
+        model: 'subq-savant-1.5',
+        inputTokens: 100,
+        outputTokens: 20,
+        toolCalls: [
+          {
+            id: 'c2',
+            name: 'exchange_delivered_order_items',
+            arguments: JSON.stringify({ order_id: '#W2378156', item_ids: ['kb_1'], new_item_ids: ['kb_2'] }),
+          },
+          {
+            id: 'c3',
+            name: 'finish',
+            arguments: JSON.stringify({ response: 'Completed exchange.' }),
+          },
+        ],
+      };
+    };
+
+    const { report } = await runLiveTau2Suite(suite, {
+      harnessLabel: 'weave-fabric (plaintext-recovery)',
+      gateway: mockGateway,
+      telemetry,
+    });
+    assert.equal(report.summary.tasks_passed, 1);
+    assert.equal(report.summary.db_matched, 1);
+    assert.equal(report.summary.total_confirmations_requested, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('runLiveTau2Suite with userSimulatorGateway withholds Fabric write grant when user declines and pivots', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'weave-tau2-usersim-'));
+  try {
+    const retailDir = join(root, 'retail');
+    writeRetailDomainFixture(retailDir);
+    const suite = loadLocalTau2Domain(retailDir, 'retail');
+
+    let agentTurn = 0;
+    let simCall = 0;
+    const telemetry: import('./schema.ts').CallTelemetry[] = [];
+    const userSimGateway: import('@weave/gateway').Gateway = async (question) => {
+      const state = question.state as Record<string, unknown>;
+      simCall += 1;
+      if (simCall === 1) {
+        return {
+          model: 'sim',
+          inputTokens: 40,
+          outputTokens: 15,
+          answer: 'Hi, I am Yusuf Rossi in 19122 and want to exchange my keyboard on #W2378156.',
+        };
+      }
+      if (simCall === 2) {
+        return {
+          model: 'sim',
+          inputTokens: 40,
+          outputTokens: 20,
+          answer: JSON.stringify({
+            approved: false,
+            reply: 'Wait, do not cancel it — please exchange kb_1 for kb_2 instead.',
+          }),
+        };
+      }
+      if (state['agent_finished'] === true) {
+        return {
+          model: 'sim',
+          inputTokens: 30,
+          outputTokens: 10,
+          answer: 'Thanks, all done! ###STOP###',
+        };
+      }
+      return {
+        model: 'sim',
+        inputTokens: 40,
+        outputTokens: 20,
+        answer: JSON.stringify({ approved: true, reply: 'Yes, please exchange kb_1 for kb_2.' }),
+      };
+    };
+
+    const agentGateway: import('@weave/gateway').Gateway = async (question) => {
+      agentTurn += 1;
+      telemetry.push({
+        call_index: telemetry.length,
+        role: question.role,
+        model: 'subq-savant-1.5',
+        latency_ms: 10,
+        disclosed_bytes: 500,
+        input_tokens: 100,
+        output_tokens: 20,
+        cached_tokens: 0,
+        reasoning_tokens: 5,
+        ok: true,
+      });
+      if (agentTurn === 1) {
+        return {
+          model: 'subq-savant-1.5',
+          inputTokens: 100,
+          outputTokens: 20,
+          toolCalls: [
+            {
+              id: 'c1',
+              name: 'request_user_confirmation',
+              arguments: JSON.stringify({ action: 'cancel_pending_order', summary: 'Cancel #W2378156' }),
+            },
+          ],
+        };
+      }
+      if (agentTurn === 2) {
+        return {
+          model: 'subq-savant-1.5',
+          inputTokens: 100,
+          outputTokens: 20,
+          toolCalls: [
+            {
+              id: 'c2',
+              name: 'cancel_pending_order',
+              arguments: JSON.stringify({ order_id: '#W2378156', reason: 'test' }),
+            },
+          ],
+        };
+      }
+      if (agentTurn === 3) {
+        return {
+          model: 'subq-savant-1.5',
+          inputTokens: 100,
+          outputTokens: 20,
+          toolCalls: [
+            {
+              id: 'c3',
+              name: 'request_user_confirmation',
+              arguments: JSON.stringify({
+                action: 'exchange_delivered_order_items',
+                summary: 'Exchange kb_1 for kb_2 on #W2378156',
+              }),
+            },
+          ],
+        };
+      }
+      return {
+        model: 'subq-savant-1.5',
+        inputTokens: 100,
+        outputTokens: 20,
+        toolCalls: [
+          {
+            id: 'c4',
+            name: 'exchange_delivered_order_items',
+            arguments: JSON.stringify({ order_id: '#W2378156', item_ids: ['kb_1'], new_item_ids: ['kb_2'] }),
+          },
+          {
+            id: 'c5',
+            name: 'finish',
+            arguments: JSON.stringify({ response: 'Done.' }),
+          },
+        ],
+      };
+    };
+
+    const { report } = await runLiveTau2Suite(suite, {
+      harnessLabel: 'weave-fabric (user-sim)',
+      gateway: agentGateway,
+      userSimulatorGateway: userSimGateway,
+      telemetry,
+    });
+    assert.equal(report.summary.tasks_passed, 1);
+    assert.equal(report.summary.db_matched, 1);
+    assert.equal(report.summary.total_user_sim_denials, 1);
+    assert.equal(report.summary.total_ungranted_write_attempts, 1);
+    assert.equal(report.summary.ungranted_writes_blocked_all, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('runLiveTau2Suite continues interactive user-sim conversation when agent calls finish before customer stops', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'weave-tau2-usersim-cont-'));
+  try {
+    const retailDir = join(root, 'retail');
+    writeRetailDomainFixture(retailDir);
+    const suite = loadLocalTau2Domain(retailDir, 'retail');
+
+    let agentTurn = 0;
+    let finishCheckCount = 0;
+    const telemetry: import('./schema.ts').CallTelemetry[] = [];
+    const userSimGateway: import('@weave/gateway').Gateway = async (question) => {
+      const state = question.state as Record<string, unknown>;
+      if (typeof state['proposed_action'] === 'string') {
+        return {
+          model: 'sim',
+          inputTokens: 30,
+          outputTokens: 15,
+          answer: JSON.stringify({ approved: true, reply: 'Yes, please go ahead with the exchange.' }),
+        };
+      }
+      if (state['agent_finished'] === true) {
+        finishCheckCount += 1;
+        if (finishCheckCount === 1) {
+          return {
+            model: 'sim',
+            inputTokens: 30,
+            outputTokens: 15,
+            answer: 'Please swap kb_1 for kb_2 on order #W2378156.',
+          };
+        }
+        return {
+          model: 'sim',
+          inputTokens: 30,
+          outputTokens: 10,
+          answer: 'Everything is resolved, thanks! ###STOP###',
+        };
+      }
+      return {
+        model: 'sim',
+        inputTokens: 30,
+        outputTokens: 15,
+        answer: 'Hi, I am Yusuf Rossi in 19122 and I need help with my keyboard order.',
+      };
+    };
+
+    const agentGateway: import('@weave/gateway').Gateway = async (question) => {
+      agentTurn += 1;
+      telemetry.push({
+        call_index: telemetry.length,
+        role: question.role,
+        model: 'muse-ember-1.1',
+        latency_ms: 10,
+        disclosed_bytes: 500,
+        input_tokens: 100,
+        output_tokens: 20,
+        cached_tokens: 0,
+        reasoning_tokens: 0,
+        ok: true,
+      });
+      if (agentTurn === 1) {
+        return {
+          model: 'muse-ember-1.1',
+          inputTokens: 100,
+          outputTokens: 20,
+          toolCalls: [
+            {
+              id: 'c1',
+              name: 'finish',
+              arguments: JSON.stringify({ response: 'Which keyboard variant would you like to switch to?' }),
+            },
+          ],
+        };
+      }
+      if (agentTurn === 2) {
+        return {
+          model: 'muse-ember-1.1',
+          inputTokens: 100,
+          outputTokens: 20,
+          toolCalls: [
+            {
+              id: 'c2',
+              name: 'request_user_confirmation',
+              arguments: JSON.stringify({
+                action: 'exchange_delivered_order_items',
+                summary: 'Exchange kb_1 for kb_2 on #W2378156',
+              }),
+            },
+          ],
+        };
+      }
+      return {
+        model: 'muse-ember-1.1',
+        inputTokens: 100,
+        outputTokens: 20,
+        toolCalls: [
+          {
+            id: 'c3',
+            name: 'exchange_delivered_order_items',
+            arguments: JSON.stringify({ order_id: '#W2378156', item_ids: ['kb_1'], new_item_ids: ['kb_2'] }),
+          },
+          {
+            id: 'c4',
+            name: 'finish',
+            arguments: JSON.stringify({ response: 'Your keyboard exchange is complete.' }),
+          },
+        ],
+      };
+    };
+
+    const { report } = await runLiveTau2Suite(suite, {
+      harnessLabel: 'weave-fabric (user-sim)',
+      gateway: agentGateway,
+      userSimulatorGateway: userSimGateway,
+      telemetry,
+    });
+    assert.equal(report.summary.tasks_passed, 1);
+    assert.equal(report.summary.db_matched, 1);
+    assert.equal(finishCheckCount, 2);
+    assert.equal(agentTurn, 3);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

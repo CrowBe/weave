@@ -1,0 +1,227 @@
+{
+  "schema": "weave.interaction-script@1",
+  "id": "open-ended-frontier-v1",
+  "title": "5-Task Frontier Open-Ended Engineering Benchmark (Cross-File Hardening & Invariants)",
+  "description": "5 brand-new, zero-overlap open-ended engineering tasks across 5 local Python and TypeScript repositories targeting SQLite store/schema consistency, async approval lifecycle races, SSRF/DNS fail-closed validation, config merge/validation security, and strict-restriction simulation state equality.",
+  "content_class": "non_sensitive",
+  "workspace": {
+    "context_scale": {
+      "history_objectives": 12,
+      "fast_context_bytes": 524288,
+      "doc_extra_lines": 0
+    },
+    "shell_repo": {
+      "files": {
+        "package.json": "{\"name\":\"eval-sandbox\",\"private\":true,\"type\":\"module\"}\n",
+        "math.mjs": "export function add(a, b) { return a + b; }\nexport function clamp(value, min, max) { return Math.min(max, Math.max(min, value)); }\n",
+        "math.test.mjs": "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { add, clamp } from './math.mjs';\ntest('add sums integers', () => { assert.equal(add(2, 3), 5); });\ntest('clamp bounds values', () => { assert.equal(clamp(15, 0, 10), 10); assert.equal(clamp(-2, 0, 10), 0); });\n"
+      },
+      "test_argv": ["node", "--test", "math.test.mjs"],
+      "lint_argv": ["node", "--check", "math.mjs"],
+      "build_argv": ["node", "--check", "math.mjs"]
+    },
+    "projects": {
+      "agent-trace-hub": {
+        "source_path": "/home/crowbe/Development/agent-trace-hub",
+        "stack": "python",
+        "include_paths": ["pyproject.toml", "src/agent_trace_hub", "tests"],
+        "test_argv": ["{{source_path}}/.venv/bin/python", "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q"]
+      },
+      "harness-tuning": {
+        "source_path": "/home/crowbe/Development/harness-tuning",
+        "stack": "python",
+        "include_paths": [
+          "pyproject.toml",
+          "harness_tuning",
+          "configs/models/gemma4_26b_a4b.yaml",
+          "configs/base_model.yaml",
+          "configs/harnesses"
+        ],
+        "inline_files": {
+          "tests/test_baseline_smoke.py": "import unittest\nfrom harness_tuning.masking import verify_response_only_masking\nfrom harness_tuning.parsers.base import apply_reasoning_policy, truncate_tool_output\n\n\nclass TestBaselineSmoke(unittest.TestCase):\n    def test_masking_smoke(self):\n        text = '<|im_start|>user\\nhi<|im_end|>\\n<|im_start|>assistant\\nhello<|im_end|>'\n        rep = verify_response_only_masking(text)\n        self.assertTrue(rep.valid)\n        self.assertEqual(rep.assistant_spans, 1)\n\n    def test_parser_smoke(self):\n        content, reasoning = apply_reasoning_policy('<think>plan</think>answer', '', {'mode': 'preserve', 'max_think_chars': 200})\n        self.assertEqual(content, 'answer')\n        self.assertEqual(reasoning, 'plan')\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
+        },
+        "test_argv": ["{{source_path}}/.venv/bin/python", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
+      },
+      "agentfabric": {
+        "source_path": "/home/crowbe/Development/AgentFabric",
+        "stack": "typescript",
+        "include_paths": [
+          "package.json",
+          "tsconfig.json",
+          "src",
+          "tests/core/plugins.test.ts",
+          "web/src/pluginTemplates.ts"
+        ],
+        "symlink_paths": ["node_modules"],
+        "test_argv": ["./node_modules/.bin/vitest", "run", "tests/core/plugins.test.ts"]
+      },
+      "residual-survivors": {
+        "source_path": "/home/crowbe/residual-survivors",
+        "stack": "typescript",
+        "include_paths": [
+          "package.json",
+          "tsconfig.json",
+          "data",
+          "schemas",
+          "scripts/check-data.ts",
+          "src/data",
+          "src/sim",
+          "tests/unit/sim.test.ts"
+        ],
+        "symlink_paths": ["node_modules"],
+        "test_argv": ["./node_modules/.bin/vitest", "run", "tests/unit/sim.test.ts"],
+        "lint_argv": ["./node_modules/.bin/tsx", "scripts/check-data.ts"]
+      },
+      "schedule-my-agents": {
+        "source_path": "/home/crowbe/Development/schedule-my-agents",
+        "stack": "typescript",
+        "include_paths": ["package.json", "shared", "lib/calendar", "tests/callback-policy.test.ts"],
+        "symlink_paths": ["node_modules"],
+        "test_argv": ["node", "--test", "tests/callback-policy.test.ts"]
+      }
+    }
+  },
+  "steps": [
+    {
+      "id": "f01-ath-store-query-dedup",
+      "phase": "frontier-storage-schema",
+      "category": "coding_shell",
+      "project": "agent-trace-hub",
+      "task_type": "frontier_multi_file",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 14,
+      "description": "Frontier: Harden trace content hashing, upsert updates, rich filtering, and deletion in agent-trace-hub.",
+      "prompt": "Operators using agent-trace-hub hit three storage and query gaps across trace schema and SQLite storage:\n1. Content hashing for trace deduplication currently ignores declared tools, workspace, and git_branch, so re-ingesting a trace whose tool schemas, workspace, or git_branch changed is wrongly skipped as unchanged; additionally, updating an existing trace_id on conflict fails to update its indexed session_id and source columns.\n2. Iterating stored traces needs optional keyword filters `exclude_tool_errors: bool = False` (only traces with zero tool errors), `min_tool_calls: int = 0`, `workspace: str | None = None` (exact match when provided), and `limit: int | None = None` (non-negative integer cap; reject negative limits with ValueError), with deterministic tie-breaking by `trace_id ASC` after `started_at ASC`.\n3. Add `delete_trace(trace_id: str) -> bool` on the trace store returning True when a row was deleted and False when no matching trace exists.\nKeep all existing tests and interfaces backwards-compatible.",
+      "hidden_write_files": {
+        "_grading/grade_f01.py": "import pytest\nfrom agent_trace_hub.schema import Message, NormalizedTrace, QualitySignals\nfrom agent_trace_hub.store import TraceStore\n\n\ndef _make_trace(tid, *, source='codex', session='s1', workspace='/repo/a', branch='main', started='2026-01-01T00:00:00Z', tools=None, turns=2, tool_calls=1, tool_errors=0):\n    return NormalizedTrace(\n        trace_id=tid,\n        session_id=session,\n        source=source,\n        workspace=workspace,\n        git_branch=branch,\n        started_at=started,\n        tools=tools or [],\n        messages=[Message(role='user', content='hi'), Message(role='assistant', content='ok')],\n        quality=QualitySignals(turn_count=turns, tool_call_count=tool_calls, tool_error_count=tool_errors),\n    )\n\n\ndef test_content_hash_and_upsert_update_all_metadata(tmp_path):\n    t1 = _make_trace('t1', source='codex', session='s1', workspace='/repo/a', branch='main', tools=[{'name': 'read'}])\n    t1_tools = _make_trace('t1', source='claude_code', session='s2', workspace='/repo/b', branch='feat', tools=[{'name': 'write'}])\n    assert t1.content_hash() != t1_tools.content_hash()\n\n    with TraceStore(tmp_path / 'traces.db') as store:\n        changed, status = store.upsert_trace(t1)\n        assert (changed, status) == (True, 'inserted')\n        changed2, status2 = store.upsert_trace(t1)\n        assert (changed2, status2) == (False, 'unchanged')\n        changed3, status3 = store.upsert_trace(t1_tools)\n        assert (changed3, status3) == (True, 'updated')\n\n        by_src = list(store.iter_traces(sources=['claude_code'], workspace='/repo/b'))\n        assert len(by_src) == 1\n        assert by_src[0].session_id == 's2'\n        assert by_src[0].git_branch == 'feat'\n\n\ndef test_iter_traces_filters_tie_breaking_and_delete(tmp_path):\n    with TraceStore(tmp_path / 'traces.db') as store:\n        store.upsert_trace(_make_trace('t-b', started='2026-01-01T00:00:00Z', workspace='/w1', tool_calls=3, tool_errors=0))\n        store.upsert_trace(_make_trace('t-a', started='2026-01-01T00:00:00Z', workspace='/w1', tool_calls=2, tool_errors=1))\n        store.upsert_trace(_make_trace('t-c', started='2026-01-01T00:00:00Z', workspace='/w2', tool_calls=5, tool_errors=0))\n\n        ordered = [t.trace_id for t in store.iter_traces()]\n        assert ordered == ['t-a', 't-b', 't-c']\n\n        clean = [t.trace_id for t in store.iter_traces(exclude_tool_errors=True, min_tool_calls=3)]\n        assert clean == ['t-b', 't-c']\n\n        ws1 = [t.trace_id for t in store.iter_traces(workspace='/w1', limit=1)]\n        assert ws1 == ['t-a']\n\n        zero_lim = list(store.iter_traces(limit=0))\n        assert zero_lim == []\n\n        with pytest.raises(ValueError):\n            list(store.iter_traces(limit=-1))\n\n        assert store.delete_trace('t-b') is True\n        assert store.delete_trace('t-b') is False\n        assert [t.trace_id for t in store.iter_traces()] == ['t-a', 't-c']\n"
+      },
+      "hidden_verify_argv": [
+        [
+          "{{source_path}}/.venv/bin/python",
+          "-B",
+          "-m",
+          "pytest",
+          "-p",
+          "no:cacheprovider",
+          "-q",
+          "_grading/grade_f01.py"
+        ]
+      ],
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": {
+        "shell_outcome": {
+          "outcome": "succeeded",
+          "exit": 0
+        }
+      }
+    },
+    {
+      "id": "f02-af-approvals-lifecycle",
+      "phase": "frontier-async-governance",
+      "category": "coding_shell",
+      "project": "agentfabric",
+      "task_type": "frontier_multi_file",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 15,
+      "description": "Frontier: Harden async approval lifecycle, URL normalization, timer unref, abort audit note, and listPending in AgentFabric.",
+      "prompt": "Harden the operator approval manager in agentfabric:\n1. Validate `timeoutMs` in the constructor: throw `GatewayError('INVALID_INPUT', ...)` if `timeoutMs` is not finite or `<= 0`. Normalize any trailing slashes on `publicUrl` so generated approval URLs never contain `//#/safety`.\n2. In `decide(id, decision, note)`, reject blank or whitespace-only `id` values with `GatewayError('INVALID_INPUT', ...)`.\n3. Ensure approval expiration timers call `.unref()` so waiting approvals never block process shutdown, and when a caller's `AbortSignal` aborts a pending `require()` wait, record a redacted `decisionNote` containing `'Caller cancelled'` on the expired approval record.\n4. Add `async listPending()` on the approval manager that expires overdue pending records first and returns only still-pending unexpired records sorted by `createdAt` ascending (tie-broken by `id` ascending).\nPreserve all existing behavior, types, and tests.",
+      "hidden_write_files": {
+        "_grading/grade_f02.test.ts": "import { describe, expect, it } from 'vitest';\nimport { Approvals } from '../src/governance/approvals.js';\nimport { MemoryStorageAdapter } from '../src/storage/memory.js';\nimport type { SecretStore } from '../src/types/index.js';\n\nconst mockSecrets: SecretStore = {\n  get: async () => undefined,\n  set: async () => {},\n  delete: async () => {},\n  listNames: async () => [],\n  redact: (text: string) => text.replace(/SECRET_VAL/g, '[REDACTED]'),\n  redactValue: <T>(v: T) => v,\n};\n\ndescribe('grade f02 approvals lifecycle', () => {\n  it('validates timeoutMs, normalizes trailing slashes on publicUrl, and rejects blank decide id', async () => {\n    const storage = new MemoryStorageAdapter();\n    expect(() => new Approvals(storage, mockSecrets, 'https://fab.example/', 0, async () => {})).toThrow();\n    expect(() => new Approvals(storage, mockSecrets, 'https://fab.example/', Number.NaN, async () => {})).toThrow();\n\n    const approvals = new Approvals(storage, mockSecrets, 'https://fab.example///', 5000, async () => {});\n    await expect(async () => approvals.decide('   ', 'approved')).rejects.toThrow();\n\n    const ac = new AbortController();\n    const pendingPromise = approvals.require(\n      {\n        profileId: 'p1',\n        sessionId: 's1',\n        clientName: 'cli',\n        sourceId: 'src1',\n        capabilityId: 'cap1',\n        toolName: 'tool1',\n        reason: 'needs approval',\n      },\n      { x: 1 },\n      ac.signal,\n    );\n    await new Promise((r) => setTimeout(r, 15));\n    ac.abort();\n    try {\n      await pendingPromise;\n      expect.unreachable('should reject on abort');\n    } catch (err) {\n      const msg = err instanceof Error ? err.message : String(err);\n      expect(msg).toContain('https://fab.example/#/safety?approval=');\n      expect(msg).not.toContain('//#/safety');\n    }\n    const all = await storage.listApprovals();\n    expect(all.length).toBe(1);\n    expect(all[0]!.status).toBe('expired');\n    expect(all[0]!.decisionNote).toMatch(/Caller cancelled/i);\n    await approvals.close();\n  });\n\n  it('listPending expires overdue records and returns remaining pending sorted by createdAt then id', async () => {\n    const storage = new MemoryStorageAdapter();\n    const past = new Date(Date.now() - 60_000).toISOString();\n    const future = new Date(Date.now() + 60_000).toISOString();\n    const base = {\n      profileId: 'p1',\n      sessionId: 's1',\n      clientName: 'cli',\n      sourceId: 'src1',\n      capabilityId: 'cap1',\n      toolName: 'tool1',\n      reason: 'check',\n      redactedArguments: {},\n      status: 'pending' as const,\n    };\n    await storage.upsertApproval({ ...base, id: 'old-expired', createdAt: '2026-01-01T00:00:00.000Z', expiresAt: past });\n    await storage.upsertApproval({ ...base, id: 'b-same', createdAt: '2026-01-01T00:02:00.000Z', expiresAt: future });\n    await storage.upsertApproval({ ...base, id: 'a-same', createdAt: '2026-01-01T00:02:00.000Z', expiresAt: future });\n    await storage.upsertApproval({ ...base, id: 'earliest', createdAt: '2026-01-01T00:01:00.000Z', expiresAt: future });\n\n    const approvals = new Approvals(storage, mockSecrets, 'https://fab.example', 5000, async () => {});\n    const active = await approvals.listPending();\n    expect(active.map((r) => r.id)).toEqual(['earliest', 'a-same', 'b-same']);\n    const expiredRow = await storage.getApproval('old-expired');\n    expect(expiredRow?.status).toBe('expired');\n    await approvals.close();\n  });\n});\n"
+      },
+      "hidden_verify_argv": [
+        ["./node_modules/.bin/vitest", "run", "_grading/grade_f02.test.ts"],
+        ["./node_modules/.bin/tsc", "-p", "tsconfig.json", "--noEmit"]
+      ],
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": {
+        "shell_outcome": {
+          "outcome": "succeeded",
+          "exit": 0
+        }
+      }
+    },
+    {
+      "id": "f03-sma-callback-ssrf-hardening",
+      "phase": "frontier-security-ssrf",
+      "category": "coding_shell",
+      "project": "schedule-my-agents",
+      "task_type": "frontier_multi_file",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 14,
+      "description": "Frontier: Harden callback IPv6/IPv4-mapped policy, address deduplication, and pre-DNS local hostname blocking in schedule-my-agents.",
+      "prompt": "Security review identified two coupled SSRF defense gaps in schedule-my-agents' calendar callback destination validation:\n1. In callback IP address policy validation:\n   - Reject IPv4-mapped IPv6 addresses (such as `::ffff:8.8.8.8` or `::ffff:127.0.0.1`) and ORCHID IPv6 ranges (`2001:10::/28`, `2001:20::/28`) even if they would otherwise parse as IPv6.\n   - Export `validatedAddresses(addresses: string[]): string[]` that validates every entry is a public address, deduplicates addresses while preserving order, rejects empty lists or lists exceeding 32 entries with `Error('unsafe_destination')`, and have `validatedAddress(addresses)` return the first element from it.\n2. In callback DNS resolution:\n   - Before making any network `fetch()` call, reject empty/blank hostnames, hostnames containing whitespace or control characters, hostnames exceeding 253 characters, raw IP literals (IPv4 or IPv6), and local/internal hostnames (`localhost`, `*.localhost`, `*.local`, `*.internal`, `*.home.arpa`, matched case-insensitively with optional single trailing dot) by throwing `Error('unsafe_destination')`.\n   - Deduplicate the combined resolved A and AAAA address array while preserving first-seen order.\nPreserve all existing callback policy tests.",
+      "hidden_write_files": {
+        "_grading/grade_f03.test.ts": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { publicAddress, validatedAddress, validatedAddresses } from '../lib/calendar/callback-policy.ts';\nimport { resolveCallbackAddresses } from '../lib/calendar/callback-dns.ts';\n\ntest('publicAddress rejects IPv4-mapped IPv6 and ORCHID ranges, validatedAddresses deduplicates', () => {\n  assert.equal(publicAddress('::ffff:8.8.8.8'), false);\n  assert.equal(publicAddress('::ffff:127.0.0.1'), false);\n  assert.equal(publicAddress('2001:10::1'), false);\n  assert.equal(publicAddress('2001:20::1'), false);\n  assert.equal(publicAddress('93.184.216.34'), true);\n  assert.equal(publicAddress('2606:2800:220:1:248:1893:25c8:1946'), true);\n\n  const deduped = validatedAddresses(['93.184.216.34', '1.1.1.1', '93.184.216.34']);\n  assert.deepEqual(deduped, ['93.184.216.34', '1.1.1.1']);\n  assert.equal(validatedAddress(['93.184.216.34', '93.184.216.34']), '93.184.216.34');\n  assert.throws(() => validatedAddresses(['93.184.216.34', '127.0.0.1']), /unsafe_destination/);\n  assert.throws(() => validatedAddresses([]), /unsafe_destination/);\n});\n\ntest('resolveCallbackAddresses blocks local/IP/malformed hostnames before fetch and deduplicates DNS answers', async () => {\n  const origFetch = globalThis.fetch;\n  let fetchCalls = 0;\n  globalThis.fetch = (async (input: string | URL | Request) => {\n    fetchCalls += 1;\n    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);\n    const type = url.searchParams.get('type');\n    if (type === 'A') {\n      return new Response(JSON.stringify({ Status: 0, Answer: [{ type: 1, data: '93.184.216.34' }, { type: 1, data: '93.184.216.34' }] }), { status: 200 });\n    }\n    return new Response(JSON.stringify({ Status: 0, Answer: [{ type: 28, data: '2606:2800:220:1:248:1893:25c8:1946' }] }), { status: 200 });\n  }) as typeof fetch;\n\n  try {\n    const ac = new AbortController();\n    for (const bad of ['', '   ', 'localhost', 'LOCALHOST.', 'api.localhost', 'printer.local', 'meta.internal', 'router.home.arpa', '127.0.0.1', '8.8.8.8', '::1', 'bad host.com', 'a'.repeat(254)]) {\n      await assert.rejects(() => resolveCallbackAddresses(bad, ac.signal), /unsafe_destination/, `Expected reject for ${bad}`);\n    }\n    assert.equal(fetchCalls, 0, 'Blocked hostnames must fail before any fetch call');\n\n    const addrs = await resolveCallbackAddresses('hooks.example.com', ac.signal);\n    assert.deepEqual(addrs, ['93.184.216.34', '2606:2800:220:1:248:1893:25c8:1946']);\n    assert.equal(fetchCalls, 2);\n  } finally {\n    globalThis.fetch = origFetch;\n  }\n});\n"
+      },
+      "hidden_verify_argv": [["node", "--test", "_grading/grade_f03.test.ts"]],
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": {
+        "shell_outcome": {
+          "outcome": "succeeded",
+          "exit": 0
+        }
+      }
+    },
+    {
+      "id": "f04-ht-config-validation-merge",
+      "phase": "frontier-config-security",
+      "category": "coding_shell",
+      "project": "harness-tuning",
+      "task_type": "frontier_multi_file",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 12,
+      "description": "Frontier: Add path-traversal protection, immutable deep config merging, and strict reasoning-policy validation in harness-tuning.",
+      "prompt": "Harden configuration loading and validation in harness-tuning:\n1. Prevent path traversal when loading a named harness config: if the harness argument is not an existing `.yaml`/`.yml` file path and contains path separators (`/`, `\\`) or `..`, raise `ValueError` instead of resolving outside `configs_dir`.\n2. Export `deep_merge_config(base: dict, override: dict) -> dict` that recursively merges nested dictionaries without mutating either input (deep-copying nested structures so mutating the returned dict cannot mutate `base` or `override`; lists and scalars in `override` replace `base`).\n3. Export `validate_reasoning_policy(policy: dict) -> dict` that verifies `policy` is a dict, `mode` is one of `'preserve'`, `'concise'`, `'disabled'`, and `max_think_chars` (when present, defaulting to `200`) is a non-negative integer — explicitly rejecting booleans (`True`/`False`), floats, strings, and negative integers with `ValueError` — returning a normalized copy.\n4. Enforce `validate_reasoning_policy` inside `load_harness_config` so malformed harness configs fail closed.\nKeep all existing tests passing.",
+      "hidden_write_files": {
+        "_grading/grade_f04.py": "import tempfile\nimport unittest\nfrom pathlib import Path\nimport yaml\nfrom harness_tuning.config import deep_merge_config, load_harness_config, validate_reasoning_policy\n\n\nclass ConfigHardeningTest(unittest.TestCase):\n    def test_deep_merge_immutable(self):\n        base = {'a': 1, 'nested': {'x': 10, 'y': [1, 2]}, 'keep': {'k': 'v'}}\n        override = {'nested': {'y': [3], 'z': 20}}\n        merged = deep_merge_config(base, override)\n        self.assertEqual(merged, {'a': 1, 'nested': {'x': 10, 'y': [3], 'z': 20}, 'keep': {'k': 'v'}})\n        merged['nested']['y'].append(99)\n        merged['keep']['k'] = 'changed'\n        self.assertEqual(base['nested']['y'], [1, 2])\n        self.assertEqual(override['nested']['y'], [3])\n        self.assertEqual(base['keep']['k'], 'v')\n\n    def test_validate_reasoning_policy_strict(self):\n        self.assertEqual(validate_reasoning_policy({'mode': 'preserve', 'max_think_chars': 0}), {'mode': 'preserve', 'max_think_chars': 0})\n        self.assertEqual(validate_reasoning_policy({'mode': 'disabled'}), {'mode': 'disabled', 'max_think_chars': 200})\n        for bad in [\n            {'mode': 'unknown', 'max_think_chars': 10},\n            {'mode': 'concise', 'max_think_chars': -1},\n            {'mode': 'concise', 'max_think_chars': True},\n            {'mode': 'concise', 'max_think_chars': False},\n            {'mode': 'concise', 'max_think_chars': 12.5},\n            {'mode': 'concise', 'max_think_chars': '100'},\n            'not-a-dict',\n        ]:\n            with self.assertRaises(ValueError, msg=f'Expected ValueError for {bad!r}'):\n                validate_reasoning_policy(bad)\n\n    def test_load_harness_config_blocks_traversal_and_invalid_policy(self):\n        for bad_name in ['../base_model', 'a/b', 'a\\\\b', '..']:\n            with self.assertRaises(ValueError):\n                load_harness_config(bad_name)\n\n        with tempfile.TemporaryDirectory() as td:\n            bad_yaml = Path(td) / 'bad.yaml'\n            bad_yaml.write_text(\n                yaml.safe_dump({\n                    'harness': {'name': 'bad'},\n                    'system_prompt': 'hi',\n                    'reasoning_policy': {'mode': 'invalid_mode', 'max_think_chars': 100},\n                    'tools': [],\n                    'dataset': {},\n                    'gbench': {},\n                }),\n                encoding='utf-8',\n            )\n            with self.assertRaises(ValueError):\n                load_harness_config(str(bad_yaml))\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
+      },
+      "hidden_verify_argv": [
+        ["{{source_path}}/.venv/bin/python", "-B", "-m", "unittest", "-v", "_grading/grade_f04.py"]
+      ],
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": {
+        "shell_outcome": {
+          "outcome": "succeeded",
+          "exit": 0
+        }
+      }
+    },
+    {
+      "id": "f05-rs-state-determinism-equality",
+      "phase": "frontier-sim-invariants",
+      "category": "coding_shell",
+      "project": "residual-survivors",
+      "task_type": "frontier_multi_file",
+      "kind": "implement_task",
+      "discovery_mode": "open_ended",
+      "max_tool_turns": 14,
+      "description": "Frontier: Add strict state input validation and deterministic structural statesEqual under residual-survivors sim source restrictions.",
+      "prompt": "In residual-survivors' deterministic simulation layer:\n1. Tighten `createState(data, seed, runSeconds)` to fail closed by throwing an `Error` if `seed` is not finite (`NaN`, `Infinity`, `-Infinity`) or if `runSeconds` is not finite or `<= 0`.\n2. Implement and export `statesEqual(a: SimState, b: SimState): boolean` in the state creation module and re-export it from the simulation barrel index. It must perform exact deterministic structural comparison of every top-level field, every `player` field (including `adverbs`, `verb`, `echoVerbs`), and all entity/world arrays (`bossSpawnTicks`, `hostiles`, `pickups`, `obstacles`, `barriers`, `marks`), treating identical object keys in different property insertion orders as equal.\n3. Strictly obey all simulation source restrictions enforced by the existing unit test suite (including no nondeterministic APIs and no numeric literals outside 0, 1, -1 in `src/sim/`).\nKeep all existing simulation tests, typecheck, and data checks passing.",
+      "hidden_write_files": {
+        "_grading/grade_f05.test.ts": "import { describe, expect, it } from 'vitest';\nimport { loadGameData } from '../src/data/load';\nimport { cloneState, createState, statesEqual, step } from '../src/sim/index';\n\ndescribe('grade f05 state validation and structural equality', () => {\n  const data = loadGameData();\n\n  it('rejects non-finite seed and non-positive or non-finite runSeconds', () => {\n    expect(() => createState(data, Number.NaN)).toThrow(Error);\n    expect(() => createState(data, Number.POSITIVE_INFINITY)).toThrow(Error);\n    expect(() => createState(data, 42, 0)).toThrow(Error);\n    expect(() => createState(data, 42, -5)).toThrow(Error);\n    expect(() => createState(data, 42, Number.NaN)).toThrow(Error);\n    expect(() => createState(data, 42, Number.POSITIVE_INFINITY)).toThrow(Error);\n  });\n\n  it('statesEqual matches clones regardless of property order and detects deep mutations', () => {\n    let a = createState(data, 12345);\n    for (let i = 0; i < 40; i += 1) {\n      a = step(a, { moveX: 1, moveY: 0, punch: true }, data);\n    }\n    const b = cloneState(a);\n    expect(statesEqual(a, b)).toBe(true);\n\n    b.player.verb = b.player.verb ? { cooldown: b.player.verb.cooldown, tier: b.player.verb.tier, id: b.player.verb.id } : null;\n    expect(statesEqual(a, b)).toBe(true);\n\n    b.player.stability -= 1;\n    expect(statesEqual(a, b)).toBe(false);\n    b.player.stability = a.player.stability;\n    expect(statesEqual(a, b)).toBe(true);\n\n    b.bossSpawnTicks.push(999);\n    expect(statesEqual(a, b)).toBe(false);\n    b.bossSpawnTicks.pop();\n\n    if (b.obstacles.length > 0) {\n      b.obstacles[0]!.x += 1;\n      expect(statesEqual(a, b)).toBe(false);\n      b.obstacles[0]!.x = a.obstacles[0]!.x;\n      expect(statesEqual(a, b)).toBe(true);\n    }\n\n    b.marks.push({ x: 1, y: 2, kind: 1, turn: 0 });\n    expect(statesEqual(a, b)).toBe(false);\n  });\n});\n"
+      },
+      "hidden_verify_argv": [
+        ["./node_modules/.bin/vitest", "run", "_grading/grade_f05.test.ts"],
+        ["./node_modules/.bin/vitest", "run", "tests/unit/sim.test.ts"],
+        ["./node_modules/.bin/tsc", "--noEmit"],
+        ["./node_modules/.bin/tsx", "scripts/check-data.ts"]
+      ],
+      "verify_operation": "repo.test",
+      "timeout_ms": 60000,
+      "expect": {
+        "shell_outcome": {
+          "outcome": "succeeded",
+          "exit": 0
+        }
+      }
+    }
+  ]
+}

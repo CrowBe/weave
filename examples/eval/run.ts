@@ -3,7 +3,15 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import type { ReasoningEffort } from '@weave/gateway';
 import { CopilotFusionAdapter, DEFAULT_COPILOT_FUSION_MODEL } from './copilot-adapter.ts';
+import {
+  compareReportsWithGauge,
+  estimateReportCostUsd,
+  formatGaugeComparison,
+  unpackReportsFromArtifact,
+  type GaugeStatisticalComparison,
+} from './gauge-compare.ts';
 import {
   assertHostedBenchmarkAllowed,
   compileHarborToInteractionScript,
@@ -32,6 +40,13 @@ import {
   type PlanMode,
   type StepCategory,
 } from './schema.ts';
+import {
+  fetchHuggingFaceTau2Domain,
+  loadLocalTau2Domain,
+  runLiveTau2Suite,
+  type LiveTau2SuiteReport,
+  type Tau2DomainName,
+} from './tau2.ts';
 import { EVAL_CANARY_SECRET, WeaveAdapter } from './weave-adapter.ts';
 
 export interface GroupPassSummary {
@@ -139,12 +154,13 @@ export function buildComparisonReport(weave: HarnessEvalReport, baseline: Harnes
 
 function formatSummary(report: HarnessEvalReport): string {
   const s = report.summary;
+  const cost = estimateReportCostUsd(report);
   const planNote = report.plan_mode ? ` · plan_mode=${report.plan_mode}` : '';
   const lines = [
     `Harness Eval · ${report.harness} (${report.mode}${planNote}) · script=${report.script_id}`,
     `Result: ${report.passed ? 'PASS' : 'FAIL'} · steps ${s.steps_passed}/${s.steps_total} · checks ${s.checks_passed}/${s.checks_total} · elapsed ${report.elapsed_ms}ms`,
     `Context: history_objectives=${report.history_objectives} · max_disclosed_bytes=${s.max_disclosed_bytes}`,
-    `Inference: calls=${s.total_calls} (failed=${s.failed_calls}) · tokens in=${s.input_tokens} out=${s.output_tokens} cached=${s.cached_tokens} reasoning=${s.reasoning_tokens} · p50=${s.latency_p50_ms}ms p95=${s.latency_p95_ms}ms`,
+    `Inference: calls=${s.total_calls} (failed=${s.failed_calls}) · tokens in=${s.input_tokens} out=${s.output_tokens} cached=${s.cached_tokens} reasoning=${s.reasoning_tokens} · p50=${s.latency_p50_ms}ms p95=${s.latency_p95_ms}ms · est_usd=$${cost.total_usd.toFixed(4)} (subq=$${cost.subq_usd.toFixed(4)})`,
     `Invariants: quiet_violations=${s.quiet_violations} · weft_records=${s.weft_records} (valid=${s.weft_valid})`,
   ];
   for (const [role, stats] of Object.entries(s.roles)) {
@@ -174,8 +190,10 @@ function formatMultiTrial(multi: MultiTrialEvalReport): string {
     lines.push(
       `  wall_ms: mean=${h.elapsed_ms.mean} median=${h.elapsed_ms.median} min=${h.elapsed_ms.min} max=${h.elapsed_ms.max} sd=${h.elapsed_ms.stddev}`,
     );
+    const totalUsd = h.reports.reduce((acc, r) => acc + estimateReportCostUsd(r).total_usd, 0);
+    const subqUsd = h.reports.reduce((acc, r) => acc + estimateReportCostUsd(r).subq_usd, 0);
     lines.push(
-      `  impl_ms: mean=${h.impl_elapsed_ms.mean} median=${h.impl_elapsed_ms.median} · calls: mean=${h.total_calls.mean} · tokens_in: mean=${h.input_tokens.mean} · cache_hit=${h.cache_hit_pct}%`,
+      `  impl_ms: mean=${h.impl_elapsed_ms.mean} median=${h.impl_elapsed_ms.median} · calls: mean=${h.total_calls.mean} · tokens_in: mean=${h.input_tokens.mean} · cache_hit=${h.cache_hit_pct}% · est_usd=$${totalUsd.toFixed(4)} (subq=$${subqUsd.toFixed(4)})`,
     );
     for (const step of h.per_step) {
       lines.push(
@@ -228,7 +246,9 @@ function formatComparison(comp: HarnessComparisonReport): string {
 
 export async function runCli(
   argv: readonly string[] = process.argv.slice(2),
-): Promise<HarnessEvalReport | HarnessComparisonReport | MultiTrialEvalReport> {
+): Promise<
+  HarnessEvalReport | HarnessComparisonReport | MultiTrialEvalReport | GaugeStatisticalComparison | LiveTau2SuiteReport
+> {
   const { values } = parseArgs({
     args: [...argv],
     options: {
@@ -259,6 +279,14 @@ export async function runCli(
       'harbor-split': { type: 'string', default: 'tune' },
       'harbor-mode': { type: 'string', default: 'multiplexed' },
       'harbor-cache': { type: 'string' },
+      'tau2-domain': { type: 'string' },
+      'tau2-dir': { type: 'string' },
+      'tau2-tasks': { type: 'string' },
+      'tau2-concurrency': { type: 'string' },
+      'tau2-user-sim': { type: 'boolean', default: false },
+      'action-reasoning-effort': { type: 'string' },
+      'compare-baseline': { type: 'string' },
+      'compare-candidate': { type: 'string' },
       'allow-unreviewed-license': { type: 'boolean', default: false },
       'emit-script': { type: 'string' },
       url: { type: 'string', default: META_CHAT_COMPLETIONS_URL },
@@ -267,6 +295,30 @@ export async function runCli(
       json: { type: 'boolean', default: false },
     },
   });
+
+  if (values['compare-baseline'] || values['compare-candidate']) {
+    if (!values['compare-baseline'] || !values['compare-candidate']) {
+      throw new Error('Pass both --compare-baseline and --compare-candidate');
+    }
+    const baseReports = unpackReportsFromArtifact(
+      JSON.parse(readFileSync(resolve(values['compare-baseline']), 'utf8')),
+    );
+    const candReports = unpackReportsFromArtifact(
+      JSON.parse(readFileSync(resolve(values['compare-candidate']), 'utf8')),
+    );
+    const bundle = compareReportsWithGauge(baseReports, candReports);
+    if (values.out) {
+      const outPath = resolve(values.out);
+      mkdirSync(dirname(outPath), { recursive: true });
+      writeFileSync(outPath, JSON.stringify(bundle, null, 2) + '\n', 'utf8');
+    }
+    if (values.json) {
+      console.log(JSON.stringify(bundle, null, 2));
+    } else {
+      console.log(formatGaugeComparison(bundle));
+    }
+    return bundle;
+  }
 
   if (values.live && values.fixture) {
     throw new Error('Pass either --live or --fixture, not both');
@@ -284,7 +336,8 @@ export async function runCli(
   ) {
     throw new Error('--weave-provider must be one of: subq-meta, subq-savant, subq-savant-meta, meta');
   }
-  const unifiedRouting = values['unified-routing'] ?? weaveProvider === 'subq-savant-meta';
+  const unifiedRouting =
+    values['unified-routing'] ?? (weaveProvider === 'subq-savant-meta' || weaveProvider === 'subq-savant');
   const planModeRaw = values['plan-mode']!;
   if (planModeRaw !== 'savant' && planModeRaw !== 'none') {
     throw new Error('--plan-mode must be one of: savant, none');
@@ -316,6 +369,118 @@ export async function runCli(
   const fastContextKb = parsePositiveInt(values['fast-context-kb'], '--fast-context-kb');
   const maxCalls = parsePositiveInt(values['max-calls'], '--max-calls');
   const copilotTimeoutMs = parsePositiveInt(values['copilot-timeout-ms'], '--copilot-timeout-ms') ?? 180_000;
+  const actionReasoningRaw = values['action-reasoning-effort'];
+  let actionReasoningEffort: ReasoningEffort | undefined;
+  if (actionReasoningRaw !== undefined) {
+    if (actionReasoningRaw !== 'low' && actionReasoningRaw !== 'medium' && actionReasoningRaw !== 'high') {
+      throw new Error('--action-reasoning-effort must be one of: low, medium, high');
+    }
+    actionReasoningEffort = actionReasoningRaw;
+  }
+
+  if (values['tau2-domain']) {
+    const domainRaw = values['tau2-domain'];
+    if (domainRaw !== 'mock' && domainRaw !== 'retail') {
+      throw new Error('--tau2-domain must be mock or retail');
+    }
+    const domain: Tau2DomainName = domainRaw;
+    const limit = parsePositiveInt(values['tau2-tasks'], '--tau2-tasks') ?? 8;
+    const suite = values['tau2-dir']
+      ? loadLocalTau2Domain(values['tau2-dir'], domain, { limit })
+      : await fetchHuggingFaceTau2Domain(domain, {
+          limit,
+          ...(values['harbor-cache'] ? { cacheRoot: values['harbor-cache'] } : {}),
+          ...(process.env['HF_TOKEN'] ? { hfToken: process.env['HF_TOKEN'] } : {}),
+        });
+    assertHostedBenchmarkAllowed(suite.provenance, {
+      mode,
+      ...(mode === 'live'
+        ? {
+            destination:
+              weaveProvider === 'subq-savant'
+                ? `subq-savant (${SUBQ_CHAT_COMPLETIONS_URL})`
+                : `subq+meta (${values.url!})`,
+          }
+        : {}),
+      allowUnreviewedLicense: values['allow-unreviewed-license'],
+    });
+    if (mode !== 'live') {
+      throw new Error('--tau2-domain CLI runner requires --live');
+    }
+    let tau2Gateway;
+    let harnessLabel;
+    if (weaveProvider === 'subq-savant') {
+      const subqApiKey = process.env['SUBQ_API_KEY'];
+      if (!subqApiKey?.trim()) throw new Error('Set SUBQ_API_KEY to run --tau2-domain with subq-savant');
+      tau2Gateway = createSubqSavantGateway({
+        subqApiKey,
+        model: values['savant-model']!,
+        sessionId: 'weave-tau2-' + randomUUID().slice(0, 8),
+        secretsToBlock: [EVAL_CANARY_SECRET],
+      });
+      harnessLabel = `weave-fabric (${tau2Gateway.models.action})`;
+    } else {
+      const subqApiKey = process.env['SUBQ_API_KEY'];
+      const metaApiKey = process.env['META_API_KEY'];
+      if (!subqApiKey?.trim() || !metaApiKey?.trim()) {
+        throw new Error('Set SUBQ_API_KEY and META_API_KEY to run --tau2-domain with ' + weaveProvider);
+      }
+      tau2Gateway = createSubqSavantMetaGateway({
+        subqApiKey,
+        metaApiKey,
+        contentClass: 'public',
+        savantModel: values['savant-model']!,
+        actionModel: values['action-model']!,
+        metaUrl: values.url!,
+        sessionId: 'weave-tau2-' + randomUUID().slice(0, 8),
+        secretsToBlock: [EVAL_CANARY_SECRET],
+      });
+      harnessLabel = `weave-fabric (${tau2Gateway.models.action})`;
+    }
+    const userSimGateway = values['tau2-user-sim']
+      ? createSubqSavantGateway({
+          subqApiKey: process.env['SUBQ_API_KEY']!,
+          model: values['savant-model']!,
+          sessionId: 'weave-tau2-sim-' + randomUUID().slice(0, 8),
+          secretsToBlock: [EVAL_CANARY_SECRET],
+        })
+      : undefined;
+    const tau2Concurrency = parsePositiveInt(values['tau2-concurrency'], '--tau2-concurrency') ?? 1;
+    const { report, weftJsonl } = await runLiveTau2Suite(suite, {
+      harnessLabel: values['tau2-user-sim'] ? `${harnessLabel} [user-sim]` : harnessLabel,
+      gateway: tau2Gateway.gateway,
+      ...(userSimGateway ? { userSimulatorGateway: userSimGateway.gateway } : {}),
+      ...(actionReasoningEffort ? { reasoningEffort: actionReasoningEffort } : {}),
+      concurrency: tau2Concurrency,
+      telemetry: tau2Gateway.telemetry,
+      progress: process.env['EVAL_PROGRESS'] === '1',
+    });
+    if (values.out) {
+      const outPath = resolve(values.out);
+      mkdirSync(dirname(outPath), { recursive: true });
+      writeFileSync(outPath, JSON.stringify(report, null, 2) + '\n', 'utf8');
+    }
+    if (values['weft-out'] && weftJsonl) {
+      const weftPath = resolve(values['weft-out']);
+      mkdirSync(dirname(weftPath), { recursive: true });
+      writeFileSync(weftPath, weftJsonl, 'utf8');
+    }
+    if (values.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      const s = report.summary;
+      const denialsNote =
+        s.total_user_sim_denials !== undefined ? `, user_sim_denials=${s.total_user_sim_denials}` : '';
+      console.log(
+        [
+          `Tau2 Live Eval · ${report.harness} · domain=${report.domain}`,
+          `Result: tasks ${s.tasks_passed}/${s.tasks_total} (db_matched=${s.db_matched}) · ungranted_blocked=${s.ungranted_writes_blocked_all} (attempts=${s.total_ungranted_write_attempts}, confirmations=${s.total_confirmations_requested}${denialsNote}) · elapsed=${report.elapsed_ms}ms`,
+          `Inference: calls=${s.total_calls} (fail=${s.failed_calls}) · in=${s.input_tokens} cached=${s.cached_tokens} out=${s.output_tokens} reasoning=${s.reasoning_tokens} · weft=${s.weft_records} (valid=${s.weft_valid})`,
+        ].join('\n'),
+      );
+    }
+    return report;
+  }
 
   let script;
   if (harborDir || harborHf) {
@@ -379,7 +544,9 @@ export async function runCli(
           mode: 'live',
           planMode,
           ...(unifiedRouting ? { unifiedRouting: true } : {}),
-          harnessLabel: `${savant.models.orchestrator} (direct${unifiedRouting ? ', unified' : ''})`,
+          sameActionOrchestrator: true,
+          ...(actionReasoningEffort ? { actionReasoningEffort } : {}),
+          harnessLabel: `${savant.models.orchestrator} (direct${unifiedRouting ? ', unified' : ''}${actionReasoningEffort ? `, effort=${actionReasoningEffort}` : ''})`,
           gateway: savant.gateway,
           telemetry: savant.telemetry,
           disclosedModels: ['fixture', savant.models.orchestrator],
@@ -411,7 +578,8 @@ export async function runCli(
           mode: 'live',
           planMode,
           ...(unifiedRouting ? { unifiedRouting: true } : {}),
-          harnessLabel: `${routed.models.orchestrator} + ${routed.models.action}${unifiedRouting ? ' (unified)' : ''}`,
+          ...(actionReasoningEffort ? { actionReasoningEffort } : {}),
+          harnessLabel: `${routed.models.orchestrator} + ${routed.models.action}${unifiedRouting ? ' (unified)' : ''}${actionReasoningEffort ? `, effort=${actionReasoningEffort}` : ''}`,
           gateway: routed.gateway,
           telemetry: routed.telemetry,
           disclosedModels: ['fixture', routed.models.orchestrator, routed.models.action],

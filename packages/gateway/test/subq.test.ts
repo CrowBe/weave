@@ -874,3 +874,63 @@ test('chatCompletions supports includeAnswer structured choice+answer proposals 
 
   await assert.rejects(gateway(q), { message: 'Invalid ChatCompletions response' });
 });
+
+test('chatCompletions and subq honor per-question maxTokens and reasoningEffort overrides and reject invalid maxTokens', async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const gateway = chatCompletions({
+    url: 'https://api.subq.ai/v1/chat/completions',
+    key: 'k',
+    model: 'subq-savant-1.5',
+    reasoningEffort: 'medium',
+    maxTokens: 2048,
+    post: async (_url, init) => {
+      bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ answer: 'ok' }) } }],
+        usage: { prompt_tokens: 10, completion_tokens: 4 },
+      });
+    },
+    deadline: signal,
+  });
+
+  await gateway({ role: 'orchestrator', instructions: 'Default', state: {} });
+  assert.equal(bodies[0]!['reasoning_effort'], 'medium');
+  assert.equal(bodies[0]!['max_tokens'], 2048);
+
+  await gateway({ role: 'orchestrator', instructions: 'Tight', state: {}, reasoningEffort: 'low', maxTokens: 512 });
+  assert.equal(bodies[1]!['reasoning_effort'], 'low');
+  assert.equal(bodies[1]!['max_tokens'], 512);
+
+  await assert.rejects(
+    gateway({ role: 'orchestrator', instructions: 'Bad', state: {}, maxTokens: 0 }),
+    /Invalid maxTokens/,
+  );
+  assert.throws(
+    () =>
+      chatCompletions({
+        url: 'https://api.subq.ai/v1/chat/completions',
+        key: 'k',
+        model: 'm',
+        maxTokens: -1,
+        post: async () => Response.json({}),
+        deadline: signal,
+      }),
+    /Invalid maxTokens/,
+  );
+
+  const subqBodies: Record<string, unknown>[] = [];
+  const subqGw = subq(
+    'k',
+    async (_url, init) => {
+      subqBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ answer: 'ok' }) } }],
+        usage: { prompt_tokens: 10, completion_tokens: 4 },
+      });
+    },
+    signal,
+  );
+  await subqGw({ role: 'orchestrator', instructions: 'Bounded', state: {}, reasoningEffort: 'high', maxTokens: 768 });
+  assert.equal(subqBodies[0]!['reasoning_effort'], 'high');
+  assert.equal(subqBodies[0]!['max_tokens'], 768);
+});

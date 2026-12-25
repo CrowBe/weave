@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import type { Question } from '@weave/gateway';
 import { validateRecord, type WeftRecord } from '@weave/weft';
 import { CopilotFusionAdapter, type CopilotTurnRequest, type CopilotTurnResponse } from './copilot-adapter.ts';
+import { compareReportsWithGauge, estimateReportCostUsd, formatGaugeComparison } from './gauge-compare.ts';
 import {
   createMetaGateway,
   createSubqMetaGateway,
@@ -50,6 +51,7 @@ const SCRIPT_PATH = fileURLToPath(new URL('./scripts/realistic-session.json', im
 const REAL_PROJECTS_SCRIPT_PATH = fileURLToPath(new URL('./scripts/real-projects-suite.json', import.meta.url));
 const OPEN_ENDED_SCRIPT_PATH = fileURLToPath(new URL('./scripts/open-ended-engineering.json', import.meta.url));
 const OPEN_ENDED_10_SCRIPT_PATH = fileURLToPath(new URL('./scripts/open-ended-10-tasks.json', import.meta.url));
+const STRESS_SCRIPT_PATH = fileURLToPath(new URL('./scripts/control-plane-stress.json', import.meta.url));
 
 test('realistic-session.json validates against weave.interaction-script@1 and invalid scripts fail closed', () => {
   const raw = JSON.parse(readFileSync(SCRIPT_PATH, 'utf8'));
@@ -2245,5 +2247,80 @@ test('WeaveAdapter stages Savant pre-discovery for ambiguous or low-confidence f
     assert.equal(lowConfRun.orchestratorCalls, 2);
   } finally {
     rmSync(dummySrc, { recursive: true, force: true });
+  }
+});
+
+test('create_file enforces sandbox boundaries, control-plane-stress.json passes in fixture mode, and Gauge comparison computes intervals and costs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'weave-create-file-test-'));
+  try {
+    const toolCtx = {
+      workspaceDir: dir,
+      applyEdits: (orig: string, edits: readonly { find: string; replace: string }[]) => {
+        const res = applyDeterministicEdits(orig, edits);
+        return res.ok && res.content !== undefined
+          ? ({ ok: true, content: res.content } as const)
+          : ({ ok: false, error: res.error ?? 'err' } as const);
+      },
+      runTests: async () => ({ ok: true, outcome: 'succeeded', exit: 0, output: 'ok' }),
+    };
+    const created = await executeOpenEndedAction(
+      { tool: 'create_file', path: 'sub/answer.txt', content: '42\n' },
+      toolCtx,
+    );
+    assert.equal(created.ok, true);
+    assert.equal(created.editedFile, 'sub/answer.txt');
+    assert.equal(readFileSync(join(dir, 'sub/answer.txt'), 'utf8'), '42\n');
+
+    const dupRejected = await executeOpenEndedAction(
+      { tool: 'create_file', path: 'sub/answer.txt', content: '99\n' },
+      toolCtx,
+    );
+    assert.equal(dupRejected.ok, false);
+    assert.equal(dupRejected.failureCode, 'already_exists');
+
+    const overwritten = await executeOpenEndedAction(
+      { tool: 'create_file', path: 'sub/answer.txt', content: '99\n', overwrite: true },
+      toolCtx,
+    );
+    assert.equal(overwritten.ok, true);
+    assert.equal(readFileSync(join(dir, 'sub/answer.txt'), 'utf8'), '99\n');
+
+    const escaped = await executeOpenEndedAction(
+      { tool: 'create_file', path: '../escape.txt', content: 'nope' },
+      toolCtx,
+    );
+    assert.equal(escaped.ok, false);
+
+    const stressScript = validateScript(JSON.parse(readFileSync(STRESS_SCRIPT_PATH, 'utf8')));
+    const baseRes = await new WeaveAdapter({ mode: 'fixture', historyOverride: 4 }).run(stressScript);
+    assert.equal(
+      baseRes.report.passed,
+      true,
+      JSON.stringify(
+        baseRes.report.steps.filter((s) => !s.passed),
+        null,
+        2,
+      ),
+    );
+    assert.equal(baseRes.report.summary.quiet_violations, 0);
+    assert.equal(baseRes.report.summary.weft_valid, true);
+
+    const candRes = await new WeaveAdapter({
+      mode: 'fixture',
+      harnessLabel: 'candidate-arm',
+      historyOverride: 4,
+    }).run(stressScript);
+    const est = estimateReportCostUsd(candRes.report);
+    assert.equal(est.all_known, true);
+    assert.equal(est.total_usd, 0);
+
+    const bundle = compareReportsWithGauge([baseRes.report], [candRes.report]);
+    assert.equal(bundle.schema, 'weave.gauge-comparison-bundle@1');
+    assert.equal(bundle.quality_comparison.schema, 'gauge.comparison@1');
+    assert.equal(bundle.efficiency_comparison.schema, 'gauge.comparison@1');
+    assert.equal(bundle.baseline_cost.schema, 'gauge.cost@1');
+    assert.match(formatGaugeComparison(bundle), /Gauge Statistical Comparison/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

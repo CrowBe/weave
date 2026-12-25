@@ -26,6 +26,7 @@ export type OpenEndedAction =
   | { readonly tool: 'grep'; readonly pattern: string; readonly path?: string; readonly max_matches?: number }
   | { readonly tool: 'read_file'; readonly path: string; readonly start_line?: number; readonly end_line?: number }
   | { readonly tool: 'edit_file'; readonly path: string; readonly edits: readonly DeterministicEditSpec[] }
+  | { readonly tool: 'create_file'; readonly path: string; readonly content: string; readonly overwrite?: boolean }
   | { readonly tool: 'run_tests' }
   | { readonly tool: 'run_check'; readonly argv: readonly string[] }
   | { readonly tool: 'done'; readonly summary?: string; readonly verified_checks?: readonly string[] };
@@ -145,7 +146,7 @@ export const OPEN_ENDED_TOOL_SPECS: readonly ToolSpec[] = [
       properties: {
         path: { type: 'string', description: 'Relative path to the file' },
         start_line: { type: 'integer', description: '1-based start line (default 1)' },
-        end_line: { type: 'integer', description: '1-based inclusive end line (max span 320 lines)' },
+        end_line: { type: 'integer', description: '1-based inclusive end line (max span 400 lines)' },
       },
       required: ['path'],
     },
@@ -170,6 +171,19 @@ export const OPEN_ENDED_TOOL_SPECS: readonly ToolSpec[] = [
         },
       },
       required: ['path', 'edits'],
+    },
+  },
+  {
+    name: 'create_file',
+    description: 'Create a new file (or overwrite when overwrite=true) inside the isolated workspace sandbox.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative path for the file to create' },
+        content: { type: 'string', description: 'Exact UTF-8 file contents to write' },
+        overwrite: { type: 'boolean', description: 'Set true to overwrite an existing file (default false)' },
+      },
+      required: ['path', 'content'],
     },
   },
   {
@@ -235,6 +249,7 @@ export const OPEN_ENDED_ACTION_INSTRUCTIONS = [
   '  {"tool":"grep","pattern":"regex or text","path":"optional/subdir","max_matches":40}',
   '  {"tool":"read_file","path":"relative/file.ts","start_line":1,"end_line":220}',
   '  {"tool":"edit_file","path":"relative/file.ts","edits":[{"find":"exact substring","replace":"replacement"}]}',
+  '  {"tool":"create_file","path":"relative/new-file.txt","content":"exact contents","overwrite":false}',
   '  {"tool":"run_tests"}',
   '  {"tool":"run_check","argv":["python","-c","..."]}',
   '  {"tool":"done","summary":"short summary of changes and test result"}',
@@ -360,8 +375,8 @@ export function readWorkspaceFile(
   const lines = text.split('\n');
   const totalLines = lines.length;
   const start = Math.max(1, Math.min(totalLines, Math.floor(startLine || 1)));
-  const maxSpan = 320;
-  const requestedEnd = endLine !== undefined ? Math.floor(endLine) : start + 219;
+  const maxSpan = 400;
+  const requestedEnd = endLine !== undefined ? Math.floor(endLine) : start + 299;
   const end = Math.max(start, Math.min(totalLines, Math.min(requestedEnd, start + maxSpan - 1)));
   const numbered = lines
     .slice(start - 1, end)
@@ -490,6 +505,26 @@ function validateSingleAction(
     }
     return { ok: true, action: { tool: 'edit_file', path: obj['path'], edits } };
   }
+  if (tool === 'create_file') {
+    if (typeof obj['path'] !== 'string' || !obj['path'].trim()) {
+      return { ok: false, error: 'create_file requires a non-empty string `path`.' };
+    }
+    if (typeof obj['content'] !== 'string') {
+      return { ok: false, error: 'create_file requires a string `content`.' };
+    }
+    if (obj['overwrite'] !== undefined && typeof obj['overwrite'] !== 'boolean') {
+      return { ok: false, error: 'create_file `overwrite` must be a boolean when provided.' };
+    }
+    return {
+      ok: true,
+      action: {
+        tool: 'create_file',
+        path: obj['path'],
+        content: obj['content'],
+        ...(obj['overwrite'] === true ? { overwrite: true } : {}),
+      },
+    };
+  }
   if (tool === 'run_tests') {
     return { ok: true, action: { tool: 'run_tests' } };
   }
@@ -517,7 +552,7 @@ function validateSingleAction(
   }
   return {
     ok: false,
-    error: `Unknown tool "${String(tool)}". Allowed: list_files, grep, read_file, edit_file, run_tests, run_check, done.`,
+    error: `Unknown tool "${String(tool)}". Allowed: list_files, grep, read_file, edit_file, create_file, run_tests, run_check, done.`,
   };
 }
 
@@ -640,11 +675,52 @@ export async function executeOpenEndedAction(
       }
       writeFileSync(full, applied.content, 'utf8');
       const rel = normalizeRelPath(ctx.workspaceDir, full);
+      const updatedLines = applied.content.split('\n');
+      const snippets: string[] = [];
+      for (const edit of action.edits.slice(0, 3)) {
+        const needle = edit.replace.trim();
+        if (!needle) continue;
+        const pos = applied.content.indexOf(edit.replace);
+        if (pos === -1) continue;
+        const startIdx = Math.max(0, applied.content.slice(0, pos).split('\n').length - 2);
+        const spanLines = edit.replace.split('\n').length;
+        const endIdx = Math.min(updatedLines.length, startIdx + spanLines + 3);
+        const excerpt = updatedLines
+          .slice(startIdx, endIdx)
+          .map((line, i) => `${startIdx + i + 1}|${line}`)
+          .join('\n');
+        snippets.push(excerpt.length > 700 ? excerpt.slice(0, 700) + '...' : excerpt);
+      }
       return {
         ok: true,
         finished: false,
         editedFile: rel,
-        output: { edited: rel, edits_applied: action.edits.length, bytes: applied.content.length },
+        output: {
+          edited: rel,
+          edits_applied: action.edits.length,
+          bytes: applied.content.length,
+          ...(snippets.length > 0 ? { applied_snippets: snippets } : {}),
+        },
+      };
+    }
+    if (action.tool === 'create_file') {
+      const full = resolveSandboxedPath(ctx.workspaceDir, action.path);
+      if (existsSync(full) && action.overwrite !== true) {
+        return {
+          ok: false,
+          finished: false,
+          failureCode: 'already_exists',
+          output: { error: `File already exists: ${action.path}. Use edit_file or pass overwrite=true.` },
+        };
+      }
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, action.content, 'utf8');
+      const rel = normalizeRelPath(ctx.workspaceDir, full);
+      return {
+        ok: true,
+        finished: false,
+        editedFile: rel,
+        output: { created: rel, bytes: Buffer.byteLength(action.content, 'utf8') },
       };
     }
     if (action.tool === 'run_tests') {
@@ -798,6 +874,15 @@ export class NonProgressTracker {
             replace: edit.replace.length > 600 ? edit.replace.slice(0, 600) + '...' : edit.replace,
           });
         }
+        if (this.appliedEdits.length > 12) {
+          this.appliedEdits.splice(0, this.appliedEdits.length - 12);
+        }
+      } else if (action?.tool === 'create_file') {
+        this.appliedEdits.push({
+          file: exec.editedFile,
+          find: '',
+          replace: action.content.length > 600 ? action.content.slice(0, 600) + '...' : action.content,
+        });
         if (this.appliedEdits.length > 12) {
           this.appliedEdits.splice(0, this.appliedEdits.length - 12);
         }

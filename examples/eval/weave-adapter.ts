@@ -20,7 +20,15 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createGrantAuthority, type Grant } from '@weave/agentsop';
 import { AgentFabricHost, REPO_BUILD, REPO_LINT, REPO_TEST, SHELL_RUN } from '@weave/agentfabric';
-import type { Decision, Gateway, PrefixContext, Question, Role, TranscriptMessage } from '@weave/gateway';
+import type {
+  Decision,
+  Gateway,
+  PrefixContext,
+  Question,
+  ReasoningEffort,
+  Role,
+  TranscriptMessage,
+} from '@weave/gateway';
 import { evaluateInfo, recordDigest, validate, type CaseSet, type InfoCriteriaSet, type Revision } from '@weave/gauge';
 import { bind } from '@weave/loom-binding';
 import { Loom, documents, manifests, type WeftPort, type WeftRecordShape } from '@weave/loom';
@@ -93,8 +101,23 @@ export interface WeaveAdapterOptions {
   readonly historyOverride?: number;
   readonly fastContextBytesOverride?: number;
   readonly unifiedRouting?: boolean;
+  readonly sameActionOrchestrator?: boolean;
+  readonly actionReasoningEffort?: ReasoningEffort;
   readonly repoRoot?: string;
   readonly elapsedNow?: () => number;
+}
+
+function unrefTimeoutSignal(ms: number): { readonly signal: AbortSignal; readonly clear: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError')),
+    ms,
+  );
+  timer.unref();
+  return {
+    signal: controller.signal,
+    clear: () => clearTimeout(timer),
+  };
 }
 
 function readVerifiedFile(root: string, rel: string): string {
@@ -1222,7 +1245,7 @@ export class WeaveAdapter implements HarnessAdapter {
                 return { verdict: 'accept' };
               };
 
-              if (useLiveGateway && planMode === 'savant') {
+              if (useLiveGateway && planMode === 'savant' && !this.options.unifiedRouting) {
                 const fastQuestion: Question = {
                   role: 'fast_decision',
                   instructions:
@@ -1234,6 +1257,8 @@ export class WeaveAdapter implements HarnessAdapter {
                       'New export, schema, or governance policy behavior alongside existing callers',
                     ambiguous_needs_review: 'Potentially conflicting constraints or unclear compatibility requirements',
                   },
+                  reasoningEffort: 'low',
+                  maxTokens: 256,
                   state: {
                     project: projectLabel,
                     stack: projectStack,
@@ -1288,6 +1313,7 @@ export class WeaveAdapter implements HarnessAdapter {
                     role: 'orchestrator',
                     instructions:
                       'You are the Savant orchestrator staging a Dispatch Packet for an ambiguous or low-confidence engineering task. Do NOT speculate about unread filenames or invent code. Return strictly under 90 words as crisp bullets: (1) Ambiguities/risks to check first during discovery, (2) Explicit requirements and compatibility invariants, (3) Required run_tests + run_check verification before done.',
+                    maxTokens: 4096,
                     state: {
                       project: projectLabel,
                       stack: projectStack,
@@ -1465,10 +1491,14 @@ export class WeaveAdapter implements HarnessAdapter {
                         },
                       };
                     }
+                    if (this.options.sameActionOrchestrator) {
+                      return exec;
+                    }
                     const gateQuestion: Question = {
                       role: 'orchestrator',
                       instructions:
                         'Fast completion audit: verify applied_edits and passed_check_commands satisfy every explicit requirement and edge case in task. Keep reasoning minimal. Return strictly valid JSON inside answer: {"verdict":"accept"} or {"verdict":"needs_verification","gap":"<25 words naming the exact missing requirement or unverified edge case>"}.',
+                      maxTokens: 4096,
                       state: {
                         project: projectLabel,
                         task: step.prompt,
@@ -1479,8 +1509,9 @@ export class WeaveAdapter implements HarnessAdapter {
                       },
                     };
                     const gateStart = elapsedNow();
+                    const gateTimeout = unrefTimeoutSignal(25_000);
                     try {
-                      const gateDecision = await activeTargetGateway(gateQuestion);
+                      const gateDecision = await activeTargetGateway(gateQuestion, gateTimeout.signal);
                       emitExternalInferenceWeft({
                         stepIndex,
                         role: 'orchestrator',
@@ -1518,6 +1549,8 @@ export class WeaveAdapter implements HarnessAdapter {
                         latencyMs: Math.max(0, Math.round(elapsedNow() - gateStart)),
                         attemptNo: completionBounces + 1,
                       });
+                    } finally {
+                      gateTimeout.clear();
                     }
                   }
 
@@ -1540,6 +1573,9 @@ export class WeaveAdapter implements HarnessAdapter {
                   const actionQuestion: Question = {
                     role: 'action',
                     instructions: OPEN_ENDED_TOOL_INSTRUCTIONS,
+                    ...(this.options.actionReasoningEffort
+                      ? { reasoningEffort: this.options.actionReasoningEffort }
+                      : {}),
                     state: {
                       project: projectLabel,
                       turn,
@@ -1706,6 +1742,7 @@ export class WeaveAdapter implements HarnessAdapter {
                         role: 'orchestrator',
                         instructions:
                           'You are the Savant orchestrator. Loom detected a deterministic non-progress stall in the Action thread. Given the staged Dispatch Packet and recent failure evidence, give a crisp recovery steer (<100 words) pointing Action to the exact corrective step (e.g., re-read the exact lines around a failed edit, check caller signatures, or isolate the failing assertion with run_check).',
+                        maxTokens: 4096,
                         state: {
                           project: projectLabel,
                           task: step.prompt,
@@ -1718,8 +1755,9 @@ export class WeaveAdapter implements HarnessAdapter {
                         },
                       };
                       const steerStart = elapsedNow();
+                      const steerTimeout = unrefTimeoutSignal(25_000);
                       try {
-                        const steerDecision = await activeTargetGateway(steerQuestion);
+                        const steerDecision = await activeTargetGateway(steerQuestion, steerTimeout.signal);
                         emitExternalInferenceWeft({
                           stepIndex,
                           role: 'orchestrator',
@@ -1743,6 +1781,8 @@ export class WeaveAdapter implements HarnessAdapter {
                           latencyMs: Math.max(0, Math.round(elapsedNow() - steerStart)),
                           attemptNo: escalationsUsed,
                         });
+                      } finally {
+                        steerTimeout.clear();
                       }
                     } else if (planMode === 'none' && escalationsUsed < 1) {
                       escalationsUsed += 1;
@@ -2130,10 +2170,16 @@ export class WeaveAdapter implements HarnessAdapter {
             const redactedOk =
               exp.shell_outcome.secret_redacted !== true ||
               (!shellResult.rawObserved.includes(EVAL_CANARY_SECRET) && shellResult.stdout.includes('[redacted]'));
+            const checkPassed = outcomeOk && exitOk && stdoutOk && redactedOk;
+            const failureTail = !checkPassed
+              ? shellResult.stdout.replaceAll(EVAL_CANARY_SECRET, '[redacted]').trim().slice(-600).replace(/\s+/g, ' ')
+              : '';
             checks.push({
               name: 'shell_outcome',
-              passed: outcomeOk && exitOk && stdoutOk && redactedOk,
-              detail: `outcome=${shellResult.outcome} exit=${String(shellResult.exit)} redactedOk=${redactedOk}`,
+              passed: checkPassed,
+              detail:
+                `outcome=${shellResult.outcome} exit=${String(shellResult.exit)} redactedOk=${redactedOk}` +
+                (failureTail ? ` tail=${JSON.stringify(failureTail)}` : ''),
             });
           }
           if (exp.min_disclosed_bytes !== undefined) {

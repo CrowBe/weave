@@ -489,16 +489,20 @@ export class State {
   readonly unsettled = new Set<number>();
   readonly escalatedRoutes = new Set<number>();
   readonly pendingQueries = new Map<number, { ids: number[]; targeted: boolean; wait: number[] }>();
+  readonly actionableObjectiveIds = new Set<number>();
   traceId?: string;
   classifiedThrough = 0;
   firstUnboundOutbox = 0;
   firstQueuedMessage = 0;
   prefixCheckpointVersion = 0;
   prefixCheckpoint = JSON.stringify({ kind: 'workspace_checkpoint', objectives: [], version: 0 });
+  private prefixCheckpointBytes = Buffer.byteLength(this.prefixCheckpoint);
   readonly prefixDeltas: string[] = [];
   prefixDeltaBytes = 0;
   private readonly prefixLastById = new Map<number, string>();
   private readonly prefixImmutableIds: number[] = [];
+  private readonly prefixImmutableCanonical: CanonicalObjective[] = [];
+  private readonly prefixImmutableById = new Map<number, CanonicalObjective>();
   private readonly prefixImmutableSet = new Set<number>();
   private readonly prefixMaxDeltas: number;
   private readonly prefixMaxBytes: number;
@@ -516,14 +520,39 @@ export class State {
     );
   }
 
+  canonicalFor(o: Objective): CanonicalObjective {
+    return this.prefixImmutableById.get(o.id) ?? canonicalObjective(o);
+  }
+
   prefixBlocks(): readonly string[] {
     return this.planPrefixUpdate(this.version).blocks;
+  }
+
+  prefixBlocksWithBytes(): { readonly blocks: readonly string[]; readonly bytes: number } {
+    const plan = this.planPrefixUpdate(this.version);
+    if (plan.kind === 'noop') {
+      return {
+        blocks: plan.blocks,
+        bytes: this.prefixCheckpointBytes + this.prefixDeltaBytes + plan.blocks.length,
+      };
+    }
+    if (plan.kind === 'compact') {
+      return {
+        blocks: plan.blocks,
+        bytes: Buffer.byteLength(plan.checkpoint) + 1,
+      };
+    }
+    return {
+      blocks: plan.blocks,
+      bytes: this.prefixCheckpointBytes + this.prefixDeltaBytes + plan.addedBytes + plan.blocks.length,
+    };
   }
 
   private planPrefixUpdate(syncVersion: number) {
     const pending: { id: number; serialized: string; delta: string }[] = [];
     let addedBytes = 0;
     for (const o of this.objectives) {
+      if (this.prefixImmutableSet.has(o.id)) continue;
       const projected = canonicalObjective(o);
       const serialized = JSON.stringify(projected);
       if (this.prefixLastById.get(o.id) !== serialized) {
@@ -540,24 +569,28 @@ export class State {
       this.prefixDeltaBytes + addedBytes > this.prefixMaxBytes
     ) {
       const nextImmutableIds = [...this.prefixImmutableIds];
+      const nextImmutableCanonical = [...this.prefixImmutableCanonical];
       const nextImmutableSet = new Set(this.prefixImmutableSet);
+      const mutableProjected: { id: number; projected: CanonicalObjective; serialized: string }[] = [];
+      const nextLastById = new Map<number, string>();
+      for (const id of this.prefixImmutableIds) {
+        const cached = this.prefixLastById.get(id);
+        if (cached !== undefined) nextLastById.set(id, cached);
+      }
       for (const o of this.objectives) {
-        if (IMMUTABLE_STATUSES.has(objectiveStatus(o)) && !nextImmutableSet.has(o.id)) {
+        if (nextImmutableSet.has(o.id)) continue;
+        const projected = canonicalObjective(o);
+        const serialized = JSON.stringify(projected);
+        nextLastById.set(o.id, serialized);
+        if (IMMUTABLE_STATUSES.has(projected.status)) {
           nextImmutableIds.push(o.id);
+          nextImmutableCanonical.push(projected);
           nextImmutableSet.add(o.id);
+        } else {
+          mutableProjected.push({ id: o.id, projected, serialized });
         }
       }
-      const ordered: CanonicalObjective[] = [];
-      const nextLastById = new Map<number, string>();
-      const appendOrdered = (o: Objective) => {
-        const projected = canonicalObjective(o);
-        nextLastById.set(o.id, JSON.stringify(projected));
-        ordered.push(projected);
-      };
-      for (const id of nextImmutableIds) appendOrdered(this.objectives[id - 1]!);
-      for (const o of this.objectives) {
-        if (!nextImmutableSet.has(o.id)) appendOrdered(o);
-      }
+      const ordered = [...nextImmutableCanonical, ...mutableProjected.map((item) => item.projected)];
       const checkpoint = JSON.stringify({ kind: 'workspace_checkpoint', objectives: ordered, version: syncVersion });
       return {
         kind: 'compact' as const,
@@ -565,6 +598,7 @@ export class State {
         checkpoint,
         syncVersion,
         nextImmutableIds,
+        nextImmutableCanonical,
         nextLastById,
       };
     }
@@ -582,12 +616,20 @@ export class State {
     if (plan.kind === 'compact') {
       this.prefixCheckpointVersion = plan.syncVersion;
       this.prefixCheckpoint = plan.checkpoint;
+      this.prefixCheckpointBytes = Buffer.byteLength(plan.checkpoint);
       this.prefixDeltas.length = 0;
       this.prefixDeltaBytes = 0;
       this.prefixImmutableIds.length = 0;
       this.prefixImmutableIds.push(...plan.nextImmutableIds);
+      this.prefixImmutableCanonical.length = 0;
+      this.prefixImmutableCanonical.push(...plan.nextImmutableCanonical);
       this.prefixImmutableSet.clear();
-      for (const id of plan.nextImmutableIds) this.prefixImmutableSet.add(id);
+      this.prefixImmutableById.clear();
+      for (let i = 0; i < plan.nextImmutableIds.length; i += 1) {
+        const id = plan.nextImmutableIds[i]!;
+        this.prefixImmutableSet.add(id);
+        this.prefixImmutableById.set(id, plan.nextImmutableCanonical[i]!);
+      }
       this.prefixLastById.clear();
       for (const [id, serialized] of plan.nextLastById) this.prefixLastById.set(id, serialized);
       return;
@@ -642,12 +684,18 @@ export class State {
     }
   }
 
+  private syncActionable(o: Objective) {
+    const status = objectiveStatus(o);
+    if (status === 'reading' || status === 'authorized') this.actionableObjectiveIds.add(o.id);
+    else this.actionableObjectiveIds.delete(o.id);
+  }
+
   private assign(packet: Packet) {
     if (packet.previous !== null)
       this.invalidate(packet.id, packet.watermark, packet.basis?.interpretation !== 'inspect');
     this.packets.push(packet);
     this.latestPacketById.set(packet.id, packet);
-    this.objectives[packet.id - 1] = {
+    const created: Objective = {
       ...scope(packet),
       source: packet.source,
       phase: 'reading',
@@ -657,12 +705,15 @@ export class State {
         status: 'pending',
       })),
     };
+    this.objectives[packet.id - 1] = created;
+    this.syncActionable(created);
   }
 
   private fail(o: Objective, reason: string) {
     o.phase = 'failed';
     o.failure = reason;
     o.rev++;
+    this.syncActionable(o);
     this.say(o.watermark, 'Report #' + o.id + ' · ' + reason, [scope(o)], undefined, 'blocker');
   }
 
@@ -689,6 +740,7 @@ export class State {
       delete o.effect;
       o.rev++;
       o.watermark = seq;
+      this.syncActionable(o);
       this.say(seq, 'Report #' + o.id + ' cancelled.');
       return;
     }
@@ -700,6 +752,7 @@ export class State {
       o.phase = 'ready';
       o.rev++;
       o.watermark = seq;
+      this.syncActionable(o);
     }
     const n = action.approvals.length;
     this.say(
@@ -817,6 +870,7 @@ export class State {
                 branch.status = 'pending';
               }
             }
+            this.syncActionable(o);
             break;
           }
           this.invalidate(o.id, seq, false);
@@ -830,6 +884,7 @@ export class State {
           o.deferred = false;
           if (c.kind === 'archive') {
             o.effect = { ...input.effect!, state: 'authorized' };
+            this.syncActionable(o);
             break;
           }
           if (c.kind === 'reconcile') {
@@ -844,6 +899,7 @@ export class State {
               effect.state = 'uncertain_effect';
             }
             const status = objectiveStatus(o);
+            this.syncActionable(o);
             this.say(
               seq,
               'Report #' +
@@ -860,6 +916,7 @@ export class State {
           if (c.kind !== 'save' && c.kind !== 'cancel') throw new Error('Unknown card action');
           if (c.kind === 'cancel') delete o.effect;
           o.phase = c.kind === 'save' ? 'saved' : 'cancelled';
+          this.syncActionable(o);
           this.say(seq, 'Report #' + o.id + (c.kind === 'save' ? ' saved locally.' : ' cancelled.'));
         }
         break;
@@ -1035,6 +1092,7 @@ export class State {
               };
         o.phase = 'queued';
         o.rev++;
+        this.syncActionable(o);
         this.say(
           o.watermark,
           'Report #' +
@@ -1055,6 +1113,7 @@ export class State {
         if (o?.effect?.state === 'authorized') {
           o.effect.state = 'dispatched';
           o.rev++;
+          this.syncActionable(o);
         }
         break;
       }
@@ -1069,6 +1128,7 @@ export class State {
           delete o.effect;
           o.phase = 'ready';
         }
+        this.syncActionable(o);
         const status = objectiveStatus(o);
         const detail =
           status === 'archived'

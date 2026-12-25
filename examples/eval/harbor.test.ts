@@ -350,3 +350,38 @@ test('compileHarborToInteractionScript runs end-to-end through WeaveAdapter in m
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('compileHarborToInteractionScript grader.py verifier injects verifier_env and grades answer.txt', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'weave-harbor-grader-'));
+  try {
+    const taskDir = join(root, 'tasks', 'q1');
+    mkdirSync(join(taskDir, 'environment'), { recursive: true });
+    mkdirSync(join(taskDir, 'tests'), { recursive: true });
+    writeFileSync(
+      join(taskDir, 'task.toml'),
+      [
+        'schema_version = "1.2"',
+        '[task]',
+        'name = "demo/q1"',
+        '[verifier.env]',
+        'EXPECTED_ANSWER = "42"',
+        'REWARD_MODE = "numeric"',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(join(taskDir, 'instruction.md'), 'Write 42 to answer.txt.\n', 'utf8');
+    writeFileSync(join(taskDir, 'environment', 'answer.txt'), '42\n', 'utf8');
+    writeFileSync(
+      join(taskDir, 'tests', 'grader.py'),
+      'import json, os, sys\nans = sys.stdin.read().strip()\nok = 1.0 if ans == os.environ.get("EXPECTED_ANSWER") else 0.0\nprint(json.dumps({"correctness": ok}))\n',
+      'utf8',
+    );
+    const suite = loadLocalHarborSuite(root, { license: 'mit' });
+    const compiled = compileHarborToInteractionScript(suite, { mode: 'standalone' });
+    const adapter = new WeaveAdapter({ mode: 'fixture' });
+    const { report } = await adapter.run(compiled.script);
+    assert.equal(report.passed, true, JSON.stringify(report.steps, null, 2));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

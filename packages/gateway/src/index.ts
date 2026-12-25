@@ -32,11 +32,15 @@ export interface PrefixContext {
   readonly request?: unknown;
 }
 
+export type ReasoningEffort = 'low' | 'medium' | 'high' | 'max';
+
 export interface Question {
   role: Role;
   instructions: string;
   options?: Record<string, string>;
   includeAnswer?: boolean;
+  reasoningEffort?: ReasoningEffort;
+  maxTokens?: number;
   state: unknown;
   prefix?: PrefixContext;
   tools?: readonly ToolSpec[];
@@ -74,7 +78,8 @@ export interface ChatCompletionsConfig {
   post: Post;
   deadline: (question: Question) => AbortSignal;
   headers?: Readonly<Record<string, string>>;
-  reasoningEffort?: 'low' | 'medium' | 'high' | 'max';
+  reasoningEffort?: ReasoningEffort;
+  maxTokens?: number;
   allowJsonObjectFallback?: boolean;
   cachePrompt?: boolean;
   promptCacheKey?: string;
@@ -88,6 +93,12 @@ const DEFAULT_MAX_RESPONSE_BYTES = 262_144;
 function resolveMaxResponseBytes(value: number | undefined): number {
   if (value === undefined) return DEFAULT_MAX_RESPONSE_BYTES;
   if (!Number.isSafeInteger(value) || value <= 0) throw new Error('Invalid maxResponseBytes');
+  return value;
+}
+
+function resolveOptionalMaxTokens(value: number | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  if (!Number.isSafeInteger(value) || value <= 0) throw new Error('Invalid maxTokens');
   return value;
 }
 
@@ -260,7 +271,11 @@ function parseToolChatCompletion(result: Record<string, unknown>, model: string,
   const first = record(Array.isArray(result.choices) && result.choices[0], label);
   const finishReason = first.finish_reason;
   if (finishReason !== 'stop' && finishReason !== 'tool_calls') {
-    throw new Error('Incomplete decision');
+    throw new Error(
+      typeof finishReason === 'string' && finishReason
+        ? `Incomplete decision (finish_reason=${finishReason})`
+        : 'Incomplete decision',
+    );
   }
   const message = record(first.message, label);
   const toolCalls =
@@ -410,7 +425,12 @@ function parseChatCompletion(
   const reasoningTokens = optionalCount(usage.reasoning_tokens) ?? optionalCount(completionDetails?.reasoning_tokens);
   const first = record(Array.isArray(result.choices) && result.choices[0], label);
   const content = record(first.message, label).content;
-  if (first.finish_reason !== 'stop' || typeof content !== 'string') throw new Error('Incomplete decision');
+  if (first.finish_reason !== 'stop' || typeof content !== 'string') {
+    const reason = typeof first.finish_reason === 'string' && first.finish_reason ? first.finish_reason : '';
+    throw new Error(
+      reason && reason !== 'stop' ? `Incomplete decision (finish_reason=${reason})` : 'Incomplete decision',
+    );
+  }
   const proposal = parse(content, label);
   const keys = Object.keys(proposal);
   const usageExtras = {
@@ -471,6 +491,7 @@ export function subq(
     const fast = role === 'fast_decision';
     if (fast && !options) throw new Error('Fast decision requires options');
     const model = fast ? 'subq-snap-1.3' : 'subq-savant-1.5';
+    const maxTokens = resolveOptionalMaxTokens(question.maxTokens);
     const body = JSON.stringify(
       fast
         ? {
@@ -480,7 +501,8 @@ export function subq(
           }
         : {
             model,
-            reasoning_effort: 'low',
+            reasoning_effort: question.reasoningEffort ?? 'low',
+            ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
             messages: buildChatMessages(question),
             response_format: chatResponseFormat(options, false, question.includeAnswer === true),
           },
@@ -530,10 +552,13 @@ export function subq(
 export function chatCompletions(config: ChatCompletionsConfig): Gateway {
   if (!config.url.trim()) throw new Error('Missing ChatCompletions URL');
   const maxResponseBytes = resolveMaxResponseBytes(config.maxResponseBytes);
+  const configMaxTokens = resolveOptionalMaxTokens(config.maxTokens);
   return async (question, signal) => {
     const { role, instructions, options, state, prefix, tools, messages } = question;
     const model = typeof config.model === 'string' ? config.model : config.model[role];
     if (!model || !model.trim()) throw new Error('Role disabled');
+    const reasoningEffort = question.reasoningEffort ?? config.reasoningEffort;
+    const maxTokens = resolveOptionalMaxTokens(question.maxTokens) ?? configMaxTokens;
     const useNativeTools = Array.isArray(tools) && tools.length > 0 && !options;
     const promptCacheKey = config.promptCacheKey?.trim();
     const cacheHints = {
@@ -545,7 +570,8 @@ export function chatCompletions(config: ChatCompletionsConfig): Gateway {
         useNativeTools
           ? {
               model,
-              ...(config.reasoningEffort ? { reasoning_effort: config.reasoningEffort } : {}),
+              ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+              ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
               ...cacheHints,
               messages: wireTranscriptMessages(instructions, messages, state, prefix),
               tools: wireTools(tools),
@@ -553,7 +579,8 @@ export function chatCompletions(config: ChatCompletionsConfig): Gateway {
             }
           : {
               model,
-              ...(config.reasoningEffort ? { reasoning_effort: config.reasoningEffort } : {}),
+              ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+              ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
               ...cacheHints,
               messages: buildChatMessages(question),
               response_format: chatResponseFormat(options, jsonObjectFallback, question.includeAnswer === true),
