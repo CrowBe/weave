@@ -1334,6 +1334,7 @@ export async function runLiveTau2Suite(
     const host = new AgentFabricHost({ authority, contracts: [], weft: weftPort });
     const dbRef = host.registerDestination(`tau2://${suite.domain}/${task.id}/db`);
     const contractsByName = new Map<string, CapabilityContract>();
+    const lastFailureDetail = new Map<string, string>();
     for (const actionName of new Set([...allToolNames, ...task.actions.map((a) => a.name)])) {
       const contract = makeTau2Contract(suite.domain, actionName);
       contractsByName.set(actionName, contract);
@@ -1345,10 +1346,11 @@ export async function runLiveTau2Suite(
             const result = executeTau2ActionOnDb(suite.domain, actualDb, actionName, rec.arguments ?? {});
             return { outcome: 'succeeded', output: { result } };
           } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            lastFailureDetail.set(actionName, detail);
             return {
               outcome: 'failed',
               failure: 'not_found',
-              detail: err instanceof Error ? err.message : String(err),
             };
           }
         },
@@ -1468,7 +1470,7 @@ export async function runLiveTau2Suite(
           userSimHistory.push({ speaker: 'user', text: simReply });
           messages.push({
             role: 'user',
-            content: `${simReply}\n[Runtime note: to execute any write action behind AgentFabric, call request_user_confirmation first, then the write tool, and call finish when completely done.]`,
+            content: simReply,
           });
           continue;
         }
@@ -1709,19 +1711,21 @@ export async function runLiveTau2Suite(
             content: JSON.stringify(settled.output),
           });
         } else {
+          const detail = lastFailureDetail.get(tc.name);
+          lastFailureDetail.delete(tc.name);
           calls.push({
             name: tc.name,
             operation: contract.id,
             is_write: isWrite,
             authorized,
             outcome: 'failed',
-            failure_code: settled.outcome,
+            failure_code: detail ?? settled.outcome,
           });
           messages.push({
             role: 'tool',
             toolCallId: tc.id,
             name: tc.name,
-            content: JSON.stringify({ error: settled.outcome }),
+            content: JSON.stringify({ error: detail ?? settled.outcome }),
           });
         }
       }

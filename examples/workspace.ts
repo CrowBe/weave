@@ -4,11 +4,11 @@ import { createServer } from 'node:http';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import type { Gateway, TranscriptMessage } from '@weave/gateway';
+import type { Gateway } from '@weave/gateway';
 import { liveGateway, workspace, fixture } from './inspection.ts';
 import { createOnlineWorkspaceGateway, type OnlineModelMap } from './live-workspace-gateway.ts';
 import { DEFAULT_META_ACTION_MODEL, SUBQ_ORCHESTRATOR_MODEL } from './eval/meta-gateway.ts';
-import { ImplementationManager, type ImplementationRunView } from './workspace-implement.ts';
+import { ImplementationManager } from './workspace-implement.ts';
 
 const assets = new Map([
   ['/', ['index.html', 'text/html']],
@@ -28,24 +28,6 @@ export interface OnlineWorkspaceConfig {
   readonly repoRoot?: string;
 }
 
-interface ExtraChatMessage {
-  readonly id: number;
-  readonly from: 'user' | 'loom';
-  readonly text: string;
-  readonly seq: number;
-  readonly reports: number[];
-  readonly role?: string;
-  readonly model?: string;
-  readonly order: number;
-}
-
-const workspaceRoutes = {
-  chat: 'General conversation, greeting, explanation of Weave or the workspace interface, or open chat',
-  inspect:
-    'Inspect Vision, Architecture, Glossary, or Repository docs/manifests, redirect report #N, ask Status, or ask read-only questions about finished reports (line counts, dependencies, changes)',
-  implement: 'Write, edit, add, fix, refactor, or test code or files in the Weave codebase (implementation work)',
-};
-
 export function liveCallLimit(value: string | undefined) {
   if (value === undefined) return 32;
   if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))
@@ -63,10 +45,19 @@ export function serve(
   const traceId = randomUUID();
   let activeGateway: Gateway = fixture;
   let activeModels: OnlineModelMap | undefined;
+  let implManager: ImplementationManager | undefined;
   const { loom, port } = workspace(path, (question, signal) => activeGateway(question, signal), undefined, {
     traceId,
     ...(maxCalls === undefined ? {} : { maxCalls }),
-    ...(online ? { unifiedRouting: true } : {}),
+    ...(online
+      ? {
+          unifiedRouting: true,
+          onImplement(text: string) {
+            const run = implManager!.start(text);
+            return `Started sandbox Implementation #${run.id} using ${run.actionModel}. Track live progress and diffs in the Attention Deck.`;
+          },
+        }
+      : {}),
   });
   const sessionId = port.decisions().trace_id ?? traceId;
   if (online) {
@@ -86,42 +77,17 @@ export function serve(
       activeGateway = wired.gateway;
       activeModels = wired.models;
     }
+    const repoRoot = online.repoRoot ?? fileURLToPath(new URL('../', import.meta.url));
+    implManager = new ImplementationManager({
+      repoRoot,
+      gateway: activeGateway,
+      actionModel: activeModels.action,
+    });
   } else if (key) {
     activeGateway = liveGateway(key, sessionId);
   }
 
   let failed = false;
-  let onlineOrder = 1;
-  let onlineMessageId = 100_000;
-  let onlinePending = 0;
-  const handledKeys = new Set<string>();
-  const extraChat: ExtraChatMessage[] = [];
-  const loomMessageOrder = new Map<number, number>();
-  const repoRoot = online?.repoRoot ?? fileURLToPath(new URL('../', import.meta.url));
-  const implManager = activeModels
-    ? new ImplementationManager({
-        repoRoot,
-        gateway: activeGateway,
-        planModel: activeModels.orchestrator,
-        actionModel: activeModels.action,
-        onComplete(run: ImplementationRunView) {
-          const text =
-            run.status === 'ready'
-              ? `Implementation #${run.id} ready in sandbox (${run.editedFiles.length} file${run.editedFiles.length === 1 ? '' : 's'} edited, ${run.checks.length} check${run.checks.length === 1 ? '' : 's'} run).\n${run.summary ?? ''}`.trim()
-              : `Implementation #${run.id} ${run.status}: ${run.error ?? run.summary ?? 'Stopped.'}`;
-          extraChat.push({
-            id: ++onlineMessageId,
-            from: 'loom',
-            text,
-            seq: 0,
-            reports: [],
-            role: 'action',
-            model: run.actionModel,
-            order: ++onlineOrder,
-          });
-        },
-      })
-    : undefined;
 
   function wake() {
     void loom.run().catch(() => {
@@ -132,198 +98,18 @@ export function serve(
 
   function buildStatePayload() {
     const base = port.read();
-    for (const msg of base.chat) {
-      if (!loomMessageOrder.has(msg.id)) {
-        loomMessageOrder.set(msg.id, ++onlineOrder);
-      }
-    }
-    const mergedChat = [
-      ...base.chat.map((msg) => ({
-        ...msg,
-        ...(activeModels && msg.from === 'loom' ? { role: 'orchestrator', model: activeModels.orchestrator } : {}),
-        _order: loomMessageOrder.get(msg.id) ?? 0,
-      })),
-      ...extraChat.map((msg) => ({
-        id: msg.id,
-        from: msg.from,
-        text: msg.text,
-        seq: msg.seq,
-        reports: msg.reports,
-        ...(msg.role ? { role: msg.role } : {}),
-        ...(msg.model ? { model: msg.model } : {}),
-        _order: msg.order,
-      })),
-    ]
-      .sort((a, b) => a._order - b._order)
-      .map(({ _order: _unused, ...rest }) => rest);
-
     return {
       ...base,
-      chat: mergedChat,
-      pending: base.pending + onlinePending,
+      chat: activeModels
+        ? base.chat.map((msg) =>
+            msg.from === 'loom' ? { ...msg, role: 'orchestrator', model: activeModels!.orchestrator } : msg,
+          )
+        : base.chat,
       failed,
       live: !!key || !!online,
       ...(activeModels ? { models: activeModels } : {}),
       ...(implManager ? { implementations: implManager.list() } : {}),
     };
-  }
-
-  async function routeOnlineChat(keyId: string, text: string) {
-    onlinePending++;
-    try {
-      const current = port.read();
-      const recentChat = extraChat.slice(-6).map((m) => ({ from: m.from, text: m.text }));
-      const summaryState = {
-        text,
-        existingReports: current.cards.map((c) => ({ id: c.id, source: c.source, status: c.status })),
-        activeImplementations: implManager?.list().map((r) => ({ id: r.id, status: r.status, prompt: r.prompt })) ?? [],
-        recentChat,
-      };
-      let lane: 'chat' | 'inspect' | 'implement' = 'chat';
-      let routedBy = activeModels?.orchestrator ?? 'orchestrator';
-      let directReply: string | undefined;
-      let directRole: 'orchestrator' | 'interaction' = 'orchestrator';
-      const unifiedControlPlane =
-        activeModels !== undefined &&
-        activeModels.interaction === activeModels.orchestrator &&
-        activeModels.fast_decision === activeModels.orchestrator;
-      const routeInstructions = unifiedControlPlane
-        ? [
-            'Classify this user workspace message into chat, inspect, or implement.',
-            'Choose inspect only for Vision/Architecture/Glossary/Repository inspection, #N report redirects, Status, or questions about existing reports.',
-            'Choose implement for code writing, editing, fixing, refactoring, or running tests/checks.',
-            'Otherwise choose chat and provide a concise, friendly 2-4 sentence reply in answer (never invent completed actions or file edits); for inspect or implement set answer to an empty string.',
-            `Active models: Control Plane=${activeModels?.orchestrator}, Action=${activeModels?.action}.`,
-            'Workspace layout: Left pane is Conversation; right pane is the Attention Deck showing revisioned Document Inspection cards and sandboxed Implementation cards.',
-          ].join(' ')
-        : 'Classify this user workspace message into chat, inspect, or implement. Choose inspect only for Vision/Architecture/Glossary/Repository inspection, #N report redirects, Status, or questions about existing reports. Choose implement for code writing, editing, fixing, refactoring, or running tests/checks. Otherwise choose chat.';
-      try {
-        const decision = await activeGateway({
-          role: unifiedControlPlane ? 'orchestrator' : 'fast_decision',
-          options: workspaceRoutes,
-          ...(unifiedControlPlane ? { includeAnswer: true } : {}),
-          instructions: routeInstructions,
-          state: summaryState,
-        });
-        if (decision.choice === 'inspect' || decision.choice === 'implement' || decision.choice === 'chat') {
-          lane = decision.choice;
-          routedBy = decision.model;
-          if (decision.choice === 'chat' && decision.answer?.trim()) {
-            directReply = decision.answer.trim();
-            directRole = 'orchestrator';
-          }
-        }
-      } catch {
-        try {
-          const fallback = await activeGateway({
-            role: 'orchestrator',
-            options: workspaceRoutes,
-            ...(unifiedControlPlane ? { includeAnswer: true } : {}),
-            instructions: routeInstructions,
-            state: summaryState,
-          });
-          if (fallback.choice === 'inspect' || fallback.choice === 'implement' || fallback.choice === 'chat') {
-            lane = fallback.choice;
-            routedBy = fallback.model;
-            if (fallback.choice === 'chat' && fallback.answer?.trim()) {
-              directReply = fallback.answer.trim();
-              directRole = 'orchestrator';
-            }
-          }
-        } catch {
-          if (/\b(inspect|vision|architecture|glossary|repository|status)\b|#\d+/i.test(text)) lane = 'inspect';
-          else if (/\b(implement|code|edit|fix|refactor|create|write|build|helper|function|test)\b/i.test(text))
-            lane = 'implement';
-          else lane = 'chat';
-        }
-      }
-
-      if (lane === 'inspect') {
-        port.write({ kind: 'chat', key: keyId, text });
-        wake();
-        return;
-      }
-
-      const seq = extraChat.length + 1;
-      extraChat.push({
-        id: ++onlineMessageId,
-        from: 'user',
-        text,
-        seq,
-        reports: [],
-        order: ++onlineOrder,
-      });
-
-      if (lane === 'implement' && implManager) {
-        const run = implManager.start(text);
-        extraChat.push({
-          id: ++onlineMessageId,
-          from: 'loom',
-          text: `Started sandbox Implementation #${run.id} (routed by ${routedBy}). Planning with ${run.planModel}, then implementing with ${run.actionModel}. Track live progress and diffs in the Attention Deck.`,
-          seq,
-          reports: [],
-          role: unifiedControlPlane ? 'orchestrator' : 'fast_decision',
-          model: routedBy,
-          order: ++onlineOrder,
-        });
-        return;
-      }
-
-      if (directReply) {
-        extraChat.push({
-          id: ++onlineMessageId,
-          from: 'loom',
-          text: directReply,
-          seq,
-          reports: [],
-          role: directRole,
-          model: routedBy,
-          order: ++onlineOrder,
-        });
-        return;
-      }
-
-      const recentHistory: TranscriptMessage[] = extraChat
-        .slice(-8)
-        .map((m) => ({ role: m.from === 'user' ? 'user' : 'assistant', content: m.text }));
-      try {
-        const reply = await activeGateway({
-          role: 'interaction',
-          instructions: [
-            'You are Weave Interaction, the concise, friendly conversational front-end for the Weave workspace.',
-            'Explain clearly and briefly (2-4 sentences). Never invent completed actions or file edits.',
-            `Active models: Control Plane=${activeModels?.orchestrator}, Action=${activeModels?.action}.`,
-            'Workspace layout: Left pane is Conversation; right pane is the Attention Deck showing revisioned Document Inspection cards (Vision, Architecture, Glossary, Repository) and sandboxed Implementation cards (diffs, checks, cancel).',
-            `Current inspection cards: ${current.cards.length}. Current implementation cards: ${implManager?.list().length ?? 0}.`,
-          ].join(' '),
-          state: summaryState,
-          messages: recentHistory,
-        });
-        extraChat.push({
-          id: ++onlineMessageId,
-          from: 'loom',
-          text: reply.answer?.trim() || 'Ready when you are.',
-          seq,
-          reports: [],
-          role: 'interaction',
-          model: reply.model,
-          order: ++onlineOrder,
-        });
-      } catch (error) {
-        extraChat.push({
-          id: ++onlineMessageId,
-          from: 'loom',
-          text: `Chat model (${activeModels?.interaction ?? 'interaction'}) unavailable: ${error instanceof Error ? error.message : String(error)}`,
-          seq,
-          reports: [],
-          role: 'interaction',
-          model: activeModels?.interaction ?? 'interaction',
-          order: ++onlineOrder,
-        });
-      }
-    } finally {
-      onlinePending = Math.max(0, onlinePending - 1);
-    }
   }
 
   const server = createServer(async (req, res) => {
@@ -410,22 +196,6 @@ export function serve(
           const accepted = implManager.dismiss(command.id);
           return send(accepted ? 202 : 409, { accepted, reason: accepted ? undefined : 'Not found' });
         }
-      }
-      if (
-        online &&
-        command &&
-        typeof command === 'object' &&
-        command.kind === 'chat' &&
-        typeof command.key === 'string' &&
-        typeof command.text === 'string'
-      ) {
-        const trimmed = command.text.trim();
-        if (!command.key.trim() || !trimmed || trimmed.length > 4000) return send(400, {});
-        if (handledKeys.has(command.key)) return send(202, { accepted: true, duplicate: true });
-        handledKeys.add(command.key);
-        send(202, { accepted: true });
-        void routeOnlineChat(command.key, trimmed);
-        return;
       }
       const receipt = port.write(command as Parameters<typeof port.write>[0]);
       send(receipt.accepted ? 202 : 409, receipt);

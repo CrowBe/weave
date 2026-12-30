@@ -720,3 +720,63 @@ test('runLiveTau2Suite continues interactive user-sim conversation when agent ca
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('runLiveTau2Suite surfaces domain error details on failed tool calls instead of generic failed', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'weave-tau2-err-detail-'));
+  try {
+    const retailDir = join(root, 'retail');
+    writeRetailDomainFixture(retailDir);
+    const suite = loadLocalTau2Domain(retailDir, 'retail');
+
+    let agentTurn = 0;
+    let observedToolError = '';
+    const telemetry: import('./schema.ts').CallTelemetry[] = [];
+    const agentGateway: import('@weave/gateway').Gateway = async (question) => {
+      agentTurn += 1;
+      telemetry.push({
+        call_index: telemetry.length,
+        role: question.role,
+        model: 'subq-savant-1.5',
+        latency_ms: 10,
+        disclosed_bytes: 400,
+        input_tokens: 80,
+        output_tokens: 15,
+        cached_tokens: 0,
+        reasoning_tokens: 0,
+        ok: true,
+      });
+      if (agentTurn === 1) {
+        return {
+          model: 'subq-savant-1.5',
+          inputTokens: 80,
+          outputTokens: 15,
+          toolCalls: [
+            {
+              id: 'e1',
+              name: 'get_order_details',
+              arguments: JSON.stringify({ order_id: 'W2378156' }),
+            },
+          ],
+        };
+      }
+      const lastTool = question.messages?.filter((m) => m.role === 'tool').at(-1);
+      observedToolError = lastTool && 'content' in lastTool ? lastTool.content : '';
+      return {
+        model: 'subq-savant-1.5',
+        inputTokens: 90,
+        outputTokens: 15,
+        toolCalls: [{ id: 'e2', name: 'finish', arguments: JSON.stringify({ response: 'Checked.' }) }],
+      };
+    };
+
+    const { report } = await runLiveTau2Suite(suite, {
+      harnessLabel: 'weave-fabric (err-detail)',
+      gateway: agentGateway,
+      telemetry,
+    });
+    assert.match(observedToolError, /Order not found: W2378156/);
+    assert.equal(report.tasks[0]?.calls[0]?.failure_code, 'Order not found: W2378156');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

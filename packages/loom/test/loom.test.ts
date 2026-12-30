@@ -47,10 +47,10 @@ const auto: Gateway = async (q) => {
   return decision('inspect');
 };
 
-function runtime(overrides: Partial<Ports> = {}) {
+function runtime(overrides: Partial<Ports> = {}, path = ':memory:') {
   const authority = createGrantAuthority();
   let tick = 0;
-  return new Loom(':memory:', {
+  return new Loom(path, {
     authority,
     reads: {
       Vision: 'src:v',
@@ -1252,4 +1252,69 @@ test('fast_decision compaction enforces byte cap and prioritizes active objectiv
   assert.ok((lastFast.omitted ?? 0) > 0);
   assert.ok(lastFast.ids.includes(41));
   assert.ok(lastFast.bytes <= 4096);
+});
+
+test('unifiedRouting delivers inline clarify answers through attention policy and routes optional onImplement replay-safely', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'weave-loom-impl-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'loom.sqlite');
+  const started: Array<{ text: string; seq: number }> = [];
+  const seenOptions: Array<string[]> = [];
+
+  const first = runtime(
+    {
+      unifiedRouting: true,
+      onImplement(text, seq) {
+        started.push({ text, seq });
+        return `Started impl for seq ${seq}.`;
+      },
+      gateway: async (q) => {
+        if (q.options) seenOptions.push(Object.keys(q.options));
+        const text = (q.state as { text: string }).text;
+        if (/Fix bug/i.test(text)) {
+          return { choice: 'implement', model: 'savant', inputTokens: 12, outputTokens: 3 };
+        }
+        return {
+          choice: 'clarify',
+          answer: 'I can inspect documents or run sandboxed implementations.',
+          model: 'savant',
+          inputTokens: 10,
+          outputTokens: 8,
+        };
+      },
+    },
+    dbPath,
+  );
+  first.submit({ kind: 'chat', key: 'chat-1', text: 'What can you do?' });
+  await first.run();
+  first.submit({ kind: 'chat', key: 'impl-1', text: 'Fix bug in parser' });
+  await first.run();
+  const snapBefore = first.snapshot();
+  first.close();
+
+  assert.ok(seenOptions[0]?.includes('implement'));
+  assert.equal(started.length, 1);
+  assert.equal(started[0]?.text, 'Fix bug in parser');
+  assert.ok(
+    snapBefore.messages.some(
+      (m) => m.from === 'loom' && m.text === 'I can inspect documents or run sandboxed implementations.',
+    ),
+  );
+  assert.ok(snapBefore.messages.some((m) => m.from === 'loom' && m.text === 'Started impl for seq 2.'));
+
+  const replayed = runtime(
+    {
+      unifiedRouting: true,
+      onImplement() {
+        throw new Error('onImplement must not run on replay');
+      },
+      gateway: async () => {
+        throw new Error('gateway must not run on replay');
+      },
+    },
+    dbPath,
+  );
+  t.after(() => replayed.close());
+  await replayed.run();
+  assert.deepEqual(replayed.snapshot().messages, snapBefore.messages);
 });

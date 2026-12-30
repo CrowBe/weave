@@ -33,13 +33,7 @@ import {
   SUBQ_ORCHESTRATOR_MODEL,
 } from './meta-gateway.ts';
 import { aggregateMultiTrialReports } from './open-ended-loop.ts';
-import {
-  validateScript,
-  type HarnessEvalReport,
-  type MultiTrialEvalReport,
-  type PlanMode,
-  type StepCategory,
-} from './schema.ts';
+import { validateScript, type HarnessEvalReport, type MultiTrialEvalReport, type StepCategory } from './schema.ts';
 import {
   fetchHuggingFaceTau2Domain,
   loadLocalTau2Domain,
@@ -155,9 +149,8 @@ export function buildComparisonReport(weave: HarnessEvalReport, baseline: Harnes
 function formatSummary(report: HarnessEvalReport): string {
   const s = report.summary;
   const cost = estimateReportCostUsd(report);
-  const planNote = report.plan_mode ? ` · plan_mode=${report.plan_mode}` : '';
   const lines = [
-    `Harness Eval · ${report.harness} (${report.mode}${planNote}) · script=${report.script_id}`,
+    `Harness Eval · ${report.harness} (${report.mode}) · script=${report.script_id}`,
     `Result: ${report.passed ? 'PASS' : 'FAIL'} · steps ${s.steps_passed}/${s.steps_total} · checks ${s.checks_passed}/${s.checks_total} · elapsed ${report.elapsed_ms}ms`,
     `Context: history_objectives=${report.history_objectives} · max_disclosed_bytes=${s.max_disclosed_bytes}`,
     `Inference: calls=${s.total_calls} (failed=${s.failed_calls}) · tokens in=${s.input_tokens} out=${s.output_tokens} cached=${s.cached_tokens} reasoning=${s.reasoning_tokens} · p50=${s.latency_p50_ms}ms p95=${s.latency_p95_ms}ms · est_usd=$${cost.total_usd.toFixed(4)} (subq=$${cost.subq_usd.toFixed(4)})`,
@@ -183,9 +176,8 @@ function formatSummary(report: HarnessEvalReport): string {
 function formatMultiTrial(multi: MultiTrialEvalReport): string {
   const lines = [`Multi-Trial Harness Eval · script=${multi.script_id} · runs=${multi.runs}`];
   for (const h of multi.harnesses) {
-    const planNote = h.plan_mode ? ` plan_mode=${h.plan_mode}` : '';
     lines.push(
-      `Harness: ${h.harness} (${h.mode}${planNote}) · trials_passed=${h.trials_all_passed}/${h.trials} · step_pass_rate=${Math.round(h.step_pass_rate * 1000) / 10}% (${h.steps_passed_total}/${h.steps_total})`,
+      `Harness: ${h.harness} (${h.mode}) · trials_passed=${h.trials_all_passed}/${h.trials} · step_pass_rate=${Math.round(h.step_pass_rate * 1000) / 10}% (${h.steps_passed_total}/${h.steps_total})`,
     );
     lines.push(
       `  wall_ms: mean=${h.elapsed_ms.mean} median=${h.elapsed_ms.median} min=${h.elapsed_ms.min} max=${h.elapsed_ms.max} sd=${h.elapsed_ms.stddev}`,
@@ -255,8 +247,7 @@ export async function runCli(
       live: { type: 'boolean', default: false },
       fixture: { type: 'boolean', default: false },
       harness: { type: 'string', default: 'weave' },
-      'weave-provider': { type: 'string', default: 'subq-savant-meta' },
-      'plan-mode': { type: 'string', default: 'savant' },
+      'weave-provider': { type: 'string', default: 'subq-savant' },
       'unified-routing': { type: 'boolean' },
       runs: { type: 'string', default: '1' },
       script: {
@@ -338,11 +329,6 @@ export async function runCli(
   }
   const unifiedRouting =
     values['unified-routing'] ?? (weaveProvider === 'subq-savant-meta' || weaveProvider === 'subq-savant');
-  const planModeRaw = values['plan-mode']!;
-  if (planModeRaw !== 'savant' && planModeRaw !== 'none') {
-    throw new Error('--plan-mode must be one of: savant, none');
-  }
-  const planMode: PlanMode = planModeRaw;
   const runs = parsePositiveInt(values.runs, '--runs') ?? 1;
   if (runs < 1) {
     throw new Error('--runs must be an integer >= 1');
@@ -542,9 +528,7 @@ export async function runCli(
         });
         return new WeaveAdapter({
           mode: 'live',
-          planMode,
           ...(unifiedRouting ? { unifiedRouting: true } : {}),
-          sameActionOrchestrator: true,
           ...(actionReasoningEffort ? { actionReasoningEffort } : {}),
           harnessLabel: `${savant.models.orchestrator} (direct${unifiedRouting ? ', unified' : ''}${actionReasoningEffort ? `, effort=${actionReasoningEffort}` : ''})`,
           gateway: savant.gateway,
@@ -576,7 +560,6 @@ export async function runCli(
         });
         return new WeaveAdapter({
           mode: 'live',
-          planMode,
           ...(unifiedRouting ? { unifiedRouting: true } : {}),
           ...(actionReasoningEffort ? { actionReasoningEffort } : {}),
           harnessLabel: `${routed.models.orchestrator} + ${routed.models.action}${unifiedRouting ? ' (unified)' : ''}${actionReasoningEffort ? `, effort=${actionReasoningEffort}` : ''}`,
@@ -604,7 +587,6 @@ export async function runCli(
         });
         return new WeaveAdapter({
           mode: 'live',
-          planMode,
           harnessLabel: `${routed.models.fast_decision} + ${routed.models.orchestrator} + ${routed.models.action}`,
           gateway: routed.gateway,
           telemetry: routed.telemetry,
@@ -625,7 +607,6 @@ export async function runCli(
       });
       return new WeaveAdapter({
         mode: 'live',
-        planMode,
         harnessLabel: `${meta.models.fast_decision} + ${meta.models.orchestrator}`,
         gateway: meta.gateway,
         telemetry: meta.telemetry,
@@ -637,7 +618,6 @@ export async function runCli(
     }
     return new WeaveAdapter({
       mode: 'fixture',
-      planMode,
       ...(maxCalls === undefined || maxCalls === 0 ? {} : { maxCalls }),
       ...(historyOverride === undefined ? {} : { historyOverride }),
       ...(fastContextKb === undefined ? {} : { fastContextBytesOverride: fastContextKb * 1024 }),

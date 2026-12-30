@@ -23,7 +23,7 @@ import {
   SUBQ_ORCHESTRATOR_MODEL,
 } from './meta-gateway.ts';
 import {
-  NonProgressTracker,
+  CompletionGuard,
   aggregateMultiTrialReports,
   applyHiddenGradingFiles,
   computeMultiTrialStats,
@@ -31,7 +31,6 @@ import {
   grepWorkspace,
   listWorkspaceFiles,
   parseNativeToolCalls,
-  parseOpenEndedActionResponse,
   readWorkspaceFile,
   validateCheckArgv,
 } from './open-ended-loop.ts';
@@ -1141,7 +1140,7 @@ test('WeaveAdapter preserves byte-identical Action prompt prefixes, dispatches m
   }
 });
 
-test('WeaveAdapter skips Savant pre-spec for single-file bounded implement_task with disclosed tests and escalates once on failure', async () => {
+test('WeaveAdapter executes scoped implement_task directly without plan mode and retries with error feedback', async () => {
   const dummySrc = mkdtempSync(join(tmpdir(), 'weave-single-spec-'));
   try {
     const script = validateScript({
@@ -1216,7 +1215,6 @@ test('WeaveAdapter skips Savant pre-spec for single-file bounded implement_task 
 
     const passAdapter = new WeaveAdapter({
       mode: 'live',
-      planMode: 'savant',
       gateway: passGateway.gateway,
       telemetry: passGateway.telemetry,
       disclosedModels: [SUBQ_ORCHESTRATOR_MODEL, DEFAULT_META_ACTION_MODEL],
@@ -1229,19 +1227,11 @@ test('WeaveAdapter skips Savant pre-spec for single-file bounded implement_task 
 
     let failOrchCalls = 0;
     let failActionCalls = 0;
-    let capturedRecoveryState: Record<string, unknown> | undefined;
-    let capturedRetryAssignment = '';
-    const recoveryText = 'Root cause: triple returned n * 4; replace return n * 4; with return n * 3;.';
+    let capturedPriorFailure = '';
     const failGateway = instrumentGateway(async (q) => {
       if (q.role === 'orchestrator') {
         failOrchCalls += 1;
-        capturedRecoveryState = q.state as Record<string, unknown>;
-        return {
-          answer: recoveryText,
-          model: SUBQ_ORCHESTRATOR_MODEL,
-          inputTokens: 160,
-          outputTokens: 24,
-        };
+        throw new Error('Unexpected orchestrator plan call');
       }
       failActionCalls += 1;
       if (failActionCalls === 1) {
@@ -1252,7 +1242,7 @@ test('WeaveAdapter skips Savant pre-spec for single-file bounded implement_task 
           outputTokens: 20,
         };
       }
-      capturedRetryAssignment = String((q.state as Record<string, unknown>).assignment ?? '');
+      capturedPriorFailure = String((q.state as Record<string, unknown>).prior_test_failure ?? '');
       return {
         answer: JSON.stringify({ edits: [{ find: 'return n * 4;', replace: 'return n * 3;' }] }),
         model: DEFAULT_META_ACTION_MODEL,
@@ -1263,7 +1253,6 @@ test('WeaveAdapter skips Savant pre-spec for single-file bounded implement_task 
 
     const failAdapter = new WeaveAdapter({
       mode: 'live',
-      planMode: 'savant',
       gateway: failGateway.gateway,
       telemetry: failGateway.telemetry,
       disclosedModels: [SUBQ_ORCHESTRATOR_MODEL, DEFAULT_META_ACTION_MODEL],
@@ -1271,10 +1260,9 @@ test('WeaveAdapter skips Savant pre-spec for single-file bounded implement_task 
     });
     const failRes = await failAdapter.run(script);
     assert.equal(failRes.report.passed, true, JSON.stringify(failRes.report.steps, null, 2));
-    assert.equal(failOrchCalls, 1);
+    assert.equal(failOrchCalls, 0);
     assert.equal(failActionCalls, 2);
-    assert.ok(String(capturedRecoveryState?.['prior_error'] ?? '').length > 0);
-    assert.equal(capturedRetryAssignment, recoveryText);
+    assert.ok(capturedPriorFailure.length > 0);
   } finally {
     rmSync(dummySrc, { recursive: true, force: true });
   }
@@ -1385,18 +1373,6 @@ test('open-ended loop tools enforce sandbox boundaries, parse batched actions, a
     assert.equal(escaped.ok, false);
     assert.match(JSON.stringify(escaped.output), /escapes workspace sandbox/);
 
-    const batched = parseOpenEndedActionResponse(
-      JSON.stringify({
-        actions: [
-          { tool: 'edit_file', path: 'src/calc.js', edits: [{ find: 'return n + 1;', replace: 'return n * 2;' }] },
-          { tool: 'run_tests' },
-          { tool: 'done', summary: 'Fixed double' },
-        ],
-      }),
-    );
-    assert.equal(batched.ok, true);
-    assert.equal(batched.ok && batched.actions.length, 3);
-
     const written = applyHiddenGradingFiles(dir, {
       id: 'h1',
       phase: 'p',
@@ -1415,7 +1391,7 @@ test('open-ended loop tools enforce sandbox boundaries, parse batched actions, a
   }
 });
 
-test('WeaveAdapter open-ended loop supports planMode savant vs none, hides grading tests until completion, and matches CopilotFusion open-ended prompt rules', async () => {
+test('WeaveAdapter open-ended loop runs directly without blind orchestration, preserves KV prefix, and hides grading tests until completion', async () => {
   const dummySrc = mkdtempSync(join(tmpdir(), 'weave-open-repo-'));
   try {
     writeFileSync(join(dummySrc, 'calc.mjs'), 'export function triple(n) {\n  return n * 2;\n}\n', 'utf8');
@@ -1429,7 +1405,7 @@ test('WeaveAdapter open-ended loop supports planMode savant vs none, hides gradi
       schema: 'weave.interaction-script@1',
       id: 'open-ended-unit-test',
       title: 'Open-ended unit test',
-      description: 'Verify open-ended tool loop and Savant plan-mode ablation.',
+      description: 'Verify minimal open-ended tool loop and hidden grading isolation.',
       content_class: 'public',
       workspace: {
         context_scale: { history_objectives: 0, doc_extra_lines: 0 },
@@ -1472,61 +1448,50 @@ test('WeaveAdapter open-ended loop supports planMode savant vs none, hides gradi
       ],
     });
 
-    const runWithPlanMode = async (planMode: 'savant' | 'none') => {
-      let clock = 500;
-      const elapsedNow = () => {
-        clock += 10;
-        return clock;
-      };
-      let fastDecisionCalls = 0;
-      let orchestratorCalls = 0;
-      let actionTurn = 0;
-      let sawHiddenDuringLoop = false;
-      const actionMessagesHistory: Array<readonly unknown[]> = [];
+    let clock = 500;
+    const elapsedNow = () => {
+      clock += 10;
+      return clock;
+    };
+    let fastDecisionCalls = 0;
+    let orchestratorCalls = 0;
+    let actionTurn = 0;
+    let sawHiddenDuringLoop = false;
+    const actionMessagesHistory: Array<readonly unknown[]> = [];
 
-      const instrumented = instrumentGateway(async (q) => {
-        clock += 20;
-        if (q.role === 'fast_decision') {
-          fastDecisionCalls += 1;
-          return {
-            choice: 'single_module_fix',
-            confidence: 0.92,
-            model: SUBQ_FAST_MODEL,
-            inputTokens: 80,
-            outputTokens: 6,
-          };
-        }
-        if (q.role === 'orchestrator') {
-          orchestratorCalls += 1;
-          return {
-            answer: JSON.stringify({ verdict: 'accept' }),
-            model: SUBQ_ORCHESTRATOR_MODEL,
-            inputTokens: 160,
-            outputTokens: 12,
-          };
-        }
-        actionTurn += 1;
-        const msgSnapshot = q.messages ? [...q.messages] : [];
-        actionMessagesHistory.push(msgSnapshot);
-        if (JSON.stringify(msgSnapshot).includes('hidden.test.mjs')) sawHiddenDuringLoop = true;
+    const instrumented = instrumentGateway(async (q) => {
+      clock += 20;
+      if (q.role === 'fast_decision') {
+        fastDecisionCalls += 1;
+        throw new Error('Unexpected fast_decision call in direct open-ended loop');
+      }
+      if (q.role === 'orchestrator') {
+        orchestratorCalls += 1;
+        throw new Error('Unexpected orchestrator call in direct open-ended loop');
+      }
+      actionTurn += 1;
+      const msgSnapshot = q.messages ? [...q.messages] : [];
+      actionMessagesHistory.push(msgSnapshot);
+      if (JSON.stringify(msgSnapshot).includes('hidden.test.mjs')) sawHiddenDuringLoop = true;
 
-        if (actionTurn === 1) {
-          return {
-            toolCalls: [{ id: 'tc-1', name: 'list_files', arguments: '{}' }],
-            model: DEFAULT_META_ACTION_MODEL,
-            inputTokens: 200,
-            outputTokens: 12,
-          };
-        }
-        if (actionTurn === 2) {
-          return {
-            toolCalls: [{ id: 'tc-2', name: 'read_file', arguments: JSON.stringify({ path: 'calc.mjs' }) }],
-            model: DEFAULT_META_ACTION_MODEL,
-            inputTokens: 260,
-            outputTokens: 16,
-            cachedTokens: 180,
-          };
-        }
+      if (actionTurn === 1) {
+        return {
+          toolCalls: [{ id: 'tc-1', name: 'list_files', arguments: '{}' }],
+          model: DEFAULT_META_ACTION_MODEL,
+          inputTokens: 200,
+          outputTokens: 12,
+        };
+      }
+      if (actionTurn === 2) {
+        return {
+          toolCalls: [{ id: 'tc-2', name: 'read_file', arguments: JSON.stringify({ path: 'calc.mjs' }) }],
+          model: DEFAULT_META_ACTION_MODEL,
+          inputTokens: 260,
+          outputTokens: 16,
+          cachedTokens: 180,
+        };
+      }
+      if (actionTurn === 3) {
         return {
           toolCalls: [
             {
@@ -1545,78 +1510,54 @@ test('WeaveAdapter open-ended loop supports planMode savant vs none, hides gradi
                 argv: ['node', '-e', "import('./calc.mjs').then(m => { if (m.triple(4) !== 12) process.exit(1); })"],
               }),
             },
-            {
-              id: 'tc-6',
-              name: 'done',
-              arguments: JSON.stringify({
-                summary: 'Updated triple to return n * 3.',
-                verified_checks: ['triple(4) === 12'],
-              }),
-            },
           ],
           model: DEFAULT_META_ACTION_MODEL,
           inputTokens: 320,
           outputTokens: 45,
           cachedTokens: 240,
         };
-      }, elapsedNow);
-
-      const adapter = new WeaveAdapter({
-        mode: 'live',
-        planMode,
-        gateway: instrumented.gateway,
-        telemetry: instrumented.telemetry,
-        disclosedModels: [SUBQ_FAST_MODEL, SUBQ_ORCHESTRATOR_MODEL, DEFAULT_META_ACTION_MODEL],
-        elapsedNow,
-      });
-      const result = await adapter.run(openScript);
+      }
       return {
-        ...result,
-        fastDecisionCalls,
-        orchestratorCalls,
-        actionTurn,
-        sawHiddenDuringLoop,
-        actionMessagesHistory,
+        answer: 'Updated triple to return n * 3 and verified all checks pass.',
+        model: DEFAULT_META_ACTION_MODEL,
+        inputTokens: 360,
+        outputTokens: 18,
+        cachedTokens: 310,
       };
-    };
+    }, elapsedNow);
 
-    const withSavant = await runWithPlanMode('savant');
-    assert.equal(withSavant.report.passed, true, JSON.stringify(withSavant.report.steps, null, 2));
-    assert.equal(withSavant.report.plan_mode, 'savant');
-    assert.equal(withSavant.fastDecisionCalls, 1);
-    assert.equal(withSavant.orchestratorCalls, 1);
-    assert.equal(withSavant.actionTurn, 3);
-    assert.equal(withSavant.sawHiddenDuringLoop, false);
-    const savantFirstUser = JSON.parse(
-      (withSavant.actionMessagesHistory[0]![0] as { content: string }).content,
-    ) as Record<string, unknown>;
-    assert.deepEqual(savantFirstUser['workspace_files'], ['calc.mjs', 'smoke.test.mjs']);
-    assert.equal(withSavant.report.summary.weft_valid, true);
-    const withSavantRecords = withSavant.weftJsonl
+    const adapter = new WeaveAdapter({
+      mode: 'live',
+      gateway: instrumented.gateway,
+      telemetry: instrumented.telemetry,
+      disclosedModels: [DEFAULT_META_ACTION_MODEL],
+      elapsedNow,
+    });
+    const direct = await adapter.run(openScript);
+    assert.equal(direct.report.passed, true, JSON.stringify(direct.report.steps, null, 2));
+    assert.equal(fastDecisionCalls, 0);
+    assert.equal(orchestratorCalls, 0);
+    assert.equal(actionTurn, 4);
+    assert.equal(sawHiddenDuringLoop, false);
+    const firstUser = JSON.parse((actionMessagesHistory[0]![0] as { content: string }).content) as Record<
+      string,
+      unknown
+    >;
+    assert.deepEqual(firstUser['workspace_files'], ['calc.mjs', 'smoke.test.mjs']);
+    assert.equal(direct.report.summary.weft_valid, true);
+    const directRecords = direct.weftJsonl
       .trim()
       .split('\n')
       .filter(Boolean)
       .map((line) => JSON.parse(line) as WeftRecord);
-    const capImpls = withSavantRecords
+    const capImpls = directRecords
       .filter((r) => r.kind === 'capability.invoked')
       .map((r) => r.fields['implementation']);
     assert.ok(capImpls.includes('action.list_files'));
     assert.ok(capImpls.includes('action.read_file'));
     assert.ok(capImpls.includes('action.edit_file'));
-    assert.ok(capImpls.includes('action.done'));
 
-    const withoutSavant = await runWithPlanMode('none');
-    assert.equal(withoutSavant.report.passed, true, JSON.stringify(withoutSavant.report.steps, null, 2));
-    assert.equal(withoutSavant.report.plan_mode, 'none');
-    assert.equal(withoutSavant.fastDecisionCalls, 0);
-    assert.equal(withoutSavant.orchestratorCalls, 0);
-    assert.equal(withoutSavant.actionTurn, 3);
-    assert.equal(withoutSavant.sawHiddenDuringLoop, false);
-
-    assert.deepEqual(
-      withoutSavant.actionMessagesHistory[1]!.slice(0, withoutSavant.actionMessagesHistory[0]!.length),
-      withoutSavant.actionMessagesHistory[0],
-    );
+    assert.deepEqual(actionMessagesHistory[1]!.slice(0, actionMessagesHistory[0]!.length), actionMessagesHistory[0]);
 
     let capturedPrompt = '';
     const copilot = new CopilotFusionAdapter({
@@ -1674,8 +1615,6 @@ test('multi-trial stats and runCli --runs 2 aggregate independent fixture trials
       '--fixture',
       '--harness',
       'weave',
-      '--plan-mode',
-      'none',
       '--runs',
       '2',
       '--history',
@@ -1687,7 +1626,6 @@ test('multi-trial stats and runCli --runs 2 aggregate independent fixture trials
     assert.equal(result.runs, 2);
     assert.equal(result.harnesses.length, 1);
     const summary = result.harnesses[0]!;
-    assert.equal(summary.plan_mode, 'none');
     assert.equal(summary.trials, 2);
     assert.equal(summary.trials_all_passed, 2);
     assert.equal(summary.step_pass_rate, 1);
@@ -1701,7 +1639,7 @@ test('multi-trial stats and runCli --runs 2 aggregate independent fixture trials
   }
 });
 
-test('run_check allowlist, parseNativeToolCalls, NonProgressTracker guards, and Savant completion gate bounce', async () => {
+test('run_check allowlist, parseNativeToolCalls, CompletionGuard, and trailing budget_warning without prefix mutation', async () => {
   assert.equal(validateCheckArgv(['node', '-e', 'console.log(1)']).ok, true);
   assert.equal(validateCheckArgv(['pytest', '-q', 'tests/test_a.py']).ok, true);
   const unwrappedNpx = validateCheckArgv(['npx', 'tsx', '-e', 'console.log(1)']);
@@ -1744,315 +1682,17 @@ test('run_check allowlist, parseNativeToolCalls, NonProgressTracker guards, and 
     assert.deepEqual(parsedNative[3].action.edits, [{ find: 'old', replace: 'new' }]);
   }
 
-  const tracker = new NonProgressTracker();
-  assert.equal(tracker.checkBeforeExecute({ tool: 'done' }).allowed, false);
-  tracker.record(
-    1,
-    'edit_file',
-    { ok: true, finished: false, editedFile: 'a.ts', output: { edited: 'a.ts' } },
-    { tool: 'edit_file', path: 'a.ts', edits: [{ find: 'x = 1', replace: 'x = 2' }] },
-  );
-  assert.deepEqual(tracker.appliedEdits, [{ file: 'a.ts', find: 'x = 1', replace: 'x = 2' }]);
-  tracker.record(
-    2,
-    'run_check',
-    { ok: true, finished: false, ranCheck: true, checkPassed: true, output: { exit: 0, output: '' } },
-    { tool: 'run_check', argv: ['tsx', '-e', 'assert(true)'] },
-  );
-  assert.deepEqual(tracker.passedCheckCommands, [['tsx', '-e', 'assert(true)']]);
-  tracker.record(
-    3,
-    'edit_file',
-    { ok: true, finished: false, editedFile: 'a.ts', output: { edited: 'a.ts' } },
-    { tool: 'edit_file', path: 'a.ts', edits: [{ find: 'x = 2', replace: 'x = 3' }] },
-  );
-  assert.deepEqual(tracker.passedCheckCommands, []);
-  tracker.record(4, 'run_tests', {
-    ok: false,
-    finished: false,
-    failureCode: 'tests_failed',
-    ranTests: true,
-    testsPassed: false,
-    output: { exit: 1, output: 'fail' },
-  });
-  const dupGuard = tracker.checkBeforeExecute({ tool: 'run_tests' });
-  assert.equal(dupGuard.allowed, false);
-  if (!dupGuard.allowed) assert.equal(dupGuard.failureCode, 'non_progress_guard');
+  const guard = new CompletionGuard();
+  assert.equal(guard.canFinish().allowed, false);
+  guard.record({ ok: true, editedFile: 'a.ts', output: { edited: 'a.ts' } });
+  assert.equal(guard.canFinish().allowed, false);
+  guard.record({ ok: false, ranTests: true, testsPassed: false, output: { exit: 1, output: 'fail' } });
+  assert.equal(guard.canFinish().allowed, false);
+  guard.record({ ok: true, ranTests: true, testsPassed: true, output: { exit: 0, output: 'ok' } });
+  assert.equal(guard.canFinish().allowed, true);
+  guard.record({ ok: true, editedFile: 'a.ts', output: { edited: 'a.ts' } });
+  assert.equal(guard.canFinish().allowed, false);
 
-  tracker.record(5, 'edit_file', {
-    ok: false,
-    finished: false,
-    failureCode: 'edit_mismatch',
-    output: { error: 'no match' },
-  });
-  tracker.record(6, 'edit_file', {
-    ok: false,
-    finished: false,
-    failureCode: 'edit_mismatch',
-    output: { error: 'no match' },
-  });
-  assert.equal(tracker.shouldEscalate().escalate, true);
-
-  const dummySrc = mkdtempSync(join(tmpdir(), 'weave-gate-repo-'));
-  try {
-    writeFileSync(join(dummySrc, 'calc.mjs'), 'export function triple(n) {\n  return n * 2;\n}\n', 'utf8');
-    writeFileSync(
-      join(dummySrc, 'smoke.test.mjs'),
-      "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { triple } from './calc.mjs';\ntest('smoke', () => { assert.equal(typeof triple, 'function'); });\n",
-      'utf8',
-    );
-    const script = validateScript({
-      schema: 'weave.interaction-script@1',
-      id: 'gate-bounce-test',
-      title: 'Savant completion gate bounce test',
-      description: 'Verify Savant bounces unverified completion and accepts once verified.',
-      content_class: 'public',
-      workspace: {
-        context_scale: { history_objectives: 0, doc_extra_lines: 0 },
-        shell_repo: {
-          files: { 'package.json': '{"type":"module"}\n' },
-          test_argv: ['node', '-e', 'console.log("ok")'],
-          lint_argv: ['node', '-e', 'console.log("ok")'],
-          build_argv: ['node', '-e', 'console.log("ok")'],
-        },
-        projects: {
-          'calc-demo': {
-            source_path: dummySrc,
-            stack: 'typescript',
-            include_paths: ['calc.mjs', 'smoke.test.mjs'],
-            test_argv: ['node', '--test', 'smoke.test.mjs'],
-          },
-        },
-      },
-      steps: [
-        {
-          id: 'gate-01',
-          phase: 'open',
-          category: 'coding_shell',
-          project: 'calc-demo',
-          task_type: 'open_ended_bugfix',
-          kind: 'implement_task',
-          discovery_mode: 'open_ended',
-          max_tool_turns: 6,
-          description: 'Fix triple() and verify with run_check.',
-          prompt: 'Fix triple(n) to return n * 3.',
-          hidden_write_files: {
-            'hidden.test.mjs':
-              "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { triple } from './calc.mjs';\ntest('triple', () => { assert.equal(triple(5), 15); });\n",
-          },
-          verify_operation: 'repo.test',
-          hidden_verify_argv: [['node', '--test', 'hidden.test.mjs']],
-          timeout_ms: 15000,
-          expect: { shell_outcome: { outcome: 'succeeded', exit: 0 } },
-        },
-      ],
-    });
-
-    let clock = 100;
-    const elapsedNow = () => {
-      clock += 10;
-      return clock;
-    };
-    let detOrchTurn = 0;
-    let detActionTurn = 0;
-    const detInstrumented = instrumentGateway(async (q) => {
-      if (q.role === 'fast_decision') {
-        return {
-          choice: 'single_module_fix',
-          confidence: 0.9,
-          model: SUBQ_FAST_MODEL,
-          inputTokens: 50,
-          outputTokens: 5,
-        };
-      }
-      if (q.role === 'orchestrator') {
-        detOrchTurn += 1;
-        return {
-          answer: JSON.stringify({ verdict: 'accept' }),
-          model: SUBQ_ORCHESTRATOR_MODEL,
-          inputTokens: 110,
-          outputTokens: 10,
-        };
-      }
-      detActionTurn += 1;
-      if (detActionTurn === 1) {
-        return {
-          toolCalls: [
-            {
-              id: 'd1',
-              name: 'edit_file',
-              arguments: JSON.stringify({
-                path: 'calc.mjs',
-                edits: [{ find: 'return n * 2;', replace: 'return n * 3;' }],
-              }),
-            },
-            { id: 'd2', name: 'run_tests', arguments: '{}' },
-            { id: 'd3', name: 'done', arguments: JSON.stringify({ summary: 'Edited calc.mjs' }) },
-          ],
-          model: DEFAULT_META_ACTION_MODEL,
-          inputTokens: 150,
-          outputTokens: 40,
-        };
-      }
-      return {
-        toolCalls: [
-          {
-            id: 'd4',
-            name: 'run_check',
-            arguments: JSON.stringify({
-              argv: ['node', '-e', "import('./calc.mjs').then(m => { if (m.triple(5) !== 15) process.exit(1); })"],
-            }),
-          },
-          {
-            id: 'd5',
-            name: 'done',
-            arguments: JSON.stringify({ summary: 'Verified triple(5) === 15', verified_checks: ['triple(5) === 15'] }),
-          },
-        ],
-        model: DEFAULT_META_ACTION_MODEL,
-        inputTokens: 220,
-        outputTokens: 35,
-      };
-    }, elapsedNow);
-
-    const detAdapter = new WeaveAdapter({
-      mode: 'live',
-      planMode: 'savant',
-      gateway: detInstrumented.gateway,
-      telemetry: detInstrumented.telemetry,
-      disclosedModels: [SUBQ_FAST_MODEL, SUBQ_ORCHESTRATOR_MODEL, DEFAULT_META_ACTION_MODEL],
-      elapsedNow,
-    });
-    const detRes = await detAdapter.run(script);
-    assert.equal(detRes.report.passed, true, JSON.stringify(detRes.report.steps, null, 2));
-    assert.equal(detActionTurn, 2);
-    assert.equal(detOrchTurn, 0);
-    assert.equal(detRes.report.summary.weft_valid, true);
-    const detRecords = detRes.weftJsonl
-      .trim()
-      .split('\n')
-      .filter(Boolean)
-      .map((line) => JSON.parse(line) as WeftRecord);
-    const detGateFail = detRecords
-      .filter((r): r is Extract<WeftRecord, { kind: 'capability.invoked' }> => r.kind === 'capability.invoked')
-      .find((r) => r.fields.implementation === 'action.completion_gate');
-    assert.ok(detGateFail, 'Expected deterministic action.completion_gate Weft record when done has 0 checks');
-    assert.equal(detGateFail.fields.failure, 'unverified_completion');
-    assert.equal(detGateFail.fields.latency_ms, 0);
-
-    let orchTurn = 0;
-    let actionTurn = 0;
-    let capturedGateState: Record<string, unknown> | undefined;
-    const instrumented = instrumentGateway(async (q) => {
-      if (q.role === 'fast_decision') {
-        return {
-          choice: 'single_module_fix',
-          confidence: 0.9,
-          model: SUBQ_FAST_MODEL,
-          inputTokens: 50,
-          outputTokens: 5,
-        };
-      }
-      if (q.role === 'orchestrator') {
-        orchTurn += 1;
-        if (orchTurn === 1) {
-          capturedGateState = q.state as Record<string, unknown>;
-          return {
-            answer: JSON.stringify({
-              verdict: 'needs_verification',
-              gap: 'Trivial check did not verify triple(5) === 15.',
-            }),
-            model: SUBQ_ORCHESTRATOR_MODEL,
-            inputTokens: 100,
-            outputTokens: 20,
-          };
-        }
-        return {
-          answer: JSON.stringify({ verdict: 'accept' }),
-          model: SUBQ_ORCHESTRATOR_MODEL,
-          inputTokens: 110,
-          outputTokens: 10,
-        };
-      }
-      actionTurn += 1;
-      if (actionTurn === 1) {
-        return {
-          toolCalls: [
-            {
-              id: 'b1',
-              name: 'edit_file',
-              arguments: JSON.stringify({
-                path: 'calc.mjs',
-                edits: [{ find: 'return n * 2;', replace: 'return n * 3;' }],
-              }),
-            },
-            { id: 'b2', name: 'run_tests', arguments: '{}' },
-            {
-              id: 'b2b',
-              name: 'run_check',
-              arguments: JSON.stringify({ argv: ['node', '-e', 'console.log("ok")'] }),
-            },
-            { id: 'b3', name: 'done', arguments: JSON.stringify({ summary: 'Edited calc.mjs' }) },
-          ],
-          model: DEFAULT_META_ACTION_MODEL,
-          inputTokens: 150,
-          outputTokens: 40,
-        };
-      }
-      return {
-        toolCalls: [
-          {
-            id: 'b4',
-            name: 'run_check',
-            arguments: JSON.stringify({
-              argv: ['node', '-e', "import('./calc.mjs').then(m => { if (m.triple(5) !== 15) process.exit(1); })"],
-            }),
-          },
-          {
-            id: 'b5',
-            name: 'done',
-            arguments: JSON.stringify({ summary: 'Verified triple(5) === 15', verified_checks: ['triple(5) === 15'] }),
-          },
-        ],
-        model: DEFAULT_META_ACTION_MODEL,
-        inputTokens: 220,
-        outputTokens: 35,
-      };
-    }, elapsedNow);
-
-    const adapter = new WeaveAdapter({
-      mode: 'live',
-      planMode: 'savant',
-      gateway: instrumented.gateway,
-      telemetry: instrumented.telemetry,
-      disclosedModels: [SUBQ_FAST_MODEL, SUBQ_ORCHESTRATOR_MODEL, DEFAULT_META_ACTION_MODEL],
-      elapsedNow,
-    });
-    const res = await adapter.run(script);
-    assert.equal(res.report.passed, true, JSON.stringify(res.report.steps, null, 2));
-    assert.equal(actionTurn, 2);
-    assert.equal(orchTurn, 1);
-    assert.equal(res.report.summary.weft_valid, true);
-    const resRecords = res.weftJsonl
-      .trim()
-      .split('\n')
-      .filter(Boolean)
-      .map((line) => JSON.parse(line) as WeftRecord);
-    const gateFail = resRecords
-      .filter((r): r is Extract<WeftRecord, { kind: 'capability.invoked' }> => r.kind === 'capability.invoked')
-      .find((r) => r.fields.implementation === 'action.completion_gate');
-    assert.ok(gateFail, 'Expected action.completion_gate Weft record when Savant bounced done');
-    assert.equal(gateFail.fields.failure, 'unverified_completion');
-    assert.deepEqual(capturedGateState?.['applied_edits'], [
-      { file: 'calc.mjs', find: 'return n * 2;', replace: 'return n * 3;' },
-    ]);
-    assert.deepEqual(capturedGateState?.['passed_check_commands'], [['node', '-e', 'console.log("ok")']]);
-  } finally {
-    rmSync(dummySrc, { recursive: true, force: true });
-  }
-});
-
-test('WeaveAdapter stages Savant pre-discovery for ambiguous or low-confidence fast_decision and appends trailing budget_warning without mutating prefix', async () => {
   const dummySrc = mkdtempSync(join(tmpdir(), 'weave-stage-budget-'));
   try {
     writeFileSync(join(dummySrc, 'calc.mjs'), 'export function triple(n) {\n  return n * 2;\n}\n', 'utf8');
@@ -2064,8 +1704,8 @@ test('WeaveAdapter stages Savant pre-discovery for ambiguous or low-confidence f
     const script = validateScript({
       schema: 'weave.interaction-script@1',
       id: 'stage-and-budget-test',
-      title: 'Conditional pre-discovery staging and trailing budget warning test',
-      description: 'Tests ambiguous/low-confidence staging and trailing KV-preserving budget_warning.',
+      title: 'Natural stop completion guard and trailing budget warning test',
+      description: 'Tests deterministic completion guard on natural stop and trailing KV-preserving budget_warning.',
       content_class: 'public',
       workspace: {
         context_scale: { history_objectives: 0, doc_extra_lines: 0 },
@@ -2093,7 +1733,7 @@ test('WeaveAdapter stages Savant pre-discovery for ambiguous or low-confidence f
           task_type: 'open_ended_bugfix',
           kind: 'implement_task',
           discovery_mode: 'open_ended',
-          max_tool_turns: 4,
+          max_tool_turns: 5,
           description: 'Fix triple() across turns.',
           prompt: 'Fix triple(n) to return n * 3.',
           hidden_write_files: {
@@ -2108,143 +1748,104 @@ test('WeaveAdapter stages Savant pre-discovery for ambiguous or low-confidence f
       ],
     });
 
-    const runScenario = async (fastReply: { choice: string; confidence: number }) => {
-      let clock = 300;
-      const elapsedNow = () => {
-        clock += 10;
-        return clock;
-      };
-      let orchestratorCalls = 0;
-      let actionTurn = 0;
-      const messagesHistory: Array<readonly unknown[]> = [];
-      const instrumented = instrumentGateway(async (q) => {
-        if (q.role === 'fast_decision') {
-          return {
-            choice: fastReply.choice,
-            confidence: fastReply.confidence,
-            model: SUBQ_FAST_MODEL,
-            inputTokens: 50,
-            outputTokens: 5,
-          };
-        }
-        if (q.role === 'orchestrator') {
-          orchestratorCalls += 1;
-          if (orchestratorCalls === 1) {
-            return {
-              answer: 'Check calc.mjs callers and verify triple(4) === 12.',
-              model: SUBQ_ORCHESTRATOR_MODEL,
-              inputTokens: 90,
-              outputTokens: 15,
-            };
-          }
-          return {
-            answer: JSON.stringify({ verdict: 'accept' }),
-            model: SUBQ_ORCHESTRATOR_MODEL,
-            inputTokens: 110,
-            outputTokens: 10,
-          };
-        }
-        actionTurn += 1;
-        messagesHistory.push(structuredClone(q.messages ?? []));
-        if (actionTurn === 1) {
-          return {
-            toolCalls: [
-              { id: 't1-a', name: 'list_files', arguments: '{}' },
-              { id: 't1-b', name: 'read_file', arguments: JSON.stringify({ path: 'calc.mjs' }) },
-            ],
-            model: DEFAULT_META_ACTION_MODEL,
-            inputTokens: 180,
-            outputTokens: 20,
-          };
-        }
-        if (actionTurn === 2) {
-          return {
-            toolCalls: [
-              { id: 't2-a', name: 'read_file', arguments: JSON.stringify({ path: 'smoke.test.mjs' }) },
-              { id: 't2-b', name: 'grep', arguments: JSON.stringify({ pattern: 'triple' }) },
-            ],
-            model: DEFAULT_META_ACTION_MODEL,
-            inputTokens: 240,
-            outputTokens: 20,
-          };
-        }
+    let clock = 300;
+    const elapsedNow = () => {
+      clock += 10;
+      return clock;
+    };
+    let actionTurn = 0;
+    const messagesHistory: Array<readonly unknown[]> = [];
+    const instrumented = instrumentGateway(async (q) => {
+      actionTurn += 1;
+      messagesHistory.push(structuredClone(q.messages ?? []));
+      if (actionTurn === 1) {
+        return {
+          toolCalls: [
+            { id: 't1-a', name: 'list_files', arguments: '{}' },
+            { id: 't1-b', name: 'read_file', arguments: JSON.stringify({ path: 'calc.mjs' }) },
+          ],
+          model: DEFAULT_META_ACTION_MODEL,
+          inputTokens: 180,
+          outputTokens: 20,
+        };
+      }
+      if (actionTurn === 2) {
         return {
           toolCalls: [
             {
-              id: 't3-a',
+              id: 't2-a',
               name: 'edit_file',
               arguments: JSON.stringify({
                 path: 'calc.mjs',
                 edits: [{ find: 'return n * 2;', replace: 'return n * 3;' }],
               }),
             },
-            { id: 't3-b', name: 'run_tests', arguments: '{}' },
+          ],
+          model: DEFAULT_META_ACTION_MODEL,
+          inputTokens: 240,
+          outputTokens: 25,
+        };
+      }
+      if (actionTurn === 3) {
+        return {
+          answer: 'Edited calc.mjs without running tests yet.',
+          model: DEFAULT_META_ACTION_MODEL,
+          inputTokens: 280,
+          outputTokens: 12,
+        };
+      }
+      if (actionTurn === 4) {
+        return {
+          toolCalls: [
+            { id: 't4-a', name: 'run_tests', arguments: '{}' },
             {
-              id: 't3-c',
+              id: 't4-b',
               name: 'run_check',
               arguments: JSON.stringify({
                 argv: ['node', '-e', "import('./calc.mjs').then(m => { if (m.triple(4) !== 12) process.exit(1); })"],
               }),
             },
-            { id: 't3-d', name: 'done', arguments: JSON.stringify({ summary: 'Fixed triple' }) },
           ],
           model: DEFAULT_META_ACTION_MODEL,
           inputTokens: 320,
-          outputTokens: 40,
+          outputTokens: 30,
         };
-      }, elapsedNow);
+      }
+      return {
+        answer: 'All checks passed.',
+        model: DEFAULT_META_ACTION_MODEL,
+        inputTokens: 360,
+        outputTokens: 8,
+      };
+    }, elapsedNow);
 
-      const adapter = new WeaveAdapter({
-        mode: 'live',
-        planMode: 'savant',
-        gateway: instrumented.gateway,
-        telemetry: instrumented.telemetry,
-        disclosedModels: [SUBQ_FAST_MODEL, SUBQ_ORCHESTRATOR_MODEL, DEFAULT_META_ACTION_MODEL],
-        elapsedNow,
-      });
-      const res = await adapter.run(script);
-      return { res, orchestratorCalls, actionTurn, messagesHistory };
-    };
+    const adapter = new WeaveAdapter({
+      mode: 'live',
+      gateway: instrumented.gateway,
+      telemetry: instrumented.telemetry,
+      disclosedModels: [DEFAULT_META_ACTION_MODEL],
+      elapsedNow,
+    });
+    const res = await adapter.run(script);
+    assert.equal(res.report.passed, true, JSON.stringify(res.report.steps, null, 2));
+    assert.equal(actionTurn, 5);
 
-    const ambiguousRun = await runScenario({ choice: 'ambiguous_needs_review', confidence: 0.85 });
-    assert.equal(ambiguousRun.res.report.passed, true, JSON.stringify(ambiguousRun.res.report.steps, null, 2));
-    assert.equal(ambiguousRun.orchestratorCalls, 2);
-    assert.equal(ambiguousRun.actionTurn, 3);
-
-    const turn1Msgs = ambiguousRun.messagesHistory[0]!;
-    const turn2Msgs = ambiguousRun.messagesHistory[1]!;
-    const turn3Msgs = ambiguousRun.messagesHistory[2]!;
+    const turn1Msgs = messagesHistory[0]!;
+    const turn2Msgs = messagesHistory[1]!;
+    const turn3Msgs = messagesHistory[2]!;
+    const turn4Msgs = messagesHistory[3]!;
+    const turn5Msgs = messagesHistory[4]!;
     assert.deepEqual(turn2Msgs.slice(0, turn1Msgs.length), turn1Msgs);
     assert.deepEqual(turn3Msgs.slice(0, turn2Msgs.length), turn2Msgs);
+    assert.deepEqual(turn4Msgs.slice(0, turn3Msgs.length), turn3Msgs);
+    assert.deepEqual(turn5Msgs.slice(0, turn4Msgs.length), turn4Msgs);
 
-    const turn1ToolA = JSON.parse((turn2Msgs[turn1Msgs.length + 1] as { content: string }).content) as Record<
-      string,
-      unknown
-    >;
-    const turn1ToolB = JSON.parse((turn2Msgs[turn1Msgs.length + 2] as { content: string }).content) as Record<
-      string,
-      unknown
-    >;
-    assert.equal('budget_warning' in turn1ToolA, false);
-    assert.equal('budget_warning' in turn1ToolB, false);
+    const nudgeMsg = turn4Msgs.at(-1) as { role: string; content: string };
+    assert.equal(nudgeMsg.role, 'user');
+    assert.match(nudgeMsg.content, /run_tests/);
 
-    const turn2ToolA = JSON.parse((turn3Msgs[turn2Msgs.length + 1] as { content: string }).content) as Record<
-      string,
-      unknown
-    >;
-    const turn2ToolB = JSON.parse((turn3Msgs[turn2Msgs.length + 2] as { content: string }).content) as Record<
-      string,
-      unknown
-    >;
-    assert.equal('budget_warning' in turn2ToolA, false);
-    assert.match(String(turn2ToolB['budget_warning'] ?? ''), /2 turn\(s\) remaining/);
-
-    const firstMsgPayload = JSON.parse((turn1Msgs[0] as { content: string }).content) as Record<string, unknown>;
-    assert.equal(firstMsgPayload['dispatch_packet'], 'Check calc.mjs callers and verify triple(4) === 12.');
-
-    const lowConfRun = await runScenario({ choice: 'single_module_fix', confidence: 0.55 });
-    assert.equal(lowConfRun.res.report.passed, true);
-    assert.equal(lowConfRun.orchestratorCalls, 2);
+    const turn4ToolB = JSON.parse((turn5Msgs.at(-1) as { content: string }).content) as Record<string, unknown>;
+    assert.match(String(turn4ToolB['budget_warning'] ?? ''), /1 turn\(s\) remaining/);
   } finally {
     rmSync(dummySrc, { recursive: true, force: true });
   }

@@ -103,9 +103,7 @@ export function start(newKey, schedule) {
     const activeLoom = view.cards.filter(
       (c) => (c.canCancel || c.status === 'uncertain_effect' || c.status === 'dispatched') && !c.deferred,
     ).length;
-    const activeImpl = impls.filter(
-      (r) => r.status === 'planning' || r.status === 'implementing' || r.status === 'ready',
-    ).length;
+    const activeImpl = impls.filter((r) => r.status === 'implementing' || r.status === 'ready').length;
     $('#count').textContent = activeLoom + activeImpl;
     if (view.pending) deck.append(element('p', 'Routing message · waiting on model…'));
     for (const seq of view.stalled)
@@ -130,17 +128,10 @@ export function start(newKey, schedule) {
             run.maxSteps,
         ),
         element('h3', run.prompt),
-        element('small', 'Plan: ' + run.planModel + ' · Action: ' + run.actionModel),
+        element('small', 'Action: ' + run.actionModel),
       );
       if (run.summary) card.append(element('p', run.summary));
       if (run.error) card.append(element('p', 'Error: ' + run.error));
-      if (run.plan) {
-        const planBox = document.createElement('details');
-        planBox.dataset.card = 'impl-plan-' + run.id;
-        planBox.open = expanded.has('impl-plan-' + run.id);
-        planBox.append(element('summary', 'Orchestrator plan'), element('pre', run.plan));
-        card.append(planBox);
-      }
       if (run.diffs?.length) {
         const diffBox = document.createElement('details');
         diffBox.dataset.card = 'impl-diff-' + run.id;

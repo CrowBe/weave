@@ -100,7 +100,7 @@ export interface Packet extends Scope {
   };
 }
 
-export type Route = 'inspect' | 'redirect' | 'read_inference' | 'clarify' | 'status' | 'cancel';
+export type Route = 'inspect' | 'redirect' | 'read_inference' | 'clarify' | 'implement' | 'status' | 'cancel';
 export type Command =
   | { kind: 'attention'; key: string; rev: number; mode: Mode }
   | { kind: 'chat'; key: string; text: string }
@@ -785,9 +785,11 @@ export class State {
       if (lowConfidence) this.escalatedRoutes.add(task.seq);
       else if (decision?.choice) {
         input.route = decision.choice as Route;
-        if (decision.choice === 'read_inference' && decision.answer && askedObjectives) {
+        if (decision.answer && (decision.choice === 'read_inference' || decision.choice === 'clarify')) {
           input.routeAnswer = decision.answer;
-          input.routeAnswerScope = askedObjectives.map(({ id, rev, watermark }) => ({ id, rev, watermark }));
+          if (decision.choice === 'read_inference' && askedObjectives) {
+            input.routeAnswerScope = askedObjectives.map(({ id, rev, watermark }) => ({ id, rev, watermark }));
+          }
         }
       } else if (this.attempts(task) >= 3) this.stall(task.seq);
       return;
@@ -1039,10 +1041,12 @@ export class State {
             .map((o) => '#' + o.id + ' ' + o.source + ' · ' + nextMove(o).reason)
             .join('\n');
           this.say(seq, status || 'No reports yet.');
+        } else if (route === 'implement') {
+          this.say(seq, event.answer ?? 'Started implementation.');
         } else if (!packets.length)
           this.say(
             seq,
-            'Try “Inspect Vision and Architecture” or “Use Glossary for #2 instead”.',
+            event.answer ?? 'Try “Inspect Vision and Architecture” or “Use Glossary for #2 instead”.',
             [],
             undefined,
             'clarification',

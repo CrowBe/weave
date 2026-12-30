@@ -2,8 +2,6 @@ export type ContentClass = 'public' | 'non_sensitive';
 
 export type DiscoveryMode = 'scoped' | 'open_ended';
 
-export type PlanMode = 'savant' | 'none';
-
 export type StepCategory =
   | 'delegation'
   | 'steering'
@@ -247,7 +245,6 @@ export interface HarnessEvalReport {
   readonly harness: string;
   readonly harness_kind: 'weave' | 'standard_agent';
   readonly mode: 'live' | 'fixture';
-  readonly plan_mode?: PlanMode;
   readonly script_id: string;
   readonly content_class: ContentClass;
   readonly trace_id: string;
@@ -303,7 +300,6 @@ export interface MultiTrialHarnessSummary {
   readonly harness: string;
   readonly harness_kind: 'weave' | 'standard_agent';
   readonly mode: 'live' | 'fixture';
-  readonly plan_mode?: PlanMode;
   readonly trials: number;
   readonly trials_all_passed: number;
   readonly step_pass_rate: number;

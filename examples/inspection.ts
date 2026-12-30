@@ -140,6 +140,7 @@ export function workspace(
     fastContextBytes,
     minFastConfidence,
     unifiedRouting,
+    onImplement,
   }: {
     traceId?: string;
     root?: string;
@@ -148,6 +149,7 @@ export function workspace(
     fastContextBytes?: number;
     minFastConfidence?: number;
     unifiedRouting?: boolean;
+    onImplement?: (text: string, seq: number) => string;
   } = {},
 ) {
   const authority = createGrantAuthority();
@@ -182,6 +184,7 @@ export function workspace(
     ...(fastContextBytes === undefined ? {} : { fastContextBytes }),
     ...(minFastConfidence === undefined ? {} : { minFastConfidence }),
     ...(unifiedRouting ? { unifiedRouting: true } : {}),
+    ...(onImplement ? { onImplement } : {}),
     disclosedModels: ['fixture', 'subq-snap-1.3', 'subq-savant-1.5'],
     reads,
     ...(path === ':memory:' ? {} : { archive: localArchive(host, path + '.reports') }),

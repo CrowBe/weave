@@ -37,14 +37,13 @@ import { localArchive } from '../archive.ts';
 import { adaptiveDeadline, fixture } from '../inspection.ts';
 import { instrumentGateway, serializeQuestionPayload } from './meta-gateway.ts';
 import {
-  NonProgressTracker,
+  CompletionGuard,
   OPEN_ENDED_TOOL_INSTRUCTIONS,
   OPEN_ENDED_TOOL_SPECS,
   applyHiddenGradingFiles,
   executeOpenEndedAction,
   listWorkspaceFiles,
   parseNativeToolCalls,
-  parseOpenEndedActionResponse,
   type OpenEndedAction,
 } from './open-ended-loop.ts';
 import {
@@ -65,7 +64,6 @@ import {
   type HarnessAdapter,
   type HarnessEvalReport,
   type InteractionScript,
-  type PlanMode,
   type RoleSummary,
   type StepResult,
 } from './schema.ts';
@@ -92,7 +90,6 @@ export interface EditApplicationResult {
 
 export interface WeaveAdapterOptions {
   readonly mode: 'live' | 'fixture';
-  readonly planMode?: PlanMode;
   readonly harnessLabel?: string;
   readonly gateway?: Gateway;
   readonly telemetry?: CallTelemetry[];
@@ -101,23 +98,9 @@ export interface WeaveAdapterOptions {
   readonly historyOverride?: number;
   readonly fastContextBytesOverride?: number;
   readonly unifiedRouting?: boolean;
-  readonly sameActionOrchestrator?: boolean;
   readonly actionReasoningEffort?: ReasoningEffort;
   readonly repoRoot?: string;
   readonly elapsedNow?: () => number;
-}
-
-function unrefTimeoutSignal(ms: number): { readonly signal: AbortSignal; readonly clear: () => void } {
-  const controller = new AbortController();
-  const timer = setTimeout(
-    () => controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError')),
-    ms,
-  );
-  timer.unref();
-  return {
-    signal: controller.signal,
-    clear: () => clearTimeout(timer),
-  };
 }
 
 function readVerifiedFile(root: string, rel: string): string {
@@ -1081,7 +1064,6 @@ export class WeaveAdapter implements HarnessAdapter {
           }
           case 'implement_task': {
             const ws = resolveWorkspace(step.project);
-            const planMode: PlanMode = this.options.planMode ?? 'savant';
             const discoveryMode = resolveDiscoveryMode(step);
             const useLiveGateway = this.options.mode === 'live' || this.options.gateway !== undefined;
 
@@ -1195,7 +1177,6 @@ export class WeaveAdapter implements HarnessAdapter {
               const projectLabel = step.project ?? 'shell-repo';
               const projectStack = ws.mounted?.config.stack ?? 'javascript';
               const maxTurns = step.max_tool_turns ?? 10;
-              let dispatchPacket: string | undefined;
 
               const resolveCheckCommandArgv = (rawArgv: readonly string[]): readonly string[] => {
                 const bin = rawArgv[0]!;
@@ -1222,134 +1203,6 @@ export class WeaveAdapter implements HarnessAdapter {
                 return rawArgv;
               };
 
-              const parseCompletionGateVerdict = (
-                rawAnswer: string | undefined,
-              ): { readonly verdict: 'accept' | 'needs_verification'; readonly gap?: string } => {
-                if (!rawAnswer) return { verdict: 'accept' };
-                const trimmed = rawAnswer.trim();
-                const fenceMatch = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(trimmed);
-                const body = fenceMatch ? fenceMatch[1]!.trim() : trimmed;
-                try {
-                  const parsed = JSON.parse(body) as Record<string, unknown>;
-                  if (parsed['verdict'] === 'needs_verification') {
-                    const gap =
-                      typeof parsed['gap'] === 'string' && parsed['gap'].trim() ? parsed['gap'].trim() : undefined;
-                    return { verdict: 'needs_verification', ...(gap ? { gap } : {}) };
-                  }
-                  if (parsed['verdict'] === 'accept') return { verdict: 'accept' };
-                } catch {
-                  if (/\bneeds_verification\b/i.test(body)) {
-                    return { verdict: 'needs_verification', gap: body.slice(0, 300) };
-                  }
-                }
-                return { verdict: 'accept' };
-              };
-
-              if (useLiveGateway && planMode === 'savant' && !this.options.unifiedRouting) {
-                const fastQuestion: Question = {
-                  role: 'fast_decision',
-                  instructions:
-                    'Classify the orchestration posture of this engineering request so Savant can validate coherence and stage a Dispatch Packet.',
-                  options: {
-                    single_module_fix: 'Focused bugfix or edge-case fix within one module',
-                    multi_file_change: 'Coordinated change spanning multiple modules or files',
-                    api_or_policy_change:
-                      'New export, schema, or governance policy behavior alongside existing callers',
-                    ambiguous_needs_review: 'Potentially conflicting constraints or unclear compatibility requirements',
-                  },
-                  reasoningEffort: 'low',
-                  maxTokens: 256,
-                  state: {
-                    project: projectLabel,
-                    stack: projectStack,
-                    task: step.prompt,
-                    verify_operation: step.verify_operation,
-                  },
-                };
-                const fastStart = elapsedNow();
-                let fastSummary: Record<string, unknown> = { choice: 'unclassified' };
-                let fastOk = false;
-                let fastChoice = 'unclassified';
-                let fastConfidence: number | undefined;
-                try {
-                  const fastDecision = await activeTargetGateway(fastQuestion);
-                  emitExternalInferenceWeft({
-                    stepIndex,
-                    role: 'fast_decision',
-                    question: fastQuestion,
-                    decision: fastDecision,
-                    latencyMs: Math.max(0, Math.round(elapsedNow() - fastStart)),
-                    attemptNo: 1,
-                  });
-                  if (fastDecision.choice) {
-                    fastOk = true;
-                    fastChoice = fastDecision.choice;
-                    fastConfidence = fastDecision.confidence;
-                    fastSummary = {
-                      choice: fastDecision.choice,
-                      ...(fastDecision.confidence !== undefined ? { confidence: fastDecision.confidence } : {}),
-                      ...(fastDecision.probabilities !== undefined
-                        ? { probabilities: fastDecision.probabilities }
-                        : {}),
-                    };
-                  }
-                } catch {
-                  emitExternalInferenceWeft({
-                    stepIndex,
-                    role: 'fast_decision',
-                    question: fastQuestion,
-                    decision: null,
-                    latencyMs: Math.max(0, Math.round(elapsedNow() - fastStart)),
-                    attemptNo: 1,
-                  });
-                }
-
-                const needsPreDiscoveryStage =
-                  !fastOk ||
-                  fastChoice === 'ambiguous_needs_review' ||
-                  (fastConfidence !== undefined && fastConfidence < 0.7);
-                if (needsPreDiscoveryStage) {
-                  const stageQuestion: Question = {
-                    role: 'orchestrator',
-                    instructions:
-                      'You are the Savant orchestrator staging a Dispatch Packet for an ambiguous or low-confidence engineering task. Do NOT speculate about unread filenames or invent code. Return strictly under 90 words as crisp bullets: (1) Ambiguities/risks to check first during discovery, (2) Explicit requirements and compatibility invariants, (3) Required run_tests + run_check verification before done.',
-                    maxTokens: 4096,
-                    state: {
-                      project: projectLabel,
-                      stack: projectStack,
-                      fast_decision: fastSummary,
-                      task: step.prompt,
-                      verify_operation: step.verify_operation,
-                    },
-                  };
-                  const stageStart = elapsedNow();
-                  try {
-                    const stageDecision = await activeTargetGateway(stageQuestion);
-                    emitExternalInferenceWeft({
-                      stepIndex,
-                      role: 'orchestrator',
-                      question: stageQuestion,
-                      decision: stageDecision,
-                      latencyMs: Math.max(0, Math.round(elapsedNow() - stageStart)),
-                      attemptNo: 1,
-                    });
-                    dispatchPacket = stageDecision.answer ?? undefined;
-                  } catch (err) {
-                    emitExternalInferenceWeft({
-                      stepIndex,
-                      role: 'orchestrator',
-                      question: stageQuestion,
-                      decision: null,
-                      latencyMs: Math.max(0, Math.round(elapsedNow() - stageStart)),
-                      attemptNo: 1,
-                    });
-                    dispatchPacket = `Orchestrator dispatch staging unavailable: ${err instanceof Error ? err.message : String(err)}`;
-                  }
-                } else {
-                  dispatchPacket = `Posture: ${fastChoice}. Implement all explicit requirements cleanly, preserve existing callers, and verify with run_tests plus targeted run_check assertions before calling done.`;
-                }
-              }
-
               if (!useLiveGateway) {
                 const workspaceFiles = listWorkspaceFiles(ws.dir, '.', 200);
                 const candidate = workspaceFiles.find((f) => f === 'math.mjs') ?? workspaceFiles[0];
@@ -1360,7 +1213,7 @@ export class WeaveAdapter implements HarnessAdapter {
                 }
               } else {
                 const initialWorkspaceFiles = listWorkspaceFiles(ws.dir, '.', 200);
-                const tracker = new NonProgressTracker();
+                const guard = new CompletionGuard();
                 const messages: TranscriptMessage[] = [
                   {
                     role: 'user',
@@ -1370,15 +1223,12 @@ export class WeaveAdapter implements HarnessAdapter {
                       task: step.prompt,
                       verify_operation: step.verify_operation,
                       workspace_files: initialWorkspaceFiles,
-                      ...(dispatchPacket ? { dispatch_packet: dispatchPacket } : {}),
                     }),
                   },
                 ];
                 let testRunSeq = 0;
                 let checkRunSeq = 0;
                 let toolCallSeq = 0;
-                let escalationsUsed = 0;
-                let completionBounces = 0;
                 let priorAttemptId: string | undefined;
                 const applyEditsAdapter = (
                   original: string,
@@ -1391,33 +1241,9 @@ export class WeaveAdapter implements HarnessAdapter {
                   return { ok: false, error: applied.error ?? 'Failed to apply edit' };
                 };
 
-                const runToolAction = async (
-                  turn: number,
-                  action: OpenEndedAction,
-                ): Promise<{ readonly ok: boolean; readonly finished: boolean; readonly output: unknown }> => {
+                const runToolAction = async (turn: number, action: OpenEndedAction): Promise<unknown> => {
                   const toolStart = elapsedNow();
                   const seq = ++toolCallSeq;
-                  const guard = tracker.checkBeforeExecute(action);
-                  if (!guard.allowed) {
-                    const blockedExec = {
-                      ok: false,
-                      finished: false,
-                      failureCode: guard.failureCode,
-                      output: { error: guard.error },
-                    };
-                    emitCapabilityWeft({
-                      actionId: `eval-open-tool-${step.id}-${turn}-${seq}`,
-                      operation: `action.${action.tool}`,
-                      contractRev: `action.${action.tool}@1`,
-                      outcome: 'failed',
-                      failureCode: guard.failureCode,
-                      executionTier: 'sandbox',
-                      latencyMs: Math.max(0, Math.round(elapsedNow() - toolStart)),
-                    });
-                    tracker.record(turn, action.tool, blockedExec);
-                    return blockedExec;
-                  }
-
                   const exec = await executeOpenEndedAction(action, {
                     workspaceDir: ws.dir,
                     applyEdits: applyEditsAdapter,
@@ -1468,100 +1294,15 @@ export class WeaveAdapter implements HarnessAdapter {
                     });
                   }
 
-                  tracker.record(turn, action.tool, exec, action);
-
-                  if (exec.finished && planMode === 'savant' && completionBounces < 1 && turn < maxTurns) {
-                    if (tracker.checksPassedAfterLastEdit === 0) {
-                      completionBounces += 1;
-                      emitCapabilityWeft({
-                        actionId: `eval-open-gate-${step.id}-${turn}-${completionBounces}`,
-                        operation: 'action.completion_gate',
-                        contractRev: 'action.completion_gate@1',
-                        outcome: 'failed',
-                        failureCode: 'unverified_completion',
-                        executionTier: 'sandbox',
-                        latencyMs: 0,
-                      });
-                      return {
-                        ok: false,
-                        finished: false,
-                        output: {
-                          error:
-                            'Completion gate rejected done: run at least one targeted run_check asserting the newly requested behavior and edge cases after your final edit before calling done.',
-                        },
-                      };
-                    }
-                    if (this.options.sameActionOrchestrator) {
-                      return exec;
-                    }
-                    const gateQuestion: Question = {
-                      role: 'orchestrator',
-                      instructions:
-                        'Fast completion audit: verify applied_edits and passed_check_commands satisfy every explicit requirement and edge case in task. Keep reasoning minimal. Return strictly valid JSON inside answer: {"verdict":"accept"} or {"verdict":"needs_verification","gap":"<25 words naming the exact missing requirement or unverified edge case>"}.',
-                      maxTokens: 4096,
-                      state: {
-                        project: projectLabel,
-                        task: step.prompt,
-                        edited_files: [...tracker.editedFiles],
-                        applied_edits: [...tracker.appliedEdits],
-                        passed_check_commands: [...tracker.passedCheckCommands],
-                        tests_passed_after_last_edit: tracker.testsPassedAfterLastEdit,
-                      },
-                    };
-                    const gateStart = elapsedNow();
-                    const gateTimeout = unrefTimeoutSignal(25_000);
-                    try {
-                      const gateDecision = await activeTargetGateway(gateQuestion, gateTimeout.signal);
-                      emitExternalInferenceWeft({
-                        stepIndex,
-                        role: 'orchestrator',
-                        question: gateQuestion,
-                        decision: gateDecision,
-                        latencyMs: Math.max(0, Math.round(elapsedNow() - gateStart)),
-                        attemptNo: completionBounces + 1,
-                      });
-                      const parsedVerdict = parseCompletionGateVerdict(gateDecision.answer);
-                      if (parsedVerdict.verdict === 'needs_verification') {
-                        completionBounces += 1;
-                        emitCapabilityWeft({
-                          actionId: `eval-open-gate-${step.id}-${turn}-${completionBounces}`,
-                          operation: 'action.completion_gate',
-                          contractRev: 'action.completion_gate@1',
-                          outcome: 'failed',
-                          failureCode: 'unverified_completion',
-                          executionTier: 'sandbox',
-                          latencyMs: Math.max(0, Math.round(elapsedNow() - gateStart)),
-                        });
-                        return {
-                          ok: false,
-                          finished: false,
-                          output: {
-                            error: `Orchestrator completion gate rejected done: ${parsedVerdict.gap ?? 'Run targeted run_check assertions verifying all requested invariants and edge cases before calling done.'}`,
-                          },
-                        };
-                      }
-                    } catch {
-                      emitExternalInferenceWeft({
-                        stepIndex,
-                        role: 'orchestrator',
-                        question: gateQuestion,
-                        decision: null,
-                        latencyMs: Math.max(0, Math.round(elapsedNow() - gateStart)),
-                        attemptNo: completionBounces + 1,
-                      });
-                    } finally {
-                      gateTimeout.clear();
-                    }
-                  }
-
-                  return exec;
+                  guard.record(exec);
+                  return exec.output;
                 };
 
                 for (let turn = 1; turn <= maxTurns; turn += 1) {
                   const remainingTurns = maxTurns - turn;
                   const budgetWarning =
                     remainingTurns > 0 && remainingTurns <= 2
-                      ? `${remainingTurns} turn(s) remaining: apply any final edits now, run run_tests + targeted run_check, and call done.`
+                      ? `${remainingTurns} turn(s) remaining: apply final edits, verify with run_tests and run_check, then finish.`
                       : undefined;
                   const attachBudgetWarning = (output: unknown): string => {
                     if (!budgetWarning) return JSON.stringify(output);
@@ -1604,13 +1345,6 @@ export class WeaveAdapter implements HarnessAdapter {
                   priorAttemptId = attemptId;
 
                   if (!decision) {
-                    const failExec = {
-                      ok: false,
-                      finished: false,
-                      failureCode: 'inference_failed',
-                      output: { error: callError || 'Action model call failed' },
-                    };
-                    tracker.record(turn, 'inference', failExec);
                     messages.push({
                       role: 'user',
                       content: JSON.stringify({
@@ -1620,7 +1354,6 @@ export class WeaveAdapter implements HarnessAdapter {
                     continue;
                   }
 
-                  let finished = false;
                   if (decision.toolCalls && decision.toolCalls.length > 0) {
                     messages.push({
                       role: 'assistant',
@@ -1632,12 +1365,7 @@ export class WeaveAdapter implements HarnessAdapter {
                       const parsedCall = parsedCalls[callIdx]!;
                       const isFinalCall = callIdx === parsedCalls.length - 1;
                       if (!parsedCall.ok) {
-                        const errExec = {
-                          ok: false,
-                          finished: false,
-                          failureCode: 'parse_error',
-                          output: { error: parsedCall.error },
-                        };
+                        const errOutput = { error: parsedCall.error };
                         emitCapabilityWeft({
                           actionId: `eval-open-parse-${step.id}-${turn}-${++toolCallSeq}`,
                           operation: `action.${parsedCall.name}`,
@@ -1647,151 +1375,29 @@ export class WeaveAdapter implements HarnessAdapter {
                           executionTier: 'sandbox',
                           latencyMs: 0,
                         });
-                        tracker.record(turn, parsedCall.name, errExec);
                         messages.push({
                           role: 'tool',
                           toolCallId: parsedCall.id,
                           name: parsedCall.name,
-                          content:
-                            isFinalCall && !finished
-                              ? attachBudgetWarning(errExec.output)
-                              : JSON.stringify(errExec.output),
+                          content: isFinalCall ? attachBudgetWarning(errOutput) : JSON.stringify(errOutput),
                         });
                         continue;
                       }
-                      const result = await runToolAction(turn, parsedCall.action);
-                      if (result.finished) {
-                        finished = true;
-                      }
+                      const output = await runToolAction(turn, parsedCall.action);
                       messages.push({
                         role: 'tool',
                         toolCallId: parsedCall.id,
                         name: parsedCall.name,
-                        content:
-                          isFinalCall && !finished ? attachBudgetWarning(result.output) : JSON.stringify(result.output),
+                        content: isFinalCall ? attachBudgetWarning(output) : JSON.stringify(output),
                       });
                     }
-                  } else {
-                    const rawAnswer = decision.answer ?? '';
-                    const parsedFallback = parseOpenEndedActionResponse(rawAnswer);
-                    messages.push({ role: 'assistant', content: rawAnswer });
-                    if (parsedFallback.ok) {
-                      const fallbackResults: Array<{ tool: string; ok: boolean; output: unknown }> = [];
-                      for (const action of parsedFallback.actions) {
-                        const result = await runToolAction(turn, action);
-                        fallbackResults.push({ tool: action.tool, ok: result.ok, output: result.output });
-                        if (result.finished) {
-                          finished = true;
-                          break;
-                        }
-                      }
-                      if (!finished) {
-                        messages.push({
-                          role: 'user',
-                          content: JSON.stringify({
-                            tool_results: fallbackResults,
-                            ...(budgetWarning ? { budget_warning: budgetWarning } : {}),
-                          }),
-                        });
-                      }
-                    } else if (tracker.editedFiles.size > 0 && tracker.testsPassedAfterLastEdit) {
-                      const syntheticDone = await runToolAction(turn, {
-                        tool: 'done',
-                        summary: rawAnswer.slice(0, 400),
-                      });
-                      if (syntheticDone.finished) {
-                        finished = true;
-                      } else {
-                        messages.push({
-                          role: 'user',
-                          content: JSON.stringify(syntheticDone.output),
-                        });
-                      }
-                    } else {
-                      const errExec = {
-                        ok: false,
-                        finished: false,
-                        failureCode: 'parse_error',
-                        output: { error: parsedFallback.error },
-                      };
-                      emitCapabilityWeft({
-                        actionId: `eval-open-parse-${step.id}-${turn}-${++toolCallSeq}`,
-                        operation: 'action.parse_error',
-                        contractRev: 'action.parse_error@1',
-                        outcome: 'failed',
-                        failureCode: 'parse_error',
-                        executionTier: 'sandbox',
-                        latencyMs: 0,
-                      });
-                      tracker.record(turn, 'parse_error', errExec);
-                      messages.push({
-                        role: 'user',
-                        content:
-                          'Use the provided tools (list_files, grep, read_file, edit_file, run_tests, run_check, done) rather than plain prose.',
-                      });
-                    }
+                    continue;
                   }
 
-                  if (finished) break;
-
-                  const escalation = tracker.shouldEscalate();
-                  if (escalation.escalate && turn < maxTurns) {
-                    if (planMode === 'savant' && escalationsUsed < 1) {
-                      escalationsUsed += 1;
-                      const steerQuestion: Question = {
-                        role: 'orchestrator',
-                        instructions:
-                          'You are the Savant orchestrator. Loom detected a deterministic non-progress stall in the Action thread. Given the staged Dispatch Packet and recent failure evidence, give a crisp recovery steer (<100 words) pointing Action to the exact corrective step (e.g., re-read the exact lines around a failed edit, check caller signatures, or isolate the failing assertion with run_check).',
-                        maxTokens: 4096,
-                        state: {
-                          project: projectLabel,
-                          task: step.prompt,
-                          ...(dispatchPacket ? { dispatch_packet: dispatchPacket } : {}),
-                          stall_reason: escalation.reason,
-                          edited_files: [...tracker.editedFiles],
-                          last_test_output: tracker.lastTestOutput,
-                          last_check_output: tracker.lastCheckOutput,
-                          recent_evidence: tracker.evidence.slice(-6),
-                        },
-                      };
-                      const steerStart = elapsedNow();
-                      const steerTimeout = unrefTimeoutSignal(25_000);
-                      try {
-                        const steerDecision = await activeTargetGateway(steerQuestion, steerTimeout.signal);
-                        emitExternalInferenceWeft({
-                          stepIndex,
-                          role: 'orchestrator',
-                          question: steerQuestion,
-                          decision: steerDecision,
-                          latencyMs: Math.max(0, Math.round(elapsedNow() - steerStart)),
-                          attemptNo: escalationsUsed,
-                        });
-                        if (steerDecision.answer) {
-                          messages.push({
-                            role: 'user',
-                            content: `Orchestrator escalation steer: ${steerDecision.answer}`,
-                          });
-                        }
-                      } catch {
-                        emitExternalInferenceWeft({
-                          stepIndex,
-                          role: 'orchestrator',
-                          question: steerQuestion,
-                          decision: null,
-                          latencyMs: Math.max(0, Math.round(elapsedNow() - steerStart)),
-                          attemptNo: escalationsUsed,
-                        });
-                      } finally {
-                        steerTimeout.clear();
-                      }
-                    } else if (planMode === 'none' && escalationsUsed < 1) {
-                      escalationsUsed += 1;
-                      messages.push({
-                        role: 'user',
-                        content: `Runtime non-progress guard: ${escalation.reason ?? 'Repeated failures detected.'} Re-read the relevant code lines and verify your assumptions with run_check before retrying.`,
-                      });
-                    }
-                  }
+                  messages.push({ role: 'assistant', content: decision.answer ?? '' });
+                  const check = guard.canFinish();
+                  if (check.allowed) break;
+                  messages.push({ role: 'user', content: check.error });
                 }
               }
 
@@ -1809,56 +1415,11 @@ export class WeaveAdapter implements HarnessAdapter {
                 throw new Error(`Target file escapes sandbox: ${rel}`);
               }
             }
-            const initialTargets = readProjectFiles(ws.dir, targetFiles);
             const contextFiles = step.context_files ? readProjectFiles(ws.dir, step.context_files) : {};
 
-            const skipPreSpec =
-              targetFiles.length === 1 && (Boolean(testCode) || Object.keys(writtenTestFiles).length > 0);
-            let escalatedSingleFileSpec = false;
-
-            let assignment = step.prompt;
-            if (!useLiveGateway) {
-              assignment = `Implement the requested changes in ${targetFiles.join(', ')} so verification passes.`;
-            } else if (planMode === 'savant' && !skipPreSpec) {
-              const specQuestion: Question = {
-                role: 'orchestrator',
-                instructions:
-                  'You are the Savant orchestrator coordinating parallel single-file Action threads that already have all target files and tests. Return a terse bullet spec (strictly under 120 words total, max 3 short bullets per target file) covering only cross-file contracts, exact exported symbols/signatures, and key edge cases. Do NOT paste code blocks, repeat unchanged source, or restate tests.',
-                state: {
-                  project: step.project ?? 'shell-repo',
-                  task: step.prompt,
-                  target_files: targetFiles,
-                  current_target_code: initialTargets,
-                  ...(Object.keys(contextFiles).length > 0 ? { context_files: contextFiles } : {}),
-                  ...(step.test_file ? { test_file: step.test_file, test_code: testCode } : {}),
-                  ...(Object.keys(writtenTestFiles).length > 0 ? { added_test_files: writtenTestFiles } : {}),
-                  verify_operation: step.verify_operation,
-                },
-              };
-              const specStart = elapsedNow();
-              try {
-                const specDecision = await activeTargetGateway(specQuestion);
-                emitExternalInferenceWeft({
-                  stepIndex,
-                  role: 'orchestrator',
-                  question: specQuestion,
-                  decision: specDecision,
-                  latencyMs: Math.max(0, Math.round(elapsedNow() - specStart)),
-                  attemptNo: 1,
-                });
-                assignment = specDecision.answer ?? step.prompt;
-              } catch (err) {
-                emitExternalInferenceWeft({
-                  stepIndex,
-                  role: 'orchestrator',
-                  question: specQuestion,
-                  decision: null,
-                  latencyMs: Math.max(0, Math.round(elapsedNow() - specStart)),
-                  attemptNo: 1,
-                });
-                assignment = `${step.prompt}\n(Orchestrator planning note unavailable: ${err instanceof Error ? err.message : String(err)})`;
-              }
-            }
+            const assignment = useLiveGateway
+              ? step.prompt
+              : `Implement the requested changes in ${targetFiles.join(', ')} so verification passes.`;
 
             let priorError = '';
             const priorErrorByFile = new Map<string, string>();
@@ -1867,49 +1428,6 @@ export class WeaveAdapter implements HarnessAdapter {
             for (let attempt = 0; attempt < 2; attempt += 1) {
               const currentTargets = readProjectFiles(ws.dir, targetFiles);
               const projectLabel = step.project ?? 'shell-repo';
-
-              if (attempt === 1 && useLiveGateway && planMode === 'savant' && skipPreSpec && !escalatedSingleFileSpec) {
-                escalatedSingleFileSpec = true;
-                const recoveryQuestion: Question = {
-                  role: 'orchestrator',
-                  instructions:
-                    'You are the Savant orchestrator recovering a single-file Action implementation after attempt 1 failed. Return a concise failure-grounded recovery spec (strictly under 100 words) pinpointing the exact root cause in prior_error, required fix, and edge cases. Do NOT paste full files.',
-                  state: {
-                    project: projectLabel,
-                    task: step.prompt,
-                    target_files: targetFiles,
-                    current_target_code: currentTargets,
-                    prior_error: priorError,
-                    ...(Object.keys(contextFiles).length > 0 ? { context_files: contextFiles } : {}),
-                    ...(step.test_file ? { test_file: step.test_file, test_code: testCode } : {}),
-                    ...(Object.keys(writtenTestFiles).length > 0 ? { added_test_files: writtenTestFiles } : {}),
-                    verify_operation: step.verify_operation,
-                  },
-                };
-                const recoveryStart = elapsedNow();
-                try {
-                  const recoveryDecision = await activeTargetGateway(recoveryQuestion);
-                  emitExternalInferenceWeft({
-                    stepIndex,
-                    role: 'orchestrator',
-                    question: recoveryQuestion,
-                    decision: recoveryDecision,
-                    latencyMs: Math.max(0, Math.round(elapsedNow() - recoveryStart)),
-                    attemptNo: 1,
-                  });
-                  assignment = recoveryDecision.answer ?? step.prompt;
-                } catch (err) {
-                  emitExternalInferenceWeft({
-                    stepIndex,
-                    role: 'orchestrator',
-                    question: recoveryQuestion,
-                    decision: null,
-                    latencyMs: Math.max(0, Math.round(elapsedNow() - recoveryStart)),
-                    attemptNo: 1,
-                  });
-                  assignment = `${step.prompt}\n(Orchestrator recovery spec unavailable: ${err instanceof Error ? err.message : String(err)})`;
-                }
-              }
 
               const filesToEdit = targetFiles.filter((rel) => !appliedByFile.has(rel));
               const fileOutcomes = await Promise.all(
@@ -2248,7 +1766,6 @@ export class WeaveAdapter implements HarnessAdapter {
         harness: this.name,
         harness_kind: this.kind,
         mode: this.options.mode,
-        plan_mode: this.options.planMode ?? 'savant',
         script_id: script.id,
         content_class: script.content_class,
         trace_id: traceId,

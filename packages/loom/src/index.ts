@@ -72,6 +72,7 @@ export interface Ports {
   prefixCompaction?: PrefixCompactionConfig;
   minFastConfidence?: number;
   unifiedRouting?: boolean;
+  onImplement?: (text: string, seq: number) => string;
   weft?: WeftPort;
   disclosedModels?: readonly string[];
   archive?: ArchivePort;
@@ -332,6 +333,7 @@ class RuntimeCommitter {
     weft?: WeftPort,
     disclosedModels?: readonly string[],
     prefixCompaction?: PrefixCompactionConfig,
+    private readonly onImplement?: (text: string, seq: number) => string,
   ) {
     if (maxCalls !== undefined && (!Number.isSafeInteger(maxCalls) || maxCalls < 0))
       throw Error('Invalid inference call limit');
@@ -445,7 +447,7 @@ class RuntimeCommitter {
       const chat = route && input.command.kind === 'chat' ? { text: input.command.text, role: route.role } : undefined;
       const cancel = input.interaction?.kind === 'cancel' ? s.objectives[input.interaction.id - 1] : undefined;
       let queryScope: { ids: number[]; targeted: boolean } | undefined;
-      let directAnswer: { answer: string; answerScope: Scope[] } | undefined;
+      let directAnswer: { answer: string; answerScope?: Scope[] } | undefined;
       if (input.route === 'read_inference' && input.command.kind === 'chat') {
         const mentioned = [...new Set(reportNumbers(input.command.text))].filter((id) => !!s.objectives[id - 1]);
         queryScope = mentioned.length
@@ -467,6 +469,10 @@ class RuntimeCommitter {
             directAnswer = { answer: input.routeAnswer, answerScope: reports.map(scope) };
           }
         }
+      } else if (input.route === 'clarify' && input.routeAnswer) {
+        directAnswer = { answer: input.routeAnswer };
+      } else if (input.route === 'implement' && input.command.kind === 'chat' && this.onImplement) {
+        directAnswer = { answer: this.onImplement(input.command.text, input.seq) };
       }
       this.commit({
         kind: 'bound',
@@ -674,6 +680,7 @@ export class Loom {
       ports.weft,
       ports.disclosedModels,
       ports.prefixCompaction,
+      ports.onImplement,
     );
     this.ports = { ...ports, reads: { ...ports.reads } };
   }
@@ -725,13 +732,19 @@ export class Loom {
         role,
         fastContextBytes,
       );
+      const routeOptions = this.ports.onImplement
+        ? {
+            ...routing,
+            implement: 'Write, edit, add, fix, refactor, or test code or files in the codebase',
+          }
+        : routing;
       return {
         question: {
           role,
-          options: routing,
+          options: routeOptions,
           ...(unified ? { includeAnswer: true } : {}),
           instructions: unified
-            ? 'Classify this chat message. A redirect names one or more existing reports. If choice is read_inference, also answer the user question concisely in answer using only the disclosed objective state, evidence, branch dependencies, and recorded changes; otherwise set answer to an empty string. Do not invent facts or authorize an effect.'
+            ? 'Classify this chat message. A redirect names one or more existing reports. If choice is read_inference, also answer the user question concisely in answer using only the disclosed objective state, evidence, branch dependencies, and recorded changes. If choice is clarify, provide a concise helpful reply in answer (2-4 sentences) or empty string; otherwise set answer to an empty string. Do not invent facts or authorize an effect.'
             : 'Classify this chat message. A redirect names one or more existing reports. Never authorize an effect.',
           state,
           prefix,

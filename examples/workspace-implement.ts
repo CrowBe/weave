@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { Gateway, TranscriptMessage } from '@weave/gateway';
 import {
-  NonProgressTracker,
   OPEN_ENDED_TOOL_INSTRUCTIONS,
   OPEN_ENDED_TOOL_SPECS,
   executeOpenEndedAction,
+  listWorkspaceFiles,
   parseNativeToolCalls,
   validateCheckArgv,
   type OpenEndedTestRunResult,
@@ -31,11 +31,9 @@ export interface ImplementationCheck {
 export interface ImplementationRunView {
   readonly id: number;
   readonly prompt: string;
-  readonly status: 'planning' | 'implementing' | 'ready' | 'failed' | 'cancelled';
-  readonly responsible_party: 'orchestrator' | 'action' | 'user' | 'nobody';
-  readonly planModel: string;
+  readonly status: 'implementing' | 'ready' | 'failed' | 'cancelled';
+  readonly responsible_party: 'action' | 'user' | 'nobody';
   readonly actionModel: string;
-  readonly plan?: string;
   readonly steps: number;
   readonly maxSteps: number;
   readonly editedFiles: readonly string[];
@@ -116,10 +114,8 @@ function buildCompactDiff(path: string, before: string, after: string): Implemen
 export interface ImplementationManagerOptions {
   readonly repoRoot: string;
   readonly gateway: Gateway;
-  readonly planModel: string;
   readonly actionModel: string;
   readonly maxSteps?: number;
-  readonly onComplete?: (run: ImplementationRunView) => void;
 }
 
 interface InternalRun {
@@ -149,9 +145,8 @@ export class ImplementationManager {
     const initial: ImplementationRunView = {
       id,
       prompt,
-      status: 'planning',
-      responsible_party: 'orchestrator',
-      planModel: this.options.planModel,
+      status: 'implementing',
+      responsible_party: 'action',
       actionModel: this.options.actionModel,
       steps: 0,
       maxSteps: this.maxSteps,
@@ -217,47 +212,18 @@ export class ImplementationManager {
         },
       });
       const workspaceDir = mounted.get('weave')!.dir;
-
-      let plan = '';
-      try {
-        const planDecision = await this.options.gateway(
-          {
-            role: 'orchestrator',
-            instructions:
-              'You are Weave Orchestrator planning a bounded implementation task inside an isolated sandbox copy of the Weave TypeScript repository. Return a concise 3-bullet plan naming likely files and verification checks. No code comments are allowed in this repo.',
-            state: { task: entry.view.prompt, workspace: 'weave-sandbox' },
-          },
-          signal,
-        );
-        plan = planDecision.answer?.trim() ?? '';
-      } catch (planErr) {
-        if (signal.aborted) return;
-        plan = `Proceeding directly with Action execution (${planErr instanceof Error ? planErr.message : 'planner unavailable'}).`;
-      }
-      if (signal.aborted) return;
-
-      entry.view = {
-        ...entry.view,
-        status: 'implementing',
-        responsible_party: 'action',
-        plan,
-      };
-
+      const workspaceFiles = listWorkspaceFiles(workspaceDir, '.', 200);
       const originals = new Map<string, string>();
       const editedSet = new Set<string>();
       const checks: ImplementationCheck[] = [];
-      const tracker = new NonProgressTracker();
       const transcript: TranscriptMessage[] = [
         {
           role: 'user',
-          content: [
-            `Task: ${entry.view.prompt}`,
-            plan ? `Orchestrator plan:\n${plan}` : '',
-            'Repo rule: Do not write code comments (// or /* */) in any edited file.',
-            'Work inside this isolated sandbox. Use list_files/grep/read_file, apply minimal exact edits with edit_file, verify with run_check (e.g. ["node", "--experimental-strip-types", "-e", "..."] or ["node", "--test", "..."]), then call done.',
-          ]
-            .filter(Boolean)
-            .join('\n\n'),
+          content: JSON.stringify({
+            task: entry.view.prompt,
+            repo_rule: 'Do not write code comments (// or /* */) in any edited file.',
+            workspace_files: workspaceFiles,
+          }),
         },
       ];
 
@@ -288,7 +254,6 @@ export class ImplementationManager {
           toolCalls: decision.toolCalls,
         });
 
-        let finished = false;
         const parsedCalls = parseNativeToolCalls(decision.toolCalls);
         for (const parsed of parsedCalls) {
           if (signal.aborted) return;
@@ -331,7 +296,6 @@ export class ImplementationManager {
             },
           });
 
-          tracker.record(step, parsed.action.tool, result, parsed.action);
           if (result.editedFile) editedSet.add(result.editedFile);
 
           const diffs: ImplementationDiff[] = [];
@@ -354,17 +318,7 @@ export class ImplementationManager {
             name: parsed.name,
             content: JSON.stringify(result.output),
           });
-
-          if (result.finished) {
-            doneSummary =
-              parsed.action.tool === 'done' && parsed.action.summary
-                ? parsed.action.summary
-                : 'Implementation finished.';
-            finished = true;
-          }
         }
-
-        if (finished) break;
       }
 
       if (signal.aborted) return;
@@ -377,7 +331,6 @@ export class ImplementationManager {
           doneSummary ??
           `Reached step limit (${this.maxSteps}) with ${entry.view.editedFiles.length} edited file(s) in sandbox.`,
       };
-      this.options.onComplete?.(entry.view);
     } catch (error) {
       if (signal.aborted) return;
       entry.view = {
@@ -387,7 +340,6 @@ export class ImplementationManager {
         canCancel: false,
         error: error instanceof Error ? error.message : String(error),
       };
-      this.options.onComplete?.(entry.view);
     }
   }
 }

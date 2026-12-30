@@ -28,8 +28,7 @@ export type OpenEndedAction =
   | { readonly tool: 'edit_file'; readonly path: string; readonly edits: readonly DeterministicEditSpec[] }
   | { readonly tool: 'create_file'; readonly path: string; readonly content: string; readonly overwrite?: boolean }
   | { readonly tool: 'run_tests' }
-  | { readonly tool: 'run_check'; readonly argv: readonly string[] }
-  | { readonly tool: 'done'; readonly summary?: string; readonly verified_checks?: readonly string[] };
+  | { readonly tool: 'run_check'; readonly argv: readonly string[] };
 
 export interface OpenEndedTestRunResult {
   readonly ok: boolean;
@@ -47,13 +46,10 @@ export interface OpenEndedToolContext {
 
 export interface OpenEndedToolExecution {
   readonly ok: boolean;
-  readonly finished: boolean;
   readonly failureCode?: string;
   readonly editedFile?: string;
   readonly ranTests?: boolean;
   readonly testsPassed?: boolean;
-  readonly ranCheck?: boolean;
-  readonly checkPassed?: boolean;
   readonly output: unknown;
 }
 
@@ -211,54 +207,12 @@ export const OPEN_ENDED_TOOL_SPECS: readonly ToolSpec[] = [
       required: ['argv'],
     },
   },
-  {
-    name: 'done',
-    description:
-      'Signal completion ONLY after required edits are applied, run_tests passes after the final edit, and targeted run_check assertions verify every requested requirement and edge case.',
-    parameters: {
-      type: 'object',
-      properties: {
-        summary: { type: 'string', description: 'Concise summary of files edited and tests/checks verified' },
-        verified_checks: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'List of concrete invariants verified via run_tests and run_check',
-        },
-      },
-      required: ['summary'],
-    },
-  },
 ];
 
 export const OPEN_ENDED_TOOL_INSTRUCTIONS = [
-  'You are a bounded Action coding agent operating inside an isolated project sandbox.',
-  'Use the provided tools directly to discover relevant files, inspect existing callers and tests, apply minimal exact edits, and verify every requirement before calling `done`.',
-  'Workflow:',
-  '1. Start from the pre-disclosed `workspace_files` list in the initial message, using `grep` and `read_file` to inspect target files and existing callers/tests before editing (only call `list_files` if you need a narrower subdirectory listing).',
-  '2. Make minimal, exact edits with `edit_file` (every `find` string must match the file verbatim and uniquely).',
-  '3. Run `run_tests` after editing to ensure existing tests pass.',
-  '4. Because existing repository tests may only cover baseline behavior, use `run_check` (e.g., python -c, node -e, tsx -e, or tsc --noEmit) to explicitly verify every newly requested behavior, boundary condition, error case, and backwards-compatible caller signature.',
-  '5. Call `done` only after both `run_tests` and your targeted `run_check` assertions pass on the final edited code.',
-].join('\n');
-
-export const OPEN_ENDED_ACTION_INSTRUCTIONS = [
-  'You are a bounded Action coding agent operating inside an isolated project sandbox.',
-  'Discover the relevant files yourself, make minimal exact edits, run tests and edge-case checks to verify, and finish only when all checks pass.',
-  'Return strictly valid JSON inside the `answer` field matching one of these tool calls:',
-  '  {"tool":"list_files","path":"optional/subdir","max_entries":120}',
-  '  {"tool":"grep","pattern":"regex or text","path":"optional/subdir","max_matches":40}',
-  '  {"tool":"read_file","path":"relative/file.ts","start_line":1,"end_line":220}',
-  '  {"tool":"edit_file","path":"relative/file.ts","edits":[{"find":"exact substring","replace":"replacement"}]}',
-  '  {"tool":"create_file","path":"relative/new-file.txt","content":"exact contents","overwrite":false}',
-  '  {"tool":"run_tests"}',
-  '  {"tool":"run_check","argv":["python","-c","..."]}',
-  '  {"tool":"done","summary":"short summary of changes and test result"}',
-  'You may also batch up to 4 tool calls in one turn using {"actions":[...]} (for example reading multiple files or editing then running tests).',
-  'Rules:',
-  '- Every `find` in `edit_file` must match the file verbatim and uniquely.',
-  '- Never guess file contents before reading them with `read_file`.',
-  '- Run `run_tests` and targeted `run_check` assertions after editing, and fix any failures before returning `done`.',
-  '- Return JSON only inside `answer` (no prose or markdown fences).',
+  'You are a coding agent operating inside an isolated project sandbox.',
+  'Inspect files using workspace_files, grep, and read_file; apply minimal exact edits with edit_file or create_file; verify with run_tests and targeted run_check assertions covering every requested requirement and edge case.',
+  'Stop calling tools and reply with a concise summary once all edits and checks pass.',
 ].join('\n');
 
 function resolveSandboxedPath(baseDir: string, relPath: string): string {
@@ -412,12 +366,6 @@ export function applyHiddenGradingFiles(baseDir: string, step: ImplementTaskStep
   return written;
 }
 
-function stripJsonFence(text: string): string {
-  const trimmed = text.trim();
-  const match = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(trimmed);
-  return match ? match[1]!.trim() : trimmed;
-}
-
 function parseMaybeJsonArray(value: unknown): unknown {
   if (Array.isArray(value)) return value;
   if (typeof value === 'string') {
@@ -537,22 +485,9 @@ function validateSingleAction(
     if (!checked.ok) return checked;
     return { ok: true, action: { tool: 'run_check', argv: checked.argv } };
   }
-  if (tool === 'done') {
-    const verifiedChecks = Array.isArray(obj['verified_checks'])
-      ? obj['verified_checks'].filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-      : undefined;
-    return {
-      ok: true,
-      action: {
-        tool: 'done',
-        ...(typeof obj['summary'] === 'string' ? { summary: obj['summary'] } : {}),
-        ...(verifiedChecks && verifiedChecks.length > 0 ? { verified_checks: verifiedChecks } : {}),
-      },
-    };
-  }
   return {
     ok: false,
-    error: `Unknown tool "${String(tool)}". Allowed: list_files, grep, read_file, edit_file, create_file, run_tests, run_check, done.`,
+    error: `Unknown tool "${String(tool)}". Allowed: list_files, grep, read_file, edit_file, create_file, run_tests, run_check.`,
   };
 }
 
@@ -597,45 +532,6 @@ export function parseNativeToolCalls(toolCalls: readonly ToolCall[]): readonly P
   return results;
 }
 
-export function parseOpenEndedActionResponse(
-  rawText: string,
-):
-  | { readonly ok: true; readonly actions: readonly OpenEndedAction[] }
-  | { readonly ok: false; readonly error: string } {
-  const cleaned = stripJsonFence(rawText);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(cleaned);
-  } catch (err) {
-    return {
-      ok: false,
-      error: `Invalid JSON in answer: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-
-  if (
-    typeof parsed === 'object' &&
-    parsed !== null &&
-    !Array.isArray(parsed) &&
-    Array.isArray((parsed as Record<string, unknown>)['actions'])
-  ) {
-    const rawList = (parsed as Record<string, unknown>)['actions'] as unknown[];
-    if (rawList.length === 0) return { ok: false, error: '`actions` array must not be empty.' };
-    if (rawList.length > 4) return { ok: false, error: '`actions` batch cannot exceed 4 actions per turn.' };
-    const actions: OpenEndedAction[] = [];
-    for (const item of rawList) {
-      const checked = validateSingleAction(item);
-      if (!checked.ok) return checked;
-      actions.push(checked.action);
-    }
-    return { ok: true, actions };
-  }
-
-  const single = validateSingleAction(parsed);
-  if (!single.ok) return single;
-  return { ok: true, actions: [single.action] };
-}
-
 export async function executeOpenEndedAction(
   action: OpenEndedAction,
   ctx: OpenEndedToolContext,
@@ -643,22 +539,21 @@ export async function executeOpenEndedAction(
   try {
     if (action.tool === 'list_files') {
       const files = listWorkspaceFiles(ctx.workspaceDir, action.path ?? '.', action.max_entries ?? 200);
-      return { ok: true, finished: false, output: { count: files.length, files } };
+      return { ok: true, output: { count: files.length, files } };
     }
     if (action.tool === 'grep') {
       const result = grepWorkspace(ctx.workspaceDir, action.pattern, action.path ?? '.', action.max_matches ?? 40);
-      return { ok: true, finished: false, output: result };
+      return { ok: true, output: result };
     }
     if (action.tool === 'read_file') {
       const result = readWorkspaceFile(ctx.workspaceDir, action.path, action.start_line ?? 1, action.end_line);
-      return { ok: true, finished: false, output: result };
+      return { ok: true, output: result };
     }
     if (action.tool === 'edit_file') {
       const full = resolveSandboxedPath(ctx.workspaceDir, action.path);
       if (!existsSync(full) || !statSync(full).isFile()) {
         return {
           ok: false,
-          finished: false,
           failureCode: 'not_found',
           output: { error: `File does not exist: ${action.path}` },
         };
@@ -668,7 +563,6 @@ export async function executeOpenEndedAction(
       if (!applied.ok) {
         return {
           ok: false,
-          finished: false,
           failureCode: 'edit_mismatch',
           output: { error: applied.error },
         };
@@ -693,7 +587,6 @@ export async function executeOpenEndedAction(
       }
       return {
         ok: true,
-        finished: false,
         editedFile: rel,
         output: {
           edited: rel,
@@ -708,7 +601,6 @@ export async function executeOpenEndedAction(
       if (existsSync(full) && action.overwrite !== true) {
         return {
           ok: false,
-          finished: false,
           failureCode: 'already_exists',
           output: { error: `File already exists: ${action.path}. Use edit_file or pass overwrite=true.` },
         };
@@ -718,7 +610,6 @@ export async function executeOpenEndedAction(
       const rel = normalizeRelPath(ctx.workspaceDir, full);
       return {
         ok: true,
-        finished: false,
         editedFile: rel,
         output: { created: rel, bytes: Buffer.byteLength(action.content, 'utf8') },
       };
@@ -727,7 +618,6 @@ export async function executeOpenEndedAction(
       const res = await ctx.runTests();
       return {
         ok: res.ok,
-        finished: false,
         ...(!res.ok ? { failureCode: res.outcome === 'denied' ? 'denied' : 'tests_failed' } : {}),
         ranTests: true,
         testsPassed: res.ok,
@@ -738,208 +628,65 @@ export async function executeOpenEndedAction(
         },
       };
     }
-    if (action.tool === 'run_check') {
-      if (!ctx.runCheck) {
-        return {
-          ok: false,
-          finished: false,
-          failureCode: 'denied',
-          output: { error: 'run_check capability is not granted for this assignment.' },
-        };
-      }
-      const checked = validateCheckArgv(action.argv);
-      if (!checked.ok) {
-        return {
-          ok: false,
-          finished: false,
-          failureCode: 'denied',
-          output: { error: checked.error },
-        };
-      }
-      const res = await ctx.runCheck(checked.argv);
+    if (!ctx.runCheck) {
       return {
-        ok: res.ok,
-        finished: false,
-        ...(!res.ok ? { failureCode: res.outcome === 'denied' ? 'denied' : 'check_failed' } : {}),
-        ranCheck: true,
-        checkPassed: res.ok,
-        output: {
-          outcome: res.outcome,
-          exit: res.exit,
-          output: res.output.slice(-2400),
-        },
+        ok: false,
+        failureCode: 'denied',
+        output: { error: 'run_check capability is not granted for this assignment.' },
       };
     }
+    const checked = validateCheckArgv(action.argv);
+    if (!checked.ok) {
+      return {
+        ok: false,
+        failureCode: 'denied',
+        output: { error: checked.error },
+      };
+    }
+    const res = await ctx.runCheck(checked.argv);
     return {
-      ok: true,
-      finished: true,
+      ok: res.ok,
+      ...(!res.ok ? { failureCode: res.outcome === 'denied' ? 'denied' : 'check_failed' } : {}),
       output: {
-        summary: action.summary ?? 'completed',
-        ...(action.verified_checks ? { verified_checks: action.verified_checks } : {}),
+        outcome: res.outcome,
+        exit: res.exit,
+        output: res.output.slice(-2400),
       },
     };
   } catch (err) {
     return {
       ok: false,
-      finished: false,
       failureCode: 'execution_failed',
       output: { error: err instanceof Error ? err.message : String(err) },
     };
   }
 }
 
-export interface ActionEvidenceRecord {
-  readonly turn: number;
-  readonly tool: string;
-  readonly ok: boolean;
-  readonly failureCode?: string;
-  readonly detail: string;
-}
-
-export interface AppliedEditSummary {
-  readonly file: string;
-  readonly find: string;
-  readonly replace: string;
-}
-
-export class NonProgressTracker {
+export class CompletionGuard {
   readonly editedFiles = new Set<string>();
-  readonly appliedEdits: AppliedEditSummary[] = [];
-  passedCheckCommands: (readonly string[])[] = [];
-  editedSinceLastTest = false;
   testsPassedAfterLastEdit = false;
-  testsRunCount = 0;
-  checksPassedAfterLastEdit = 0;
-  checksRunAfterLastEdit = 0;
-  lastTestOutput = '';
-  lastCheckOutput = '';
-  readonly evidence: ActionEvidenceRecord[] = [];
-  private consecutiveFailures = 0;
-  private repeatedFailureKey: string | null = null;
-  private repeatedFailureCount = 0;
 
-  checkBeforeExecute(
-    action: OpenEndedAction,
-  ): { readonly allowed: true } | { readonly allowed: false; readonly failureCode: string; readonly error: string } {
-    if (action.tool === 'run_tests' && this.testsRunCount > 0 && !this.editedSinceLastTest) {
-      return {
-        allowed: false,
-        failureCode: 'non_progress_guard',
-        error:
-          'Tests already ran with no file edits since the last test run. Inspect the prior test output and edit code or run a targeted run_check before calling run_tests again.',
-      };
-    }
-    if (action.tool === 'done') {
-      if (this.editedFiles.size === 0) {
-        return {
-          allowed: false,
-          failureCode: 'unverified_completion',
-          error: 'Cannot complete yet: no workspace files have been edited.',
-        };
-      }
-      if (!this.testsPassedAfterLastEdit) {
-        return {
-          allowed: false,
-          failureCode: 'unverified_completion',
-          error: 'Cannot complete yet: run_tests must succeed after your most recent file edit.',
-        };
-      }
-    }
-    return { allowed: true };
-  }
-
-  record(turn: number, tool: string, exec: OpenEndedToolExecution, action?: OpenEndedAction): void {
-    const serialized = JSON.stringify(exec.output);
-    const detail = serialized.length > 400 ? serialized.slice(0, 400) + '...' : serialized;
-    this.evidence.push({
-      turn,
-      tool,
-      ok: exec.ok,
-      ...(exec.failureCode ? { failureCode: exec.failureCode } : {}),
-      detail,
-    });
-
+  record(exec: OpenEndedToolExecution): void {
     if (exec.editedFile) {
       this.editedFiles.add(exec.editedFile);
-      this.editedSinceLastTest = true;
       this.testsPassedAfterLastEdit = false;
-      this.checksRunAfterLastEdit = 0;
-      this.checksPassedAfterLastEdit = 0;
-      this.passedCheckCommands = [];
-      if (action?.tool === 'edit_file') {
-        for (const edit of action.edits) {
-          this.appliedEdits.push({
-            file: exec.editedFile,
-            find: edit.find.length > 600 ? edit.find.slice(0, 600) + '...' : edit.find,
-            replace: edit.replace.length > 600 ? edit.replace.slice(0, 600) + '...' : edit.replace,
-          });
-        }
-        if (this.appliedEdits.length > 12) {
-          this.appliedEdits.splice(0, this.appliedEdits.length - 12);
-        }
-      } else if (action?.tool === 'create_file') {
-        this.appliedEdits.push({
-          file: exec.editedFile,
-          find: '',
-          replace: action.content.length > 600 ? action.content.slice(0, 600) + '...' : action.content,
-        });
-        if (this.appliedEdits.length > 12) {
-          this.appliedEdits.splice(0, this.appliedEdits.length - 12);
-        }
-      }
     }
     if (exec.ranTests) {
-      this.testsRunCount += 1;
-      this.editedSinceLastTest = false;
       this.testsPassedAfterLastEdit = exec.testsPassed === true;
-      const out = (exec.output as { output?: string } | undefined)?.output ?? '';
-      this.lastTestOutput = out.slice(-1200);
-    }
-    if (exec.ranCheck) {
-      this.checksRunAfterLastEdit += 1;
-      if (exec.checkPassed) {
-        this.checksPassedAfterLastEdit += 1;
-        if (action?.tool === 'run_check') {
-          this.passedCheckCommands.push(action.argv.map((arg) => (arg.length > 400 ? arg.slice(0, 400) + '...' : arg)));
-          if (this.passedCheckCommands.length > 8) {
-            this.passedCheckCommands.splice(0, this.passedCheckCommands.length - 8);
-          }
-        }
-      }
-      const out = (exec.output as { output?: string } | undefined)?.output ?? '';
-      this.lastCheckOutput = out.slice(-1200);
-    }
-
-    if (exec.ok) {
-      this.consecutiveFailures = 0;
-      this.repeatedFailureKey = null;
-      this.repeatedFailureCount = 0;
-    } else {
-      this.consecutiveFailures += 1;
-      const key = `${tool}:${exec.failureCode ?? 'failed'}:${detail.slice(0, 120)}`;
-      if (key === this.repeatedFailureKey) {
-        this.repeatedFailureCount += 1;
-      } else {
-        this.repeatedFailureKey = key;
-        this.repeatedFailureCount = 1;
-      }
     }
   }
 
-  shouldEscalate(): { readonly escalate: boolean; readonly reason?: string } {
-    if (this.repeatedFailureCount >= 2) {
+  canFinish(): { readonly allowed: true } | { readonly allowed: false; readonly error: string } {
+    if (this.editedFiles.size === 0) {
+      return { allowed: false, error: 'No workspace files have been edited yet. Use the tools to complete the task.' };
+    }
+    if (!this.testsPassedAfterLastEdit) {
       return {
-        escalate: true,
-        reason: `Repeated non-progress failure (${this.repeatedFailureCount}x): ${this.repeatedFailureKey ?? 'unknown'}`,
+        allowed: false,
+        error: 'Run run_tests and verify it passes after your final file edit before finishing.',
       };
     }
-    if (this.consecutiveFailures >= 3) {
-      return {
-        escalate: true,
-        reason: `${this.consecutiveFailures} consecutive tool failures without progress.`,
-      };
-    }
-    return { escalate: false };
+    return { allowed: true };
   }
 }
 
@@ -1003,7 +750,6 @@ export function aggregateMultiTrialReports(
         harness: first.harness,
         harness_kind: first.harness_kind,
         mode: first.mode,
-        ...(first.plan_mode !== undefined ? { plan_mode: first.plan_mode } : {}),
         trials: group.length,
         trials_all_passed: group.filter((r) => r.passed).length,
         step_pass_rate: stepsTotal > 0 ? Math.round((stepsPassedTotal / stepsTotal) * 1000) / 1000 : 0,

@@ -554,8 +554,8 @@ test('cloudflareCfGateway parses cf ai run output and online workspace defaults 
       if (url.includes('api.subq.ai')) {
         const content =
           rfName === 'proposal_with_answer'
-            ? JSON.stringify({ choice: 'chat', answer: 'Hello from unified Savant.' })
-            : JSON.stringify({ answer: 'Planned by Savant.' });
+            ? JSON.stringify({ choice: 'clarify', answer: 'Hello from unified Savant.' })
+            : JSON.stringify({ answer: 'Direct answer from Savant.' });
         return Response.json({
           choices: [{ finish_reason: 'stop', message: { content } }],
           usage: { prompt_tokens: 8, completion_tokens: 4 },
@@ -621,6 +621,13 @@ test('cloudflareCfGateway parses cf ai run output and online workspace defaults 
   assert.ok(state!.chat.some((m) => m.from === 'loom' && m.role === 'orchestrator'));
   assert.equal(unifiedSeen.length, 1);
   assert.equal(unifiedSeen[0]!.rfName, 'proposal_with_answer');
+  const dupRes = await fetch(base + '/outbox', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind: 'chat', key: 'online-1', text: 'What can you do?' }),
+  });
+  assert.equal(dupRes.status, 202);
+  assert.equal(unifiedSeen.length, 1);
 
   const routedRoles: string[] = [];
   const multi = createOnlineWorkspaceGateway({
