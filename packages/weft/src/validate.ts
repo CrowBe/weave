@@ -83,15 +83,13 @@ function contentHolds(x: unknown, traceId: unknown, inline: InlinePolicy | undef
 }
 
 export function assertInlinePolicy(inline: unknown): asserts inline is InlinePolicy {
-  if (
-    !(
-      isObject(inline) &&
-      hasExactly(inline, ['trace_id', 'classes']) &&
-      isId(inline.trace_id) &&
-      Array.isArray(inline.classes) &&
-      inline.classes.every((c) => CONTENT_CLASSES.has(c as string))
-    )
-  ) {
+  if (!(
+    isObject(inline) &&
+    hasExactly(inline, ['trace_id', 'classes']) &&
+    isId(inline.trace_id) &&
+    Array.isArray(inline.classes) &&
+    inline.classes.every((c) => CONTENT_CLASSES.has(c as string))
+  )) {
     throw new TypeError('Invalid inline content policy');
   }
 }
