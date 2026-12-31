@@ -8,7 +8,14 @@ import type { Gateway } from '@weave/gateway';
 import { liveGateway, workspace, fixture } from './inspection.ts';
 import { createOnlineWorkspaceGateway, type OnlineModelMap } from './live-workspace-gateway.ts';
 import { DEFAULT_META_ACTION_MODEL, SUBQ_ORCHESTRATOR_MODEL } from './eval/meta-gateway.ts';
-import { ImplementationManager } from './workspace-implement.ts';
+import {
+  ImplementationManager,
+  MemoryImplementationRunStore,
+  SandboxImplementationBackend,
+  SqliteImplementationRunStore,
+  type ImplementationBackend,
+  type ImplementationRunStore,
+} from './workspace-implement.ts';
 
 const assets = new Map([
   ['/', ['index.html', 'text/html']],
@@ -17,8 +24,8 @@ const assets = new Map([
 ] as const);
 
 export interface OnlineWorkspaceConfig {
-  readonly subqApiKey: string;
-  readonly metaApiKey: string;
+  readonly subqApiKey?: string;
+  readonly metaApiKey?: string;
   readonly savantModel?: string;
   readonly cfModel?: string;
   readonly useSnapFastDecision?: boolean;
@@ -26,6 +33,8 @@ export interface OnlineWorkspaceConfig {
   readonly gateway?: Gateway;
   readonly models?: OnlineModelMap;
   readonly repoRoot?: string;
+  readonly implementationBackend?: ImplementationBackend;
+  readonly implementationStore?: ImplementationRunStore;
 }
 
 export function liveCallLimit(value: string | undefined) {
@@ -54,17 +63,18 @@ export function serve(
           unifiedRouting: true,
           onImplement(text: string) {
             const run = implManager!.start(text);
-            return `Started sandbox Implementation #${run.id} using ${run.actionModel}. Track live progress and diffs in the Attention Deck.`;
+            return `Started ${run.backend} Implementation #${run.id} using ${run.actionModel}. Track live progress and diffs in the Attention Deck.`;
           },
         }
       : {}),
   });
   const sessionId = port.decisions().trace_id ?? traceId;
   if (online) {
+    const repoRoot = online.repoRoot ?? fileURLToPath(new URL('../', import.meta.url));
     if (online.gateway && online.models) {
       activeGateway = online.gateway;
       activeModels = online.models;
-    } else {
+    } else if (online.subqApiKey && online.metaApiKey) {
       const wired = createOnlineWorkspaceGateway({
         subqApiKey: online.subqApiKey,
         metaApiKey: online.metaApiKey,
@@ -76,13 +86,45 @@ export function serve(
       });
       activeGateway = wired.gateway;
       activeModels = wired.models;
+    } else if (online.subqApiKey && online.implementationBackend) {
+      const savantModel = online.savantModel ?? SUBQ_ORCHESTRATOR_MODEL;
+      activeGateway = liveGateway(online.subqApiKey, sessionId);
+      activeModels = {
+        interaction: savantModel,
+        fast_decision: savantModel,
+        orchestrator: savantModel,
+        action: online.implementationBackend.defaultModelLabel,
+      };
+    } else if (online.gateway) {
+      activeGateway = online.gateway;
+      activeModels = online.models ?? {
+        interaction: 'fixture',
+        fast_decision: 'fixture',
+        orchestrator: 'fixture',
+        action: online.implementationBackend?.defaultModelLabel ?? 'sandbox',
+      };
+    } else {
+      throw new Error(
+        'Online workspace requires gateway+models, subqApiKey+metaApiKey, or subqApiKey+implementationBackend',
+      );
     }
-    const repoRoot = online.repoRoot ?? fileURLToPath(new URL('../', import.meta.url));
-    implManager = new ImplementationManager({
-      repoRoot,
-      gateway: activeGateway,
-      actionModel: activeModels.action,
-    });
+
+    const backend: ImplementationBackend =
+      online.implementationBackend ??
+      new SandboxImplementationBackend({
+        repoRoot,
+        gateway: activeGateway,
+        actionModel: activeModels.action,
+      });
+    if (activeModels && online.implementationBackend) {
+      activeModels = { ...activeModels, action: backend.defaultModelLabel };
+    }
+    const store: ImplementationRunStore =
+      online.implementationStore ??
+      (path === ':memory:'
+        ? new MemoryImplementationRunStore()
+        : new SqliteImplementationRunStore(path + '.impl.sqlite'));
+    implManager = new ImplementationManager({ backend, store });
   } else if (key) {
     activeGateway = liveGateway(key, sessionId);
   }
@@ -189,12 +231,36 @@ export function serve(
       const command = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
       if (implManager && command && typeof command === 'object') {
         if (command.kind === 'cancel_impl' && typeof command.id === 'number') {
-          const accepted = implManager.cancel(command.id);
-          return send(accepted ? 202 : 409, { accepted, reason: accepted ? undefined : 'Not cancellable' });
+          const result = await implManager.cancel(command.id);
+          return send(result.accepted ? 202 : 409, result);
         }
         if (command.kind === 'dismiss_impl' && typeof command.id === 'number') {
-          const accepted = implManager.dismiss(command.id);
+          const accepted = await implManager.dismiss(command.id);
           return send(accepted ? 202 : 409, { accepted, reason: accepted ? undefined : 'Not found' });
+        }
+        if (command.kind === 'steer_impl' && typeof command.id === 'number' && typeof command.message === 'string') {
+          const key = typeof command.key === 'string' ? command.key : undefined;
+          const result = await implManager.steer(command.id, command.message, key);
+          return send(result.accepted ? 202 : 409, result);
+        }
+        if (
+          command.kind === 'answer_impl' &&
+          typeof command.id === 'number' &&
+          typeof command.requestId === 'string' &&
+          command.answers &&
+          typeof command.answers === 'object' &&
+          !Array.isArray(command.answers)
+        ) {
+          const result = await implManager.answerQuestion(
+            command.id,
+            command.requestId,
+            command.answers as Record<string, unknown>,
+          );
+          return send(result.accepted ? 202 : 409, result);
+        }
+        if (command.kind === 'reconcile_impl' && typeof command.id === 'number') {
+          const result = await implManager.reconcile(command.id);
+          return send(result.accepted ? 202 : 409, result);
         }
       }
       const receipt = port.write(command as Parameters<typeof port.write>[0]);
@@ -214,7 +280,10 @@ export function serve(
     implManager?.close();
     loom.close();
   });
-  server.on('listening', wake);
+  server.on('listening', () => {
+    implManager?.recover();
+    wake();
+  });
   return server;
 }
 

@@ -103,7 +103,13 @@ export function start(newKey, schedule) {
     const activeLoom = view.cards.filter(
       (c) => (c.canCancel || c.status === 'uncertain_effect' || c.status === 'dispatched') && !c.deferred,
     ).length;
-    const activeImpl = impls.filter((r) => r.status === 'implementing' || r.status === 'ready').length;
+    const activeImpl = impls.filter(
+      (r) =>
+        r.status === 'implementing' ||
+        r.status === 'waiting_for_user' ||
+        r.status === 'ready' ||
+        r.status === 'uncertain',
+    ).length;
     $('#count').textContent = activeLoom + activeImpl;
     if (view.pending) deck.append(element('p', 'Routing message · waiting on model…'));
     for (const seq of view.stalled)
@@ -112,16 +118,21 @@ export function start(newKey, schedule) {
       deck.append(element('p', 'Inspection reports and sandbox implementation cards will appear here.'));
     for (const run of [...impls].reverse()) {
       const card = document.createElement('article');
-      card.className = 'impl-card' + (run.status === 'failed' ? ' blocker' : '');
+      const isBlocker = run.status === 'failed' || run.status === 'uncertain' || run.status === 'waiting_for_user';
+      card.className = 'impl-card' + (isBlocker ? ' blocker' : '');
+      if (run.status === 'uncertain') card.append(element('strong', 'Verify run state'));
+      else if (run.status === 'waiting_for_user') card.append(element('strong', 'Worker question'));
+      const backendLabel = run.backend ? ' · ' + run.backend : '';
       card.append(
         element(
           'small',
           'Impl #' +
             run.id +
             ' / ' +
-            run.status +
+            run.status.replaceAll('_', ' ') +
             ' · ' +
             run.responsible_party +
+            backendLabel +
             ' · step ' +
             run.steps +
             '/' +
@@ -130,17 +141,47 @@ export function start(newKey, schedule) {
         element('h3', run.prompt),
         element('small', 'Action: ' + run.actionModel),
       );
+      if (run.externalRef) {
+        const refParts = [
+          run.externalRef.threadId ? 'thread ' + run.externalRef.threadId : '',
+          run.externalRef.branch ? 'branch ' + run.externalRef.branch : '',
+        ].filter(Boolean);
+        if (refParts.length) card.append(element('small', refParts.join(' · ')));
+      }
       if (run.summary) card.append(element('p', run.summary));
       if (run.error) card.append(element('p', 'Error: ' + run.error));
+      if (run.uncertainReason) card.append(element('p', 'Uncertain: ' + run.uncertainReason));
+      if (run.pendingQuestion) {
+        const qBox = element('div', '');
+        qBox.className = 'impl-question';
+        qBox.append(element('p', run.pendingQuestion.prompt));
+        if (run.pendingQuestion.options?.length) {
+          const optRow = element('div', '');
+          optRow.className = 'actions';
+          for (const opt of run.pendingQuestion.options) {
+            optRow.append(
+              action(
+                opt.label,
+                {
+                  kind: 'answer_impl',
+                  id: run.id,
+                  requestId: run.pendingQuestion.requestId,
+                  answers: { response: opt.label },
+                },
+                true,
+              ),
+            );
+          }
+          qBox.append(optRow);
+        }
+        card.append(qBox);
+      }
       if (run.diffs?.length) {
         const diffBox = document.createElement('details');
         diffBox.dataset.card = 'impl-diff-' + run.id;
-        diffBox.open = expanded.has('impl-diff-' + run.id) || run.status === 'ready';
+        diffBox.open = expanded.has('impl-diff-' + run.id) || run.status === 'ready' || run.status === 'uncertain';
         diffBox.append(
-          element(
-            'summary',
-            'Sandbox edits (' + run.diffs.length + ' file' + (run.diffs.length === 1 ? '' : 's') + ')',
-          ),
+          element('summary', 'Edits (' + run.diffs.length + ' file' + (run.diffs.length === 1 ? '' : 's') + ')'),
         );
         for (const d of run.diffs) {
           diffBox.append(element('small', d.path + ' (' + d.beforeLines + ' → ' + d.afterLines + ' lines)'));
@@ -158,8 +199,27 @@ export function start(newKey, schedule) {
         }
         card.append(list);
       }
+      if (run.canSteer) {
+        const steerForm = document.createElement('form');
+        steerForm.className = 'impl-steer';
+        const steerInput = document.createElement('input');
+        steerInput.placeholder = 'Steer running worker…';
+        steerInput.setAttribute('aria-label', 'Steer implementation #' + run.id);
+        const steerBtn = element('button', 'Steer');
+        steerForm.append(steerInput, steerBtn);
+        steerForm.onsubmit = (e) => {
+          e.preventDefault();
+          const msg = steerInput.value.trim();
+          if (msg) {
+            steerInput.value = '';
+            send({ kind: 'steer_impl', id: run.id, message: msg });
+          }
+        };
+        card.append(steerForm);
+      }
       const buttons = document.createElement('div');
       buttons.className = 'actions';
+      if (run.canReconcile) buttons.append(action('Reconcile', { kind: 'reconcile_impl', id: run.id }, true));
       if (run.canCancel) buttons.append(action('Cancel', { kind: 'cancel_impl', id: run.id }));
       else buttons.append(action('Dismiss', { kind: 'dismiss_impl', id: run.id }));
       card.append(buttons);

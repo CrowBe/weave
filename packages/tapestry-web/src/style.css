@@ -342,3 +342,23 @@ article.blocker strong {
     monospace;
   color: #273d31;
 }
+.impl-question {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f8f2ea;
+  border: 1px solid #e7d2bd;
+}
+.impl-question p {
+  color: #212922;
+  font-weight: 500;
+}
+.impl-steer {
+  display: flex;
+  gap: 6px;
+  margin-top: 12px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  padding: 4px 6px;
+  background: #f8f8f4;
+}
